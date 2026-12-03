@@ -1,0 +1,54 @@
+import SwiftUI
+import BackgroundTasks
+
+@main
+struct LuminaVaultApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: "com.luminavault.app.sync",
+            using: nil
+        ) { task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Self.handleBackgroundSync(task: refreshTask)
+        }
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .preferredColorScheme(.dark)
+                .onOpenURL { url in
+                    _ = AppConfig.shared.applyPairingURL(url.absoluteString)
+                }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background {
+                Self.scheduleBackgroundSync()
+            }
+        }
+    }
+
+    private static func scheduleBackgroundSync() {
+        let request = BGAppRefreshTaskRequest(identifier: "com.luminavault.app.sync")
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    private static func handleBackgroundSync(task: BGAppRefreshTask) {
+        scheduleBackgroundSync()
+        let syncOperation = Task { @MainActor in
+            if AppConfig.shared.isConfigured && AppConfig.shared.autoSyncOnOpen {
+                await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
+            }
+            task.setTaskCompleted(success: true)
+        }
+        task.expirationHandler = {
+            syncOperation.cancel()
+        }
+    }
+}

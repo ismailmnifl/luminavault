@@ -1,0 +1,55 @@
+name: LuminaVault
+options:
+  bundleIdPrefix: com.luminavault
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "2.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: "YES"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+
+targets:
+  LuminaVault:
+    type: application
+    platform: iOS
+    sources:
+      - path: LuminaVault
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.luminavault.app
+        INFOPLIST_FILE: LuminaVault/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_PREVIEWS: "YES"
+    info:
+      path: LuminaVault/Info.plist
+      properties:
+        CFBundleDisplayName: LuminaVault
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen:
+          UIColorName: ""
+        UIRequiredDeviceCapabilities:
+          - arm64
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSPhotoLibraryUsageDescription: "LuminaVault needs full access to your Photo Library to back up photos, Live Photos, and 4K videos directly to your Windows PC."
+        NSPhotoLibraryAddUsageDescription: "LuminaVault needs permission to save photos and videos from your PC back to your iPhone."
+        NSCameraUsageDescription: "LuminaVault uses the camera to scan your PC's pairing QR code."
+        NSFaceIDUsageDescription: "Unlock your Private Vault quickly and securely using Face ID."
+        NSLocalNetworkUsageDescription: "LuminaVault connects to your Windows PC over Tailscale or your local Wi-Fi network."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.luminavault.app.sync

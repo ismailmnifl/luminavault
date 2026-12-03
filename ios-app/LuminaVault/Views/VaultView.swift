@@ -213,7 +213,7 @@ struct VaultView: View {
                 .font(isSmall ? .caption.weight(.semibold) : .title2.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 56)
                 .background(Color(white: 0.1))
-                .foregroundStyle(isSmall ? .secondary : .white)
+                .foregroundStyle(isSmall ? Color.secondary : Color.white)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
         }
     }

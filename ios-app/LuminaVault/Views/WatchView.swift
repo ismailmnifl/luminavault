@@ -644,7 +644,7 @@ struct WatchPlayerView: View {
     private func setupPlayer(startAt: Double) async {
         cleanupPlayer()
         let path = transcode ? "\(item.streamUrl)?transcode=1&t=\(Int(startAt))" : item.streamUrl
-        guard let url = await APIClient.shared.fullURL(for: path) else { return }
+        guard let url = await APIClient.shared.authenticatedURL(for: path) else { return }
         let headers = await APIClient.shared.authHeaders(contentType: nil)
         let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
         let playerItem = AVPlayerItem(asset: asset)

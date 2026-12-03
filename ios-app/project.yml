@@ -53,3 +53,7 @@ targets:
           - processing
         BGTaskSchedulerPermittedIdentifiers:
           - com.luminavault.app.sync
+        CFBundleURLTypes:
+          - CFBundleURLName: com.luminavault.app
+            CFBundleURLSchemes:
+              - luminavault

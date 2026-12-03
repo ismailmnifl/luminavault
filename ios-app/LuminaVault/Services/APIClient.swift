@@ -72,6 +72,25 @@ final class APIClient {
         return URL(string: "\(base)\(pathOrURL)")
     }
 
+    @MainActor
+    func authenticatedURL(for pathOrURL: String, vaultToken: String? = nil) -> URL? {
+        guard let url = fullURL(for: pathOrURL),
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var items = comps.queryItems ?? []
+        let key = AppConfig.shared.apiKey
+        if !key.isEmpty && !items.contains(where: { $0.name == "key" }) {
+            items.append(URLQueryItem(name: "key", value: key))
+        }
+        if let vt = vaultToken, !vt.isEmpty {
+            items.removeAll { $0.name == "token" }
+            items.append(URLQueryItem(name: "token", value: vt))
+        }
+        comps.queryItems = items.isEmpty ? nil : items
+        return comps.url
+    }
+
     func request<T: Decodable>(
         _ path: String,
         method: String = "GET",
@@ -181,11 +200,13 @@ final class APIClient {
         return try await request("/api/sync/check", method: "POST", body: payload, timeout: 25)
     }
 
-    func uploadFileRaw(fileURL: URL, filename: String) async throws {
+    func uploadFileRaw(fileURL: URL, filename: String, takenAt: String? = nil) async throws {
         let base = try await baseURL()
         guard let url = URL(string: "\(base)/api/sync/upload") else {
             throw APIError.invalidURL
         }
+
+        let cfg = await MainActor.run { (AppConfig.shared.targetDrive, AppConfig.shared.targetFolder) }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -195,6 +216,15 @@ final class APIClient {
             req.setValue(v, forHTTPHeaderField: k)
         }
         req.setValue(filename, forHTTPHeaderField: "X-Filename")
+        if !cfg.0.isEmpty {
+            req.setValue(cfg.0, forHTTPHeaderField: "X-Drive")
+        }
+        if !cfg.1.isEmpty {
+            req.setValue(cfg.1, forHTTPHeaderField: "X-Folder-Name")
+        }
+        if let takenAt = takenAt, !takenAt.isEmpty {
+            req.setValue(takenAt, forHTTPHeaderField: "X-Taken-At")
+        }
 
         let (data, response) = try await session.upload(for: req, fromFile: fileURL)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {

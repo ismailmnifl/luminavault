@@ -43,12 +43,15 @@ struct LuminaVaultApp: App {
         scheduleBackgroundSync()
         let syncOperation = Task { @MainActor in
             if AppConfig.shared.isConfigured && AppConfig.shared.autoSyncOnOpen {
-                await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
+                await PhotoSyncManager.shared.runBackgroundSync()
             }
-            task.setTaskCompleted(success: true)
+            task.setTaskCompleted(success: !Task.isCancelled)
         }
         task.expirationHandler = {
             syncOperation.cancel()
+            Task { @MainActor in
+                PhotoSyncManager.shared.stopSync()
+            }
         }
     }
 }

@@ -563,11 +563,38 @@ struct MediaLightboxView: View {
     }
 
     private func saveToiPhone() async {
-        guard currentItem.mediaType == "photo",
-              let filePath = currentItem.fileUrl else {
-            saveToast = "Video saving coming soon"
+        guard let filePath = currentItem.fileUrl else { return }
+        if currentItem.mediaType == "video" {
+            guard let url = await APIClient.shared.authenticatedURL(for: filePath, vaultToken: vaultToken) else {
+                saveToast = "Invalid video URL"
+                return
+            }
+            saveToast = "Downloading video..."
+            do {
+                let (downloadedURL, response) = try await URLSession.shared.download(from: url)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    saveToast = "Download failed"
+                    return
+                }
+                let ext = (currentItem.filename as NSString).pathExtension
+                let safeExt = ext.isEmpty ? "mp4" : ext
+                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(safeExt)")
+                try? FileManager.default.removeItem(at: tempURL)
+                try FileManager.default.moveItem(at: downloadedURL, to: tempURL)
+                defer { try? FileManager.default.removeItem(at: tempURL) }
+
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempURL)
+                }
+                saveToast = "Video saved to iPhone Photos!"
+            } catch {
+                saveToast = "Could not save video: \(error.localizedDescription)"
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            saveToast = nil
             return
         }
+
         let sep = filePath.contains("?") ? "&" : "?"
         if let img = await APIClient.shared.loadImage(pathOrURL: "\(filePath)\(sep)web=1", vaultToken: vaultToken) {
             UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
@@ -598,7 +625,7 @@ struct AuthenticatedVideoView: View {
             }
         }
         .task(id: pathOrURL) {
-            guard let url = await APIClient.shared.fullURL(for: pathOrURL) else { return }
+            guard let url = await APIClient.shared.authenticatedURL(for: pathOrURL, vaultToken: vaultToken) else { return }
             let headers = await APIClient.shared.authHeaders(vaultToken: vaultToken, contentType: nil)
             let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let item = AVPlayerItem(asset: asset)

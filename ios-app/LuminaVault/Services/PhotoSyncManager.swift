@@ -54,6 +54,13 @@ final class PhotoSyncManager: ObservableObject {
         return status == .authorized || status == .limited
     }
 
+    func runBackgroundSync() async {
+        await scanLibraryAndDiff(autoStartSync: true)
+        if let task = syncTask {
+            await task.value
+        }
+    }
+
     func scanLibraryAndDiff(autoStartSync: Bool = false) async {
         guard !isScanningLibrary && !isSyncing else { return }
 
@@ -75,7 +82,7 @@ final class PhotoSyncManager: ObservableObject {
         statusMessage = "Scanning iPhone Photo Library..."
 
         do {
-            // 1. Fetch all photos & videos Oldest First (matching your backup order)
+            // 1. Fetch all photos & videos Oldest First
             let allAssets = await Task.detached(priority: .userInitiated) { () -> [PendingSyncAsset] in
                 let opts = PHFetchOptions()
                 opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
@@ -194,11 +201,18 @@ final class PhotoSyncManager: ObservableObject {
 
         let itemsToUpload = pendingAssets
         syncTask = Task {
-            let bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "LuminaVaultSync") {
-                // Background time expiring
+            var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "LuminaVaultSync") {
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
             }
             defer {
-                UIApplication.shared.endBackgroundTask(bgTaskId)
+                if bgTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskId)
+                    bgTaskId = .invalid
+                }
                 Task { @MainActor in
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.isSyncing = false
@@ -272,7 +286,11 @@ final class PhotoSyncManager: ObservableObject {
 
         if actualSize <= 20 * 1024 * 1024 {
             onProgress(0.35)
-            try await APIClient.shared.uploadFileRaw(fileURL: primaryTempURL, filename: item.filename)
+            try await APIClient.shared.uploadFileRaw(
+                fileURL: primaryTempURL,
+                filename: item.filename,
+                takenAt: item.takenAtISO
+            )
             onProgress(0.90)
         } else {
             try await APIClient.shared.uploadFileChunked(
@@ -291,7 +309,11 @@ final class PhotoSyncManager: ObservableObject {
             defer { try? FileManager.default.removeItem(at: movTempURL) }
 
             if (try? await writeResource(pairedMov, to: movTempURL)) != nil {
-                try? await APIClient.shared.uploadFileRaw(fileURL: movTempURL, filename: movFilename)
+                try? await APIClient.shared.uploadFileRaw(
+                    fileURL: movTempURL,
+                    filename: movFilename,
+                    takenAt: item.takenAtISO
+                )
             }
         }
 

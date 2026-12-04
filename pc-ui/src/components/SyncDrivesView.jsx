@@ -133,6 +133,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
   const [uploadDrive, setUploadDrive] = useState("D:\\");
   const [uploadFolder, setUploadFolder] = useState("");
   const [savedUploadFolder, setSavedUploadFolder] = useState("");
+  const [phoneDisplayName, setPhoneDisplayName] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [requireApiKey, setRequireApiKey] = useState(false);
   const [showTimelineGrouping, setShowTimelineGrouping] = useState(true);
@@ -180,6 +181,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       setUploadDrive(setRes.default_upload_drive || drv.drives?.[0]?.mountpoint || "D:\\");
       setUploadFolder(resolvedFolder);
       setSavedUploadFolder(resolvedFolder);
+      setPhoneDisplayName(setRes.phone_display_name || "");
       setAutostart(Boolean(setRes.autostart));
       setRequireApiKey(Boolean(setRes.require_api_key));
       setShowTimelineGrouping(
@@ -330,11 +332,13 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       return;
     }
     const cleanFolder = uploadFolder.trim();
+    const cleanDeviceName = phoneDisplayName.trim();
     try {
       await api.updateSettings({
         tmdb_api_key: tmdbKey,
         default_upload_drive: uploadDrive,
         default_upload_folder: cleanFolder,
+        phone_display_name: cleanDeviceName,
         autostart,
         require_api_key: requireApiKey,
         show_timeline_grouping: showTimelineGrouping,
@@ -342,10 +346,12 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       });
       setUploadFolder(cleanFolder);
       setSavedUploadFolder(cleanFolder);
+      setPhoneDisplayName(cleanDeviceName);
       onDisplaySettingsChanged?.(showTimelineGrouping, showMemories);
       setQrInfo(await api.qrInfo());
       onRefreshAll?.();
-      onToast?.("Settings, Sync Target & QR Code updated", "success");
+      loadAll();
+      onToast?.("Settings, Device Name & QR Code updated", "success");
     } catch (err2) {
       onToast?.(err2.message, "error");
     }
@@ -403,7 +409,6 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
   const pcStats = libraryStats?.pc;
   const phoneStats = libraryStats?.phone;
 
-  // Chart segments for iPhone & PC
   const phoneOtherBytes = phoneStats?.device_total_bytes
     ? Math.max(
         0,
@@ -493,7 +498,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
               </div>
               {phoneStats && (
                 <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-[11px] font-semibold">
-                  {phoneStats.synced_count ?? 0} Synced
+                  {(phoneStats.synced_count ?? 0).toLocaleString()} Synced
                 </span>
               )}
             </div>
@@ -941,7 +946,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
         )}
       </div>
 
-      {/* AI Hardware Queue + Sync Destination & Security Settings */}
+      {/* AI Hardware Queue + Sync Destination, Device Name & Security Settings */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="glass-card p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -1013,7 +1018,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
           </div>
         </div>
 
-        {/* Sync Target (with Checks & Balances) + Security & TMDB */}
+        {/* Sync Target (with Checks & Balances) + Assigned Device Name + Security & TMDB */}
         <form onSubmit={handleSaveSettings} className="glass-card p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -1021,7 +1026,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
                 <Smartphone className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold">Sync Destination, Security &amp; TMDB</h3>
+                <h3 className="text-sm font-semibold">Device Name, Sync Target &amp; Security</h3>
                 <p className="text-[11px] text-slate-500">
                   {syncStats.total_synced} files synced • Tailscale: {ts.tailscale_url || "Pending"}
                 </p>
@@ -1037,6 +1042,28 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
             >
               <Bell className="w-3.5 h-3.5 text-indigo-500" /> Ping Phone
             </button>
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between">
+              <label className="text-[11px] text-slate-500 block">Assigned Phone Display Name</label>
+              {phoneDisplayName && (
+                <button
+                  type="button"
+                  onClick={() => setPhoneDisplayName("")}
+                  className="text-[10px] text-slate-400 hover:text-indigo-400"
+                >
+                  Reset to Auto-Detect
+                </button>
+              )}
+            </div>
+            <input
+              value={phoneDisplayName}
+              onChange={(e) => setPhoneDisplayName(e.target.value)}
+              maxLength={48}
+              placeholder={`Auto-detected: ${detectedPhoneName}`}
+              className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs outline-none focus:border-indigo-500"
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

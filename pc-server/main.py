@@ -58,7 +58,7 @@ AUTOSTART_VALUE_NAME = "LuminaVault"
 
 _phone_presence: Dict[str, Any] = {
     "last_seen_epoch": 0.0,
-    "device_name": "iPhone 17 Pro Max",
+    "device_name": "",
 }
 _upload_activity: Dict[str, Any] = {
     "active": False,
@@ -112,9 +112,18 @@ def _decode_header(val: Optional[str], replace_plus: bool = False) -> str:
     return decoded.strip()
 
 
-def _clean_label(val: Optional[str], fallback: str = "iPhone 17 Pro Max") -> str:
+def _clean_label(val: Optional[str], fallback: str = "My iPhone") -> str:
     decoded = _decode_header(val, replace_plus=True)
     return decoded or fallback
+
+
+def _clean_device_name(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    cleaned = _decode_header(val, replace_plus=True)
+    if not cleaned or cleaned.lower() in ("localhost", "127.0.0.1", "::1", "device"):
+        return None
+    return cleaned
 
 
 def _fmt_bytes(num_bytes: int) -> str:
@@ -162,7 +171,7 @@ def _touch_sync_session(
 
 def _merge_plus_encoded_phone_folders() -> None:
     """Fixes any old 'iPhone+17+Pro+Max' or '%20' labels and merges them cleanly."""
-    cur_folder = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    cur_folder = _clean_label(get_setting("default_upload_folder", "iPhone"))
     set_setting("default_upload_folder", cur_folder)
 
     with db_session() as conn:
@@ -301,15 +310,17 @@ def _get_tailscale_info() -> Dict[str, Any]:
                 for p in (data.get("Peer") or {}).values():
                     p_ips = p.get("TailscaleIPs") or []
                     p_os = (p.get("OS") or "").lower()
+                    raw_host = _clean_device_name(p.get("HostName"))
                     p_item = {
-                        "name": p.get("HostName") or "Device",
+                        "name": raw_host or "iPhone",
                         "os": p.get("OS") or "",
                         "ip": p_ips[0] if p_ips else "",
                         "online": bool(p.get("Online")),
                     }
                     peers_list.append(p_item)
                     if p_os == "ios":
-                        result["phone_peer_name"] = p_item["name"]
+                        if raw_host:
+                            result["phone_peer_name"] = raw_host
                         result["phone_peer_ip"] = p_item["ip"]
                         if p_item["online"]:
                             result["phone_peer_online"] = True
@@ -365,7 +376,7 @@ async def lifespan(app: FastAPI):
     _merge_plus_encoded_phone_folders()
     push_service.ensure_vapid_keys()
     if not get_setting("default_upload_folder"):
-        set_setting("default_upload_folder", "iPhone 17 Pro Max")
+        set_setting("default_upload_folder", "iPhone")
     if not get_setting("default_upload_drive"):
         set_setting("default_upload_drive", _pick_largest_drive())
     if not get_setting("pwa_url"):
@@ -373,7 +384,7 @@ async def lifespan(app: FastAPI):
     if not get_setting("api_pairing_key"):
         set_setting("api_pairing_key", secrets.token_urlsafe(16))
     if get_setting("show_timeline_grouping") is None:
-        set_setting("show_timeline_grouping", "0")
+        set_setting("show_timeline_grouping", "1")
     if get_setting("show_memories") is None:
         set_setting("show_memories", "1")
 
@@ -541,6 +552,7 @@ class SettingsUpdateReq(BaseModel):
     theme: Optional[str] = None
     default_upload_drive: Optional[str] = None
     default_upload_folder: Optional[str] = None
+    phone_display_name: Optional[str] = None
     pwa_url: Optional[str] = None
     autostart: Optional[bool] = None
     require_api_key: Optional[bool] = None
@@ -552,7 +564,7 @@ class PushSubReq(BaseModel):
     endpoint: str
     p256dh: str
     auth: str
-    device_name: str = "iPhone 17 Pro Max"
+    device_name: str = "My iPhone"
 
 
 class ScourMoviesReq(BaseModel):
@@ -1095,11 +1107,14 @@ def _exclude_folder_path(folder_path: Path, label: Optional[str] = None) -> Dict
 # ---------------- System, Tailscale, Drives, Stats & QR Info ----------------
 @app.get("/api/health")
 def health(x_client_device: Optional[str] = Header(None)):
-    if x_client_device:
+    clean_client = _clean_device_name(x_client_device)
+    if clean_client:
         _phone_presence["last_seen_epoch"] = time.time()
-        _phone_presence["device_name"] = _clean_label(x_client_device, _phone_presence["device_name"])
+        _phone_presence["device_name"] = clean_client
 
-    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
+    assigned_name = _clean_label(get_setting("phone_display_name", ""), "")
+
     with db_session() as conn:
         media_count = conn.execute(
             "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0"
@@ -1133,7 +1148,7 @@ def health(x_client_device: Optional[str] = Header(None)):
         ).fetchone()[0]
         ps_row = conn.execute(
             """
-            SELECT phone_total, synced_count, pending_count, reported_at
+            SELECT device_name, phone_total, synced_count, pending_count, reported_at
             FROM phone_sync_state
             WHERE folder_name = ? OR device_name = ?
             ORDER BY reported_at DESC LIMIT 1
@@ -1164,6 +1179,11 @@ def health(x_client_device: Optional[str] = Header(None)):
     phone_live = pwa_active or ts_info["phone_peer_online"]
     upload_live = (now - _upload_activity["last_upload_epoch"]) < 15.0
     sync_active = (now - _sync_session["updated_epoch"]) < 60.0 and _sync_session["stage"] != "idle"
+
+    live_dev_name = _clean_device_name(_phone_presence.get("device_name"))
+    ps_dev_name = _clean_device_name(ps_row["device_name"]) if ps_row else None
+    ts_peer_name = _clean_device_name(ts_info.get("phone_peer_name"))
+    resolved_phone_name = assigned_name or live_dev_name or ps_dev_name or ts_peer_name or current_phone
 
     ai_status = ai_engine.get_ai_status()
     ai_status["pending_queue"] = ai_pending
@@ -1218,7 +1238,7 @@ def health(x_client_device: Optional[str] = Header(None)):
             "live": phone_live,
             "pwa_active": pwa_active,
             "tailscale_online": ts_info["phone_peer_online"],
-            "name": _phone_presence["device_name"] if pwa_active else (ts_info["phone_peer_name"] or current_phone),
+            "name": resolved_phone_name,
         },
         "tailscale": ts_info,
         "tailscale_url": ts_info["tailscale_url"],
@@ -1230,7 +1250,8 @@ def health(x_client_device: Optional[str] = Header(None)):
 @app.get("/api/stats")
 def get_storage_and_library_stats():
     """Comprehensive storage and media statistics across both PC and paired iPhone."""
-    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
+    assigned_name = _clean_label(get_setting("phone_display_name", ""), "")
 
     with db_session() as conn:
         pub_photos = conn.execute(
@@ -1300,6 +1321,16 @@ def get_storage_and_library_stats():
         if not ps_row:
             ps_row = conn.execute("SELECT * FROM phone_sync_state ORDER BY reported_at DESC LIMIT 1").fetchone()
 
+        # Fallback counts & sizes from backed-up media_items for this phone folder
+        fb_photos = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND media_type = 'photo' AND source_label = ?",
+            (current_phone,),
+        ).fetchone()
+        fb_videos = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND media_type = 'video' AND source_label = ?",
+            (current_phone,),
+        ).fetchone()
+
     merged_sources: Dict[str, Dict[str, Any]] = {}
     for r in src_rows:
         lbl = _clean_label(r["source_label"], r["source_label"])
@@ -1343,22 +1374,62 @@ def get_storage_and_library_stats():
     movies_bytes = int(mov_stats[1] or 0) + int(ser_stats[1] or 0) + int(ani_stats[1] or 0)
     total_media_bytes = photos_bytes + videos_bytes + live_bytes + private_bytes
 
+    fb_p_count = int(fb_photos[0] or 0)
+    fb_p_bytes = int(fb_photos[1] or 0)
+    fb_v_count = int(fb_videos[0] or 0)
+    fb_v_bytes = int(fb_videos[1] or 0)
+    fb_total_count = fb_p_count + fb_v_count
+    fb_total_bytes = fb_p_bytes + fb_v_bytes
+
     phone_dict = None
     if ps_row:
+        live_p_count = ps_row["phone_photos_count"]
+        live_v_count = ps_row["phone_videos_count"]
+        live_p_bytes = ps_row["phone_photos_bytes"]
+        live_v_bytes = ps_row["phone_videos_bytes"]
+        live_total_bytes = ps_row["phone_total_bytes"]
+
+        has_live_media_breakdown = (
+            (live_p_bytes is not None and live_p_bytes > 0)
+            or (live_v_bytes is not None and live_v_bytes > 0)
+        )
+
+        eff_p_count = int(live_p_count) if (has_live_media_breakdown and live_p_count is not None) else fb_p_count
+        eff_v_count = int(live_v_count) if (has_live_media_breakdown and live_v_count is not None) else fb_v_count
+        eff_p_bytes = int(live_p_bytes) if (has_live_media_breakdown and live_p_bytes is not None) else fb_p_bytes
+        eff_v_bytes = int(live_v_bytes) if (has_live_media_breakdown and live_v_bytes is not None) else fb_v_bytes
+        eff_total_bytes = int(live_total_bytes) if (has_live_media_breakdown and live_total_bytes is not None) else fb_total_bytes
+
         phone_dict = {
-            "device_name": ps_row["device_name"],
+            "device_name": assigned_name or _clean_device_name(ps_row["device_name"]) or current_phone,
             "folder_name": ps_row["folder_name"],
-            "phone_total": int(ps_row["phone_total"] or 0),
-            "synced_count": int(ps_row["synced_count"] or 0) if ps_row["synced_count"] is not None else None,
-            "pending_count": int(ps_row["pending_count"] or 0) if ps_row["pending_count"] is not None else None,
-            "photos_count": int(ps_row["phone_photos_count"] or 0) if ps_row["phone_photos_count"] is not None else None,
-            "videos_count": int(ps_row["phone_videos_count"] or 0) if ps_row["phone_videos_count"] is not None else None,
-            "photos_bytes": int(ps_row["phone_photos_bytes"] or 0) if ps_row["phone_photos_bytes"] is not None else None,
-            "videos_bytes": int(ps_row["phone_videos_bytes"] or 0) if ps_row["phone_videos_bytes"] is not None else None,
-            "total_bytes": int(ps_row["phone_total_bytes"] or 0) if ps_row["phone_total_bytes"] is not None else None,
+            "phone_total": int(ps_row["phone_total"] or fb_total_count),
+            "synced_count": int(ps_row["synced_count"] or fb_total_count) if ps_row["synced_count"] is not None else fb_total_count,
+            "pending_count": int(ps_row["pending_count"] or 0) if ps_row["pending_count"] is not None else 0,
+            "photos_count": eff_p_count,
+            "videos_count": eff_v_count,
+            "photos_bytes": eff_p_bytes,
+            "videos_bytes": eff_v_bytes,
+            "total_bytes": eff_total_bytes,
             "device_total_bytes": int(ps_row["device_total_bytes"] or 0) if ps_row["device_total_bytes"] is not None else None,
             "device_free_bytes": int(ps_row["device_free_bytes"] or 0) if ps_row["device_free_bytes"] is not None else None,
             "reported_at": ps_row["reported_at"],
+        }
+    elif fb_total_count > 0:
+        phone_dict = {
+            "device_name": assigned_name or current_phone,
+            "folder_name": current_phone,
+            "phone_total": fb_total_count,
+            "synced_count": fb_total_count,
+            "pending_count": 0,
+            "photos_count": fb_p_count,
+            "videos_count": fb_v_count,
+            "photos_bytes": fb_p_bytes,
+            "videos_bytes": fb_v_bytes,
+            "total_bytes": fb_total_bytes,
+            "device_total_bytes": None,
+            "device_free_bytes": None,
+            "reported_at": None,
         }
 
     return {
@@ -1394,7 +1465,7 @@ def get_qr_info():
     pc_url = ts_info["tailscale_url"] or f"http://{socket.gethostbyname(socket.gethostname())}:8000"
     pwa_url = (get_setting("pwa_url", "luminavault://pair") or "luminavault://pair").rstrip("/")
     drive = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
-    folder = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    folder = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     pairing_key = get_setting("api_pairing_key", "") or ""
 
     qs_dict = {"connect": pc_url, "drive": drive, "folder": folder, "device": folder}
@@ -1474,12 +1545,13 @@ def get_settings_api():
         "tmdb_api_key": raw.get("tmdb_api_key", ""),
         "theme": raw.get("theme", "dark"),
         "default_upload_drive": raw.get("default_upload_drive", default_drv),
-        "default_upload_folder": _clean_label(raw.get("default_upload_folder", "iPhone 17 Pro Max")),
+        "default_upload_folder": _clean_label(raw.get("default_upload_folder", "iPhone"), "iPhone"),
+        "phone_display_name": _clean_label(raw.get("phone_display_name", ""), ""),
         "pwa_url": raw.get("pwa_url", "luminavault://pair"),
         "autostart": _is_autostart_enabled(),
         "require_api_key": raw.get("require_api_key", "0") == "1",
         "api_pairing_key": raw.get("api_pairing_key", ""),
-        "show_timeline_grouping": raw.get("show_timeline_grouping", "0") == "1",
+        "show_timeline_grouping": raw.get("show_timeline_grouping", "1") == "1",
         "show_memories": raw.get("show_memories", "1") == "1",
         "data_dir": str(DATA_DIR),
     }
@@ -1496,7 +1568,9 @@ def update_settings_api(req: SettingsUpdateReq, background_tasks: BackgroundTask
     if req.default_upload_drive is not None:
         set_setting("default_upload_drive", req.default_upload_drive)
     if req.default_upload_folder is not None:
-        set_setting("default_upload_folder", _clean_label(req.default_upload_folder))
+        set_setting("default_upload_folder", _clean_label(req.default_upload_folder, "iPhone"))
+    if req.phone_display_name is not None:
+        set_setting("phone_display_name", _clean_label(req.phone_display_name, ""))
     if req.pwa_url is not None and req.pwa_url.strip():
         set_setting("pwa_url", req.pwa_url.strip().rstrip("/"))
     if req.autostart is not None:
@@ -2008,7 +2082,7 @@ def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str
         if not entry["poster_url"] and d.get("poster_url"):
             entry["poster_url"] = d["poster_url"]
         if not entry["backdrop_url"] and d.get("backdrop_url"):
-            entry["backdrop_url"] = d.get("backdrop_url")
+            entry["backdrop_url"] = d["backdrop_url"]
         if not entry["overview"] and d.get("overview"):
             entry["overview"] = d.get("overview")
 
@@ -2472,7 +2546,7 @@ def get_sync_config():
     default_drv = _pick_largest_drive()
     return {
         "drive": get_setting("default_upload_drive", default_drv),
-        "folder_name": _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max")),
+        "folder_name": _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone"),
     }
 
 
@@ -2481,7 +2555,7 @@ def save_sync_config(req: SyncConfigReq):
     if not Path(req.drive).exists():
         raise HTTPException(status_code=400, detail="Selected drive does not exist on PC.")
     set_setting("default_upload_drive", req.drive)
-    set_setting("default_upload_folder", _clean_label(req.folder_name))
+    set_setting("default_upload_folder", _clean_label(req.folder_name, "iPhone"))
     return get_sync_config()
 
 
@@ -2489,8 +2563,12 @@ def save_sync_config(req: SyncConfigReq):
 def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Header(None)):
     """Receives live counts and storage metrics from the user's iPhone."""
     _phone_presence["last_seen_epoch"] = time.time()
-    folder_name = _clean_label(req.folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
-    device_name = _clean_label(req.device_name or x_client_device or folder_name, folder_name)
+    folder_name = _clean_label(req.folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
+    device_name = (
+        _clean_device_name(req.device_name)
+        or _clean_device_name(x_client_device)
+        or folder_name
+    )
     _phone_presence["device_name"] = device_name
     total = max(0, int(req.phone_total))
 
@@ -2588,7 +2666,11 @@ def verify_backed_up_for_cleanup(req: SyncCheckReq):
 @app.post("/api/sync/large-videos")
 def report_large_videos(req: LargeVideosReportReq, x_client_device: Optional[str] = Header(None)):
     _phone_presence["last_seen_epoch"] = time.time()
-    device_name = _clean_label(req.device_name or x_client_device or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    device_name = (
+        _clean_device_name(req.device_name)
+        or _clean_device_name(x_client_device)
+        or _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
+    )
 
     entries: List[tuple] = []
     if req.items:
@@ -2622,7 +2704,7 @@ def report_large_videos(req: LargeVideosReportReq, x_client_device: Optional[str
 
 @app.get("/api/sync/large-videos")
 def list_large_videos():
-    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     with db_session() as conn:
         rows = conn.execute(
             "SELECT * FROM phone_large_videos ORDER BY file_size DESC, reported_at DESC"
@@ -2682,7 +2764,7 @@ def delete_large_video_entry(video_id: int):
 def get_synced_names(folder_name: Optional[str] = Query(None)):
     """Fast, compact list for the native iOS app."""
     _phone_presence["last_seen_epoch"] = time.time()
-    target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
     names_set = set()
     stems_set = set()
 
@@ -2728,10 +2810,11 @@ def get_synced_names(folder_name: Optional[str] = Query(None)):
 @app.post("/api/sync/check")
 def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None)):
     _phone_presence["last_seen_epoch"] = time.time()
-    if x_client_device:
-        _phone_presence["device_name"] = _clean_label(x_client_device, _phone_presence["device_name"])
+    clean_client = _clean_device_name(x_client_device)
+    if clean_client:
+        _phone_presence["device_name"] = clean_client
 
-    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     generic_stems = {"image", "photo", "video", "movie", "download", "screenshot", "camera", "trimmed", "img"}
 
     known_hashes = set()
@@ -2805,7 +2888,9 @@ def _finalize_uploaded_file(
 ) -> Dict[str, Any]:
     now = time.time()
     _phone_presence["last_seen_epoch"] = now
-    _phone_presence["device_name"] = device_name
+    clean_dev = _clean_device_name(device_name)
+    if clean_dev:
+        _phone_presence["device_name"] = clean_dev
     if now - _upload_activity["last_upload_epoch"] > 25.0:
         _upload_activity["session_count"] = 0
     _upload_activity["active"] = True
@@ -2920,8 +3005,8 @@ async def stream_upload_file(
     orig_name = "".join(c for c in orig_name if c not in '<>:"/\\|?*').strip() or f"IMG_{int(time.time())}.bin"
     default_drv = _pick_largest_drive()
     chosen_drive = _decode_header(x_drive) or str(get_setting("default_upload_drive", default_drv) or default_drv)
-    chosen_folder = _clean_label(x_folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
-    device_name = _clean_label(x_client_device or chosen_folder, chosen_folder)
+    chosen_folder = _clean_label(x_folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
+    device_name = _clean_device_name(x_client_device) or chosen_folder
     _phone_presence["device_name"] = device_name
     make_private = (x_make_private or "").strip() == "1"
 
@@ -3061,7 +3146,7 @@ async def upload_media_universal(
         default_drv = _pick_largest_drive()
         drive = _decode_header(x_drive) or None
         folder_name = _clean_label(x_folder_name, "") if x_folder_name else None
-        device_name = _clean_label(x_client_device or "iPhone 17 Pro Max")
+        device_name = _clean_device_name(x_client_device) or "My iPhone"
         taken_at = x_taken_at
 
         raw_bytes: Optional[bytes] = None
@@ -3072,7 +3157,7 @@ async def upload_media_universal(
             drive = form.get("drive") or drive
             folder_name = _clean_label(str(form.get("folder_name")), "") if form.get("folder_name") else folder_name
             if form.get("device_name"):
-                device_name = _clean_label(str(form.get("device_name")), device_name)
+                device_name = _clean_device_name(str(form.get("device_name"))) or device_name
             taken_at = form.get("taken_at") or taken_at
 
             uploaded_obj = form.get("file")
@@ -3111,7 +3196,7 @@ async def upload_media_universal(
             orig_name = clean_orig
 
         chosen_drive = str(drive or get_setting("default_upload_drive", default_drv) or default_drv)
-        chosen_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+        chosen_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
         safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
 
         target_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
@@ -3196,7 +3281,7 @@ def init_chunk_upload(
     session_dir.mkdir(parents=True, exist_ok=True)
     default_drv = _pick_largest_drive()
     clean_name = Path(filename).name
-    clean_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    clean_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
     meta = {
         "filename": clean_name,
         "total_chunks": total_chunks,
@@ -3266,7 +3351,7 @@ async def upload_chunk_part(
 def complete_chunk_upload(
     background_tasks: BackgroundTasks,
     upload_id: str = Form(...),
-    device_name: str = Form("iPhone 17 Pro Max"),
+    device_name: str = Form("My iPhone"),
     taken_at: Optional[str] = Form(None),
 ):
     session_dir = TEMP_CHUNKS_DIR / upload_id
@@ -3275,7 +3360,7 @@ def complete_chunk_upload(
         raise HTTPException(status_code=404, detail="Upload session not found.")
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
-    safe_folder = "".join(c for c in _clean_label(meta["folder_name"]) if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
+    safe_folder = "".join(c for c in _clean_label(meta["folder_name"], "iPhone") if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
     target_dir = Path(meta["drive"]) / "LuminaVaultBackups" / safe_folder
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3299,7 +3384,7 @@ def complete_chunk_upload(
     shutil.rmtree(session_dir, ignore_errors=True)
 
     fhash = scanner.compute_file_hash(dest_path)
-    clean_dev = _clean_label(device_name)
+    clean_dev = _clean_device_name(device_name) or safe_folder
     with db_session() as conn:
         dup = conn.execute(
             "SELECT id FROM media_items WHERE file_hash = ? LIMIT 1", (fhash,)
@@ -3351,8 +3436,9 @@ def get_vapid_public_key():
 @app.post("/api/push/subscribe")
 def subscribe_push(req: PushSubReq):
     _phone_presence["last_seen_epoch"] = time.time()
-    _phone_presence["device_name"] = _clean_label(req.device_name)
-    push_service.save_subscription(req.endpoint, req.p256dh, req.auth, _phone_presence["device_name"])
+    clean_dev = _clean_device_name(req.device_name) or "My iPhone"
+    _phone_presence["device_name"] = clean_dev
+    push_service.save_subscription(req.endpoint, req.p256dh, req.auth, clean_dev)
     return {"subscribed": True}
 
 

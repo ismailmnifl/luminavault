@@ -2,7 +2,6 @@ import React, { useEffect, useState, useCallback, useRef, useMemo } from "react"
 import { createPortal } from "react-dom";
 import {
   Image as ImageIcon,
-  Sparkles,
   Lock,
   Play,
   X,
@@ -131,11 +130,15 @@ export default function PhotosView({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [marqueeBox, setMarqueeBox] = useState(null);
 
   const [largeVideos, setLargeVideos] = useState([]);
   const [activeYear, setActiveYear] = useState(null);
 
   const sentinelRef = useRef(null);
+  const gridAreaRef = useRef(null);
+  const dragStateRef = useRef(null);
+  const justDraggedRef = useRef(false);
   const lastFilterKeyRef = useRef("");
 
   const dynamicPhoneName =
@@ -153,7 +156,6 @@ export default function PhotosView({
     [useTimeline, items]
   );
 
-  // Build unique year markers for the right-side timeline rail
   const yearMarkers = useMemo(() => {
     const seen = new Set();
     const list = [];
@@ -339,6 +341,73 @@ export default function PhotosView({
     setCopiedImage(false);
   }, [selectedIndex]);
 
+  // Drag-to-Select (Marquee) Handlers
+  const handleGridPointerDown = (e) => {
+    if (!selectMode || e.button !== 0) return;
+    if (e.target.closest("button, select, input, a")) return;
+    dragStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      baseSelected: new Set(selectedIds),
+      active: false,
+    };
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e) => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+
+      const dx = e.clientX - ds.startX;
+      const dy = e.clientY - ds.startY;
+      if (!ds.active && Math.hypot(dx, dy) < 6) return;
+      ds.active = true;
+
+      const left = Math.min(ds.startX, e.clientX);
+      const top = Math.min(ds.startY, e.clientY);
+      const right = Math.max(ds.startX, e.clientX);
+      const bottom = Math.max(ds.startY, e.clientY);
+
+      setMarqueeBox({ left, top, width: right - left, height: bottom - top });
+
+      const container = gridAreaRef.current;
+      if (!container) return;
+
+      const nextSet = new Set(ds.baseSelected);
+      const cards = container.querySelectorAll("[data-media-id]");
+      for (const card of cards) {
+        const rect = card.getBoundingClientRect();
+        if (rect.right >= left && rect.left <= right && rect.bottom >= top && rect.top <= bottom) {
+          const id = Number(card.getAttribute("data-media-id"));
+          if (!Number.isNaN(id)) nextSet.add(id);
+        }
+      }
+      setSelectedIds(nextSet);
+    };
+
+    const onPointerUp = () => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      if (ds.active) {
+        justDraggedRef.current = true;
+        setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 0);
+      }
+      dragStateRef.current = null;
+      setMarqueeBox(null);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, []);
+
   const toggleSelectId = (id) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -493,7 +562,12 @@ export default function PhotosView({
     return (
       <div
         key={item.id}
-        onClick={() => (selectMode ? toggleSelectId(item.id) : setSelectedIndex(idx))}
+        data-media-id={item.id}
+        onClick={() => {
+          if (justDraggedRef.current) return;
+          if (selectMode) toggleSelectId(item.id);
+          else setSelectedIndex(idx);
+        }}
         className={`group relative aspect-square rounded-xl overflow-hidden bg-slate-200 dark:bg-[#131926] cursor-pointer border transition-all ${
           isChecked
             ? "border-indigo-500 ring-2 ring-indigo-500 scale-[0.98]"
@@ -505,7 +579,8 @@ export default function PhotosView({
             src={item.thumb_url}
             alt={item.filename}
             loading="lazy"
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+            draggable={false}
+            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 pointer-events-none"
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center text-slate-500">
@@ -574,7 +649,7 @@ export default function PhotosView({
 
   return (
     <div className="space-y-5 relative">
-      {/* Clean Minimal Phone Overview Header (Destination Settings moved to Drives & Sync) */}
+      {/* Clean Minimal Phone Overview Header */}
       {currentPhoneOnly && (
         <div className="glass-card px-5 py-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
@@ -637,13 +712,13 @@ export default function PhotosView({
         </div>
       )}
 
-      {/* Pending Large 4K Videos Strip (only shown if any are pending) */}
+      {/* Pending Large 4K Videos Strip */}
       {currentPhoneOnly && pendingLargeVideos.length > 0 && (
         <div className="glass-card p-3.5 flex items-center justify-between gap-3 border-amber-500/25">
           <div className="flex items-center gap-2.5 text-xs">
             <Film className="w-4 h-4 text-amber-400 shrink-0" />
             <span className="font-medium text-amber-400">
-              {pendingLargeVideos.length} large 4K video(s) queued on iPhone
+              {pendingLargeVideos.length} large 4K video(s) queued on phone
             </span>
             <span className="text-slate-500 hidden sm:inline">
               — streamed automatically in background when syncing
@@ -791,6 +866,9 @@ export default function PhotosView({
             >
               {selectedIds.size === items.length ? "Deselect All" : "Select All Loaded"}
             </button>
+            <span className="hidden sm:inline text-[11px] text-slate-500">
+              Tip: Click &amp; drag across photos to select multiple
+            </span>
           </div>
 
           <div className="flex items-center gap-2">
@@ -814,7 +892,11 @@ export default function PhotosView({
 
       {/* Main Content Area + Right-Side Vertical Year Timeline Scrubber */}
       <div className="relative flex gap-3">
-        <div className="flex-1 min-w-0">
+        <div
+          ref={gridAreaRef}
+          onPointerDown={handleGridPointerDown}
+          className={`flex-1 min-w-0 ${selectMode ? "select-none" : ""}`}
+        >
           {loading && items.length === 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
               {Array.from({ length: 18 }).map((_, i) => (
@@ -911,7 +993,7 @@ export default function PhotosView({
           )}
         </div>
 
-        {/* Sleek Vertical Year Timeline Scrubber (Inspired by reference) */}
+        {/* Sleek Vertical Year Timeline Scrubber */}
         {useTimeline && yearMarkers.length >= 2 && (
           <aside className="hidden lg:flex flex-col items-center sticky top-24 self-start py-2 px-1 select-none shrink-0">
             <div className="flex flex-col items-center gap-1.5 relative">
@@ -942,6 +1024,21 @@ export default function PhotosView({
           </aside>
         )}
       </div>
+
+      {/* Marquee Drag-Select Overlay Box */}
+      {marqueeBox &&
+        createPortal(
+          <div
+            style={{
+              left: marqueeBox.left,
+              top: marqueeBox.top,
+              width: marqueeBox.width,
+              height: marqueeBox.height,
+            }}
+            className="fixed z-[90] pointer-events-none border-2 border-indigo-400 bg-indigo-500/20 rounded-md"
+          />,
+          document.body
+        )}
 
       {/* Places Interactive Map Modal */}
       {placesOpen &&

@@ -4,11 +4,14 @@ struct PeopleView: View {
     let pcOnline: Bool
     let onSearchSmart: (String) -> Void
 
+    @ObservedObject var config = AppConfig.shared
     @State private var people: [PersonCluster] = []
     @State private var isLoading = false
 
     @State private var renamingPerson: PersonCluster? = nil
     @State private var newNameText = ""
+
+    @State private var deletingPerson: PersonCluster? = nil
 
     private let smartCategories: [(String, String)] = [
         ("Dogs", "dog"),
@@ -21,6 +24,10 @@ struct PeopleView: View {
         ("Nature", "mountain trees sky")
     ]
 
+    private var sortedPeople: [PersonCluster] {
+        config.peopleSort.sorted(people)
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -28,12 +35,13 @@ struct PeopleView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "wifi.slash")
                             .font(.system(size: 38))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                         Text("PC is Offline")
                             .font(.headline)
+                            .foregroundStyle(Color.lvText)
                         Text("Connect Tailscale to browse People & Smart AI Folders.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                     }
                     .padding(.top, 100)
                 } else {
@@ -42,29 +50,55 @@ struct PeopleView: View {
                             ProgressView("Loading people...")
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 40)
-                        } else if people.isEmpty {
+                        } else if sortedPeople.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "person.2.crop.square.stack")
                                     .font(.system(size: 36))
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(Color.lvIndigo)
                                 Text("No face folders yet")
                                     .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
                                 Text("Run the AI Indexer on your Windows PC to group faces automatically.")
                                     .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.lvMuted)
                                     .multilineTextAlignment(.center)
                             }
                             .frame(maxWidth: .infinity)
                             .padding(24)
-                            .background(Color(white: 0.08))
+                            .background(Color.lvCard)
+                            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 22))
                         } else {
-                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                                ForEach(people) { person in
-                                    NavigationLink(destination: PersonDetailView(person: person)) {
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                                spacing: 12
+                            ) {
+                                ForEach(sortedPeople) { person in
+                                    NavigationLink(
+                                        destination: PersonDetailView(
+                                            person: person,
+                                            onChanged: {
+                                                Task { await loadPeople() }
+                                            }
+                                        )
+                                    ) {
                                         personCard(person)
                                     }
                                     .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button {
+                                            newNameText = person.isNamed ? person.name : ""
+                                            renamingPerson = person
+                                        } label: {
+                                            Label("Rename", systemImage: "pencil")
+                                        }
+
+                                        Button(role: .destructive) {
+                                            deletingPerson = person
+                                        } label: {
+                                            Label("Delete All Photos", systemImage: "trash")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -73,10 +107,10 @@ struct PeopleView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             HStack(spacing: 6) {
                                 Image(systemName: "sparkles")
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(Color.lvIndigo)
                                 Text("SMART AI FOLDERS")
                                     .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.lvMuted)
                             }
 
                             FlowLayout(spacing: 8) {
@@ -89,24 +123,47 @@ struct PeopleView: View {
                                             .font(.caption.weight(.semibold))
                                             .padding(.horizontal, 14)
                                             .padding(.vertical, 9)
-                                            .background(Color(white: 0.11))
-                                            .foregroundStyle(.white)
-                                            .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 1))
+                                            .background(Color.lvSurface)
+                                            .foregroundStyle(Color.lvText)
+                                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
                                             .clipShape(Capsule())
                                     }
                                 }
                             }
                         }
                         .padding(16)
-                        .background(Color(white: 0.08))
+                        .background(Color.lvCard)
+                        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
                         .clipShape(RoundedRectangle(cornerRadius: 22))
                     }
                     .padding(16)
                 }
             }
-            .background(Color.black.ignoresSafeArea())
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("People")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if pcOnline {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            ForEach(PeopleSort.allCases) { option in
+                                Button {
+                                    config.peopleSort = option
+                                } label: {
+                                    Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                Text("Sort")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(Color.lvIndigo)
+                        }
+                    }
+                }
+            }
             .refreshable {
                 await loadPeople()
             }
@@ -125,30 +182,54 @@ struct PeopleView: View {
                 }
                 Button("Cancel", role: .cancel) { renamingPerson = nil }
             }
+            .confirmationDialog(
+                "Delete all \(deletingPerson?.photoCount ?? 0) photo(s) of \(deletingPerson?.name ?? "this person")?",
+                isPresented: Binding(
+                    get: { deletingPerson != nil },
+                    set: { if !$0 { deletingPerson = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("Delete Permanently from PC Disk", role: .destructive) {
+                    if let p = deletingPerson {
+                        Task { await deleteAllForPerson(p, fromDisk: true) }
+                    }
+                }
+                Button("Remove from App Only (Keep on PC)") {
+                    if let p = deletingPerson {
+                        Task { await deleteAllForPerson(p, fromDisk: false) }
+                    }
+                }
+                Button("Cancel", role: .cancel) { deletingPerson = nil }
+            }
         }
     }
 
     private func personCard(_ person: PersonCluster) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                AuthAsyncImage(pathOrURL: person.avatarUrl)
-                    .aspectRatio(1, contentMode: .fill)
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
+            Rectangle()
+                .fill(Color.lvSurface)
+                .aspectRatio(1, contentMode: .fit)
+                .overlay(
+                    AuthAsyncImage(pathOrURL: person.avatarUrl)
+                )
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(alignment: .bottomTrailing) {
+                    Text("\(person.photoCount)")
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.ultraThinMaterial)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                        .padding(7)
+                }
 
-                Text("\(person.photoCount)")
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial)
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
-                    .padding(8)
-            }
-
-            HStack {
+            HStack(spacing: 6) {
                 Text(person.name)
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Color.lvText)
                     .lineLimit(1)
                 Spacer()
                 Button {
@@ -157,16 +238,16 @@ struct PeopleView: View {
                 } label: {
                     Image(systemName: "pencil")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                         .padding(4)
                 }
             }
             .padding(.horizontal, 4)
         }
         .padding(10)
-        .background(Color(white: 0.08))
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.white.opacity(0.07), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .background(Color.lvCard)
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private func loadPeople() async {
@@ -185,47 +266,275 @@ struct PeopleView: View {
         renamingPerson = nil
         await loadPeople()
     }
+
+    private func deleteAllForPerson(_ person: PersonCluster, fromDisk: Bool) async {
+        try? await APIClient.shared.deletePersonMedia(id: person.id, deleteFromDisk: fromDisk)
+        deletingPerson = nil
+        await loadPeople()
+    }
 }
 
 struct PersonDetailView: View {
     let person: PersonCluster
+    var onChanged: (() -> Void)? = nil
+
+    @Environment(\.dismiss) private var dismiss
     @State private var items: [MediaItem] = []
+    @State private var sortOrder: MediaSort = .newest
     @State private var isLoading = true
     @State private var lightboxItem: MediaItem? = nil
 
+    @State private var selectMode = false
+    @State private var selectedIds: Set<Int> = []
+    @State private var showDeleteSelectedConfirm = false
+    @State private var showDeleteAllConfirm = false
+    @State private var actionToast: String? = nil
+
     var body: some View {
-        ScrollView {
-            if isLoading {
-                ProgressView()
-                    .padding(.top, 60)
-            } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
-                    ForEach(items) { item in
-                        GeometryReader { geo in
-                            AuthAsyncImage(pathOrURL: item.thumbUrl)
-                                .frame(width: geo.size.width, height: geo.size.width)
-                                .clipped()
+        VStack(spacing: 0) {
+            if selectMode {
+                HStack {
+                    Text("\(selectedIds.count) selected")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.lvIndigo)
+                    Spacer()
+
+                    Button(selectedIds.count == items.count ? "Deselect" : "All") {
+                        if selectedIds.count == items.count {
+                            selectedIds.removeAll()
+                        } else {
+                            selectedIds = Set(items.map { $0.id })
                         }
-                        .aspectRatio(1, contentMode: .fit)
-                        .onTapGesture { lightboxItem = item }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.trailing, 8)
+
+                    Button("Copy") {
+                        Task { await copyFirstSelected() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .disabled(selectedIds.isEmpty)
+                    .padding(.trailing, 8)
+
+                    Button("Hide") {
+                        Task { await hideSelectedToVault() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .disabled(selectedIds.isEmpty)
+                    .padding(.trailing, 8)
+
+                    Button("Delete") {
+                        showDeleteSelectedConfirm = true
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.lvRose)
+                    .disabled(selectedIds.isEmpty)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.lvIndigo.opacity(0.14))
+            }
+
+            ScrollView {
+                if isLoading {
+                    ProgressView()
+                        .padding(.top, 60)
+                } else if items.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "photo")
+                            .font(.largeTitle)
+                            .foregroundStyle(Color.lvMuted)
+                        Text("No photos remaining")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    .padding(.top, 80)
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+                        ForEach(items) { item in
+                            let checked = selectedIds.contains(item.id)
+                            Rectangle()
+                                .fill(Color.lvSurface)
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    AuthAsyncImage(pathOrURL: item.thumbUrl)
+                                )
+                                .clipped()
+                                .overlay(alignment: .topTrailing) {
+                                    if item.mediaType == "video" {
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(.white)
+                                            .shadow(radius: 3)
+                                            .padding(5)
+                                    }
+                                }
+                                .overlay(alignment: .bottomLeading) {
+                                    if (sortOrder == .largest || sortOrder == .smallest),
+                                       let sz = item.fileSize, sz > 0 {
+                                        Text(ByteFormat.string(sz))
+                                            .font(.system(size: 9, weight: .bold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 2)
+                                            .background(.black.opacity(0.72))
+                                            .foregroundStyle(Color.lvCyan)
+                                            .clipShape(Capsule())
+                                            .padding(4)
+                                    }
+                                }
+                                .overlay(alignment: .topLeading) {
+                                    if selectMode {
+                                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                                            .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
+                                            .padding(6)
+                                    }
+                                }
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                                )
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if selectMode {
+                                        if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                                    } else {
+                                        lightboxItem = item
+                                    }
+                                }
+                        }
                     }
                 }
             }
         }
-        .background(Color.black.ignoresSafeArea())
+        .overlay(alignment: .bottom) {
+            if let toast = actionToast {
+                Text(toast)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                    .padding(.bottom, 16)
+            }
+        }
+        .background(Color.lvBg.ignoresSafeArea())
         .navigationTitle(person.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 12) {
+                    Menu {
+                        ForEach(MediaSort.allCases) { option in
+                            Button {
+                                sortOrder = option
+                                Task { await loadMedia() }
+                            } label: {
+                                Label(option.label, systemImage: sortOrder == option ? "checkmark" : option.icon)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .foregroundStyle(Color.lvIndigo)
+                    }
+
+                    Button(selectMode ? "Done" : "Select") {
+                        selectMode.toggle()
+                        if !selectMode { selectedIds.removeAll() }
+                    }
+                    .font(.subheadline.weight(.semibold))
+
+                    Menu {
+                        Button(role: .destructive) {
+                            showDeleteAllConfirm = true
+                        } label: {
+                            Label("Delete All Photos of \(person.name)", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(Color.lvIndigo)
+                    }
+                }
+            }
+        }
+        .confirmationDialog("Delete \(selectedIds.count) selected item(s)?", isPresented: $showDeleteSelectedConfirm, titleVisibility: .visible) {
+            Button("Delete Permanently from PC Disk", role: .destructive) {
+                Task { await deleteSelected(fromDisk: true) }
+            }
+            Button("Remove from App Only (Keep on PC)") {
+                Task { await deleteSelected(fromDisk: false) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Delete ALL photos of \(person.name)?", isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
+            Button("Delete Permanently from PC Disk", role: .destructive) {
+                Task { await deleteAllForPerson(fromDisk: true) }
+            }
+            Button("Remove from App Only (Keep on PC)") {
+                Task { await deleteAllForPerson(fromDisk: false) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
         .fullScreenCover(item: $lightboxItem) { item in
             MediaLightboxView(items: items, initialItem: item) { deletedId in
                 items.removeAll { $0.id == deletedId }
+                onChanged?()
             }
         }
         .task {
-            if let res = try? await APIClient.shared.listMedia(personId: person.id, limit: 250) {
-                items = res.items
-            }
-            isLoading = false
+            await loadMedia()
         }
+    }
+
+    private func loadMedia() async {
+        isLoading = true
+        if let res = try? await APIClient.shared.listMedia(personId: person.id, sort: sortOrder, limit: 250) {
+            items = res.items
+        }
+        isLoading = false
+    }
+
+    private func deleteSelected(fromDisk: Bool) async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        if (try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: fromDisk)) != nil {
+            items.removeAll { selectedIds.contains($0.id) }
+            selectedIds.removeAll()
+            selectMode = false
+            onChanged?()
+        }
+    }
+
+    private func hideSelectedToVault() async {
+        let ids = Array(selectedIds)
+        for id in ids {
+            try? await APIClient.shared.hideMediaItem(id: id)
+        }
+        items.removeAll { selectedIds.contains($0.id) }
+        selectedIds.removeAll()
+        selectMode = false
+        onChanged?()
+    }
+
+    private func copyFirstSelected() async {
+        guard let firstId = selectedIds.first,
+              let item = items.first(where: { $0.id == firstId }),
+              let fileUrl = item.fileUrl else { return }
+        let sep = fileUrl.contains("?") ? "&" : "?"
+        if let img = await APIClient.shared.loadImage(pathOrURL: "\(fileUrl)\(sep)web=1") {
+            UIPasteboard.general.image = img
+            actionToast = "Copied photo to clipboard!"
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            actionToast = nil
+        }
+    }
+
+    private func deleteAllForPerson(fromDisk: Bool) async {
+        try? await APIClient.shared.deletePersonMedia(id: person.id, deleteFromDisk: fromDisk)
+        onChanged?()
+        dismiss()
     }
 }
 

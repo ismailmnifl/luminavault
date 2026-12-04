@@ -1,4 +1,166 @@
 import Foundation
+import SwiftUI
+import UIKit
+
+// MARK: - Adaptive color helpers (same palette as the PC app, light + dark)
+private func lvRGB(_ r: Int, _ g: Int, _ b: Int, _ a: CGFloat = 1) -> UIColor {
+    UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: a)
+}
+
+private func lvDynamic(light: UIColor, dark: UIColor) -> Color {
+    Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark ? dark : light
+    })
+}
+
+// MARK: - PC App Color Palette
+// Dark  : #090d16 / #111827 / Indigo & Cyan
+// Light : slate-50 / white / slate-200 (same as the PC app's light theme)
+extension Color {
+    static let lvBg = lvDynamic(light: lvRGB(248, 250, 252), dark: lvRGB(9, 13, 22))
+    static let lvSidebar = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(12, 18, 32))
+    static let lvCard = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(17, 24, 39))
+    static let lvSurface = lvDynamic(light: lvRGB(241, 245, 249), dark: lvRGB(23, 32, 51))
+    static let lvBorder = lvDynamic(light: lvRGB(226, 232, 240), dark: UIColor.white.withAlphaComponent(0.08))
+    static let lvText = lvDynamic(light: lvRGB(15, 23, 42), dark: lvRGB(241, 245, 249))
+    static let lvMuted = lvDynamic(light: lvRGB(100, 116, 139), dark: lvRGB(148, 163, 184))
+
+    static let lvIndigo = Color(red: 99 / 255, green: 102 / 255, blue: 241 / 255)
+    static let lvCyan = Color(red: 6 / 255, green: 182 / 255, blue: 212 / 255)
+    static let lvEmerald = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+    static let lvAmber = Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
+    static let lvRose = Color(red: 244 / 255, green: 63 / 255, blue: 94 / 255)
+}
+
+// MARK: - Appearance (System / Light / Dark)
+enum AppearanceMode: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+
+    /// nil means "follow the iPhone's system setting".
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+// MARK: - Sorting
+enum MediaSort: String, CaseIterable, Identifiable {
+    case newest
+    case oldest
+    case largest
+    case smallest
+
+    var id: String { rawValue }
+
+    /// Value sent to the PC server (?sort=...)
+    var apiValue: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .newest: return "Newest first"
+        case .oldest: return "Oldest first"
+        case .largest: return "Largest first"
+        case .smallest: return "Smallest first"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .largest: return "Largest"
+        case .smallest: return "Smallest"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .newest: return "clock.arrow.circlepath"
+        case .oldest: return "clock"
+        case .largest: return "arrow.up.right.square"
+        case .smallest: return "arrow.down.left.square"
+        }
+    }
+}
+
+enum PeopleSort: String, CaseIterable, Identifiable {
+    case mostPhotos
+    case fewestPhotos
+    case nameAZ
+    case namedFirst
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .mostPhotos: return "Most photos"
+        case .fewestPhotos: return "Fewest photos"
+        case .nameAZ: return "Name A–Z"
+        case .namedFirst: return "Named first"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .mostPhotos: return "photo.stack"
+        case .fewestPhotos: return "photo"
+        case .nameAZ: return "textformat.abc"
+        case .namedFirst: return "person.crop.circle.badge.checkmark"
+        }
+    }
+
+    func sorted(_ people: [PersonCluster]) -> [PersonCluster] {
+        switch self {
+        case .mostPhotos:
+            return people.sorted { $0.photoCount > $1.photoCount }
+        case .fewestPhotos:
+            return people.sorted { $0.photoCount < $1.photoCount }
+        case .nameAZ:
+            return people.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        case .namedFirst:
+            return people.sorted {
+                if $0.isNamed != $1.isNamed { return $0.isNamed && !$1.isNamed }
+                return $0.photoCount > $1.photoCount
+            }
+        }
+    }
+}
+
+// MARK: - Byte formatting (shared by Sync, Library, queue sheets)
+enum ByteFormat {
+    static func string(_ bytes: Int64) -> String {
+        guard bytes > 0 else { return "0 MB" }
+        let kb = Double(bytes) / 1024
+        let mb = kb / 1024
+        let gb = mb / 1024
+        if gb >= 1 { return String(format: "%.2f GB", gb) }
+        if mb >= 1 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.0f KB", max(1, kb))
+    }
+}
 
 // MARK: - System & Health
 struct HealthResponse: Codable {
@@ -39,7 +201,9 @@ struct PhoneSyncStats: Codable {
     let liveCompanions: Int?
     let totalBackedUp: Int?
     let phoneTotal: Int?
+    let phoneSynced: Int?
     let remaining: Int?
+    let reportedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case folderName = "folder_name"
@@ -48,7 +212,9 @@ struct PhoneSyncStats: Codable {
         case liveCompanions = "live_companions"
         case totalBackedUp = "total_backed_up"
         case phoneTotal = "phone_total"
+        case phoneSynced = "phone_synced"
         case remaining
+        case reportedAt = "reported_at"
     }
 }
 
@@ -57,6 +223,8 @@ struct SyncSessionState: Codable {
     let stage: String?
     let message: String?
     let lastFilename: String?
+    let currentFileSize: Int64?
+    let receivedBytes: Int64?
     let sessionUploaded: Int?
     let sessionSkipped: Int?
     let lastError: String?
@@ -64,6 +232,8 @@ struct SyncSessionState: Codable {
     enum CodingKeys: String, CodingKey {
         case active, stage, message
         case lastFilename = "last_filename"
+        case currentFileSize = "current_file_size"
+        case receivedBytes = "received_bytes"
         case sessionUploaded = "session_uploaded"
         case sessionSkipped = "session_skipped"
         case lastError = "last_error"
@@ -146,6 +316,38 @@ struct SyncCheckResponse: Codable {
         case results
         case syncedCount = "synced_count"
         case unsyncedCount = "unsynced_count"
+    }
+}
+
+// MARK: - Resumable background uploads
+/// Answer from the PC for one streamed upload request.
+struct StreamUploadAck: Codable {
+    let received: Int64?
+    let complete: Bool?
+    let synced: Bool?
+    let duplicate: Bool?
+    let filename: String?
+    let mediaId: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case received, complete, synced, duplicate, filename
+        case mediaId = "media_id"
+    }
+}
+
+/// How many bytes of an interrupted upload the PC already has (used to resume).
+struct StreamStatusResponse: Codable {
+    let exists: Bool
+    let received: Int64
+    let total: Int64?
+}
+
+// MARK: - Video streaming (HLS)
+struct HLSStartResponse: Codable {
+    let playlistUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case playlistUrl = "playlist_url"
     }
 }
 

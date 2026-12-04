@@ -1,9 +1,26 @@
 import SwiftUI
+import UIKit
 import BackgroundTasks
+
+final class LuminaAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        if identifier == BackgroundUploader.sessionIdentifier {
+            BackgroundUploader.shared.setBackgroundCompletionHandler(completionHandler)
+        } else {
+            completionHandler()
+        }
+    }
+}
 
 @main
 struct LuminaVaultApp: App {
+    @UIApplicationDelegateAdaptor(LuminaAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var config = AppConfig.shared
 
     init() {
         BGTaskScheduler.shared.register(
@@ -21,7 +38,7 @@ struct LuminaVaultApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .preferredColorScheme(.dark)
+                .preferredColorScheme(config.appearance.colorScheme)
                 .onOpenURL { url in
                     _ = AppConfig.shared.applyPairingURL(url.absoluteString)
                 }

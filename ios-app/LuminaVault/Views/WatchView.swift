@@ -26,6 +26,7 @@ struct WatchView: View {
     @State private var selectedMovie: MovieItem? = nil
     @State private var selectedSeries: SeriesGroup? = nil
     @State private var playbackItem: ActivePlaybackItem? = nil
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -35,12 +36,13 @@ struct WatchView: View {
                         Spacer()
                         Image(systemName: "wifi.slash")
                             .font(.system(size: 38))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                         Text("PC is Offline")
                             .font(.headline)
+                            .foregroundStyle(Color.lvText)
                         Text("Connect Tailscale to stream Movies, TV Series & Anime.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                         Spacer()
                     }
                 } else {
@@ -48,21 +50,33 @@ struct WatchView: View {
                     contentScroll
                 }
             }
-            .background(Color.black.ignoresSafeArea())
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Watch")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        searchFocused = false
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
             .sheet(item: $selectedMovie) { mv in
                 MovieDetailSheet(
                     movie: mv,
                     onPlay: {
                         selectedMovie = nil
-                        startPlayback(
-                            id: mv.id,
-                            title: mv.title ?? mv.cleanTitle ?? mv.filename,
-                            streamUrl: mv.streamUrl ?? "/api/movies/\(mv.id)/stream",
-                            resumeAt: mv.watchProgress ?? 0,
-                            fileHint: mv.filename
-                        )
+                        Task {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            startPlayback(
+                                id: mv.id,
+                                title: mv.title ?? mv.cleanTitle ?? mv.filename,
+                                streamUrl: mv.streamUrl ?? "/api/movies/\(mv.id)/stream",
+                                resumeAt: mv.watchProgress ?? 0,
+                                fileHint: mv.filename
+                            )
+                        }
                     },
                     onChanged: {
                         selectedMovie = nil
@@ -75,15 +89,18 @@ struct WatchView: View {
                     series: series,
                     onPlayEpisode: { ep, seasonKey in
                         selectedSeries = nil
-                        startPlayback(
-                            id: ep.id,
-                            title: "\(series.seriesTitle) — S\(seasonKey)E\(ep.episodeNumber ?? 1)",
-                            streamUrl: ep.streamUrl ?? "/api/movies/\(ep.id)/stream",
-                            resumeAt: ep.watchProgress ?? 0,
-                            fileHint: ep.filename,
-                            seriesContext: series,
-                            seasonKey: seasonKey
-                        )
+                        Task {
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            startPlayback(
+                                id: ep.id,
+                                title: "\(series.seriesTitle) — S\(seasonKey)E\(ep.episodeNumber ?? 1)",
+                                streamUrl: ep.streamUrl ?? "/api/movies/\(ep.id)/stream",
+                                resumeAt: ep.watchProgress ?? 0,
+                                fileHint: ep.filename,
+                                seriesContext: series,
+                                seasonKey: seasonKey
+                            )
+                        }
                     },
                     onChanged: {
                         selectedSeries = nil
@@ -121,26 +138,31 @@ struct WatchView: View {
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.lvMuted)
                 TextField("Search \(subTab)...", text: $query)
                     .font(.subheadline)
+                    .foregroundStyle(Color.lvText)
+                    .focused($searchFocused)
                     .submitLabel(.search)
                     .onSubmit {
+                        searchFocused = false
                         Task { await loadMovies() }
                     }
                 if !query.isEmpty {
                     Button {
                         query = ""
+                        searchFocused = false
                         Task { await loadMovies() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                     }
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(Color(white: 0.11))
+            .background(Color.lvCard)
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 14))
             .padding(.horizontal, 14)
         }
@@ -171,7 +193,10 @@ struct WatchView: View {
                                     rating: mv.rating,
                                     badge: nil
                                 )
-                                .onTapGesture { selectedMovie = mv }
+                                .onTapGesture {
+                                    searchFocused = false
+                                    selectedMovie = mv
+                                }
                             }
                         }
                     }
@@ -189,7 +214,10 @@ struct WatchView: View {
                                     rating: show.rating,
                                     badge: "\(show.seasonCount)S • \(show.episodeCount)E"
                                 )
-                                .onTapGesture { selectedSeries = show }
+                                .onTapGesture {
+                                    searchFocused = false
+                                    selectedSeries = show
+                                }
                             }
                         }
                     }
@@ -197,6 +225,7 @@ struct WatchView: View {
             }
             .padding(14)
         }
+        .scrollDismissesKeyboard(.immediately)
         .refreshable {
             await loadMovies()
         }
@@ -206,7 +235,7 @@ struct WatchView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("CONTINUE WATCHING")
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.indigo)
+                .foregroundStyle(Color.lvIndigo)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
@@ -214,8 +243,12 @@ struct WatchView: View {
                         let pct = cw.duration > 0 ? min(0.98, cw.watchProgress / cw.duration) : 0.25
                         VStack(alignment: .leading, spacing: 6) {
                             ZStack(alignment: .bottom) {
-                                AuthAsyncImage(pathOrURL: cw.posterUrl)
+                                Rectangle()
+                                    .fill(Color.lvSurface)
                                     .frame(width: 170, height: 96)
+                                    .overlay(
+                                        AuthAsyncImage(pathOrURL: cw.posterUrl)
+                                    )
                                     .clipped()
                                     .overlay(
                                         Image(systemName: "play.circle.fill")
@@ -224,20 +257,21 @@ struct WatchView: View {
                                     )
 
                                 ProgressView(value: pct)
-                                    .tint(.indigo)
+                                    .tint(Color.lvIndigo)
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
                             Text(cw.title)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Color.lvText)
                                 .lineLimit(1)
                             Text(formatWatchTime(cw.watchProgress))
                                 .font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.lvMuted)
                         }
                         .frame(width: 170)
                         .onTapGesture {
+                            searchFocused = false
                             startPlayback(
                                 id: cw.id,
                                 title: cw.episodeLabel?.isEmpty == false ? "\(cw.title) — \(cw.episodeLabel!)" : cw.title,
@@ -254,55 +288,56 @@ struct WatchView: View {
 
     private func posterCard(title: String, subtitle: String, posterUrl: String?, rating: Double?, badge: String?) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack {
-                if let poster = posterUrl, !poster.isEmpty {
-                    AuthAsyncImage(pathOrURL: poster)
-                } else {
-                    Rectangle()
-                        .fill(Color(white: 0.12))
-                        .overlay(
-                            Image(systemName: "film")
-                                .font(.system(size: 30))
-                                .foregroundStyle(.indigo)
-                        )
-                }
-            }
-            .aspectRatio(2 / 3, contentMode: .fill)
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(alignment: .topTrailing) {
-                if let r = rating, r > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "star.fill")
-                            .foregroundStyle(.yellow)
-                        Text(String(format: "%.1f", r))
+            Rectangle()
+                .fill(Color.lvSurface)
+                .aspectRatio(2 / 3, contentMode: .fit)
+                .overlay {
+                    if let poster = posterUrl, !poster.isEmpty {
+                        AuthAsyncImage(pathOrURL: poster)
+                    } else {
+                        Image(systemName: "film")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Color.lvIndigo)
                     }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial)
-                    .clipShape(Capsule())
-                    .padding(7)
                 }
-            }
-            .overlay(alignment: .bottomLeading) {
-                if let b = badge {
-                    Text(b)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(alignment: .topTrailing) {
+                    if let r = rating, r > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .foregroundStyle(.yellow)
+                            Text(String(format: "%.1f", r))
+                        }
                         .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 8)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 4)
                         .background(.ultraThinMaterial)
                         .clipShape(Capsule())
                         .padding(7)
+                    }
                 }
-            }
+                .overlay(alignment: .bottomLeading) {
+                    if let b = badge {
+                        Text(b)
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                            .padding(7)
+                    }
+                }
 
             Text(title)
                 .font(.caption.weight(.bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(Color.lvText)
                 .lineLimit(1)
             Text(subtitle)
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.lvMuted)
                 .lineLimit(1)
         }
     }
@@ -310,13 +345,15 @@ struct WatchView: View {
     private func emptyState(_ text: String) -> some View {
         Text(text)
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(Color.lvMuted)
             .frame(maxWidth: .infinity)
             .padding(40)
-            .background(Color(white: 0.08))
+            .background(Color.lvCard)
+            .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
+    @MainActor
     private func startPlayback(
         id: Int,
         title: String,
@@ -360,28 +397,34 @@ struct MovieDetailSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 14) {
-                    AuthAsyncImage(pathOrURL: movie.posterUrl)
+                    Rectangle()
+                        .fill(Color.lvSurface)
                         .frame(width: 105, height: 155)
+                        .overlay(
+                            AuthAsyncImage(pathOrURL: movie.posterUrl)
+                        )
+                        .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 14))
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text(movie.title ?? movie.cleanTitle ?? movie.filename)
                             .font(.title3.weight(.bold))
+                            .foregroundStyle(Color.lvText)
                         Text("\(movie.releaseYear.map(String.init) ?? "Movie") \(movie.runtime ?? 0 > 0 ? "• \(movie.runtime!)m" : "")")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
 
                         if let genres = movie.genres, !genres.isEmpty {
                             Text(genres.joined(separator: " • "))
                                 .font(.caption2)
-                                .foregroundStyle(.indigo)
+                                .foregroundStyle(Color.lvIndigo)
                         }
                     }
                 }
 
                 Text(movie.overview?.isEmpty == false ? movie.overview! : "Stored locally on your Windows PC.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.lvMuted)
 
                 Button(action: onPlay) {
                     HStack {
@@ -391,7 +434,7 @@ struct MovieDetailSheet: View {
                     .font(.subheadline.weight(.bold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
-                    .background(Color.indigo)
+                    .background(Color.lvIndigo)
                     .foregroundStyle(.white)
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
@@ -407,8 +450,8 @@ struct MovieDetailSheet: View {
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(movie.mediaKind == kind ? Color.indigo.opacity(0.25) : Color.white.opacity(0.07))
-                        .foregroundStyle(movie.mediaKind == kind ? .indigo : .secondary)
+                        .background(movie.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
+                        .foregroundStyle(movie.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
                         .clipShape(Capsule())
                     }
                     Spacer()
@@ -423,7 +466,7 @@ struct MovieDetailSheet: View {
             }
             .padding(20)
         }
-        .background(Color(white: 0.07).ignoresSafeArea())
+        .background(Color.lvBg.ignoresSafeArea())
         .presentationDetents([.medium, .large])
     }
 }
@@ -442,20 +485,26 @@ struct SeriesDetailSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 14) {
-                AuthAsyncImage(pathOrURL: series.posterUrl)
+                Rectangle()
+                    .fill(Color.lvSurface)
                     .frame(width: 90, height: 135)
+                    .overlay(
+                        AuthAsyncImage(pathOrURL: series.posterUrl)
+                    )
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 14))
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text(series.seriesTitle)
                         .font(.title3.weight(.bold))
+                        .foregroundStyle(Color.lvText)
                     Text("\(series.seasonCount) Season(s) • \(series.episodeCount) Episodes")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                     if let ov = series.overview, !ov.isEmpty {
                         Text(ov)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                             .lineLimit(3)
                     }
                 }
@@ -472,8 +521,8 @@ struct SeriesDetailSheet: View {
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(activeSeason == sKey ? Color.indigo : Color.white.opacity(0.08))
-                        .foregroundStyle(.white)
+                        .background(activeSeason == sKey ? Color.lvIndigo : Color.lvSurface)
+                        .foregroundStyle(activeSeason == sKey ? .white : Color.lvText)
                         .clipShape(Capsule())
                     }
                 }
@@ -489,26 +538,26 @@ struct SeriesDetailSheet: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text("E\(ep.episodeNumber ?? 1) • \(ep.episodeTitle ?? ep.filename)")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(Color.lvText)
                                 if (ep.watchProgress ?? 0) > 10 && ep.watchCompleted != true {
                                     Text("Resume at \(formatWatchTime(ep.watchProgress ?? 0))")
                                         .font(.caption2)
-                                        .foregroundStyle(.indigo)
+                                        .foregroundStyle(Color.lvIndigo)
                                 }
                             }
                             Spacer()
                             Image(systemName: "play.circle.fill")
                                 .font(.title2)
-                                .foregroundStyle(.indigo)
+                                .foregroundStyle(Color.lvIndigo)
                         }
                     }
-                    .listRowBackground(Color.white.opacity(0.04))
+                    .listRowBackground(Color.lvCard)
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
         }
-        .background(Color(white: 0.07).ignoresSafeArea())
+        .background(Color.lvBg.ignoresSafeArea())
         .presentationDetents([.large])
         .onAppear {
             if let first = sortedSeasons.first {
@@ -518,7 +567,7 @@ struct SeriesDetailSheet: View {
     }
 }
 
-// MARK: - Full-Screen Video Player
+// MARK: - Full-Screen Video Player (Direct Byte-Range + HLS Transcoding)
 struct WatchPlayerView: View {
     let item: ActivePlaybackItem
     let onSwitchEpisode: (ActivePlaybackItem) -> Void
@@ -527,7 +576,9 @@ struct WatchPlayerView: View {
     @State private var player: AVPlayer? = nil
     @State private var transcode = false
     @State private var timeObserver: Any? = nil
+    @State private var statusObserver: NSKeyValueObservation? = nil
     @State private var currentSec: Double = 0
+    @State private var errorMsg: String? = nil
 
     private var nextEpisode: (EpisodeItem, String)? {
         guard let series = item.seriesContext, let sKey = item.seasonKey else { return nil }
@@ -549,12 +600,34 @@ struct WatchPlayerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            if let player = player {
+            if let errorMsg {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.lvAmber)
+                    Text(errorMsg)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    Button("Retry with HLS Transcode") {
+                        transcode = true
+                        Task { await setupPlayer(startAt: currentSec) }
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Color.lvIndigo)
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+                }
+            } else if let player = player {
                 VideoPlayer(player: player)
-                    .ignoresSafeArea()
+                    .padding(.top, 54)
             } else {
-                ProgressView("Loading stream...")
+                ProgressView(transcode ? "Starting HLS stream..." : "Loading stream...")
                     .tint(.white)
+                    .foregroundStyle(.white)
             }
 
             VStack {
@@ -581,14 +654,14 @@ struct WatchPlayerView: View {
 
                     Spacer()
 
-                    Button(transcode ? "Transcode: ON" : "Direct") {
+                    Button(transcode ? "HLS: ON" : "Direct") {
                         transcode.toggle()
                         Task { await setupPlayer(startAt: currentSec) }
                     }
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(transcode ? Color.indigo : Color.white.opacity(0.15))
+                    .background(transcode ? Color.lvIndigo : Color.white.opacity(0.15))
                     .foregroundStyle(.white)
                     .clipShape(Capsule())
 
@@ -617,7 +690,7 @@ struct WatchPlayerView: View {
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.indigo)
+                            .background(Color.lvIndigo)
                             .foregroundStyle(.white)
                             .clipShape(Capsule())
                         }
@@ -630,7 +703,7 @@ struct WatchPlayerView: View {
             }
         }
         .task(id: item.id) {
-            let needsTx = ["mkv", "avi", "wmv", "flv", "ts", "mts"].contains {
+            let needsTx = ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
                 item.fileHint.lowercased().hasSuffix(".\($0)")
             }
             transcode = needsTx
@@ -643,29 +716,64 @@ struct WatchPlayerView: View {
 
     private func setupPlayer(startAt: Double) async {
         cleanupPlayer()
-        let path = transcode ? "\(item.streamUrl)?transcode=1&t=\(Int(startAt))" : item.streamUrl
-        guard let url = await APIClient.shared.authenticatedURL(for: path) else { return }
-        let headers = await APIClient.shared.authHeaders(contentType: nil)
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let playerItem = AVPlayerItem(asset: asset)
-        let avPlayer = AVPlayer(playerItem: playerItem)
-        self.player = avPlayer
+        errorMsg = nil
 
-        if !transcode && startAt > 5 {
-            await avPlayer.seek(to: CMTime(seconds: startAt, preferredTimescale: 1))
-        }
-
-        let interval = CMTime(seconds: 5, preferredTimescale: 1)
-        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-            let sec = time.seconds + (transcode ? startAt : 0)
-            self.currentSec = sec
-            let dur = avPlayer.currentItem?.duration.seconds ?? 0
-            Task {
-                try? await APIClient.shared.saveMovieProgress(movieId: item.id, progress: sec, duration: dur.isFinite ? dur : 0)
+        do {
+            let url: URL?
+            if transcode {
+                let res = try await APIClient.shared.startHLS(movieId: item.id, startAt: startAt)
+                url = APIClient.shared.authenticatedURL(for: res.playlistUrl)
+            } else {
+                url = APIClient.shared.authenticatedURL(for: item.streamUrl)
             }
-        }
 
-        avPlayer.play()
+            guard let streamURL = url else {
+                errorMsg = "Invalid video URL"
+                return
+            }
+
+            let headers = APIClient.shared.authHeaders(contentType: nil)
+            let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            let playerItem = AVPlayerItem(asset: asset)
+            let avPlayer = AVPlayer(playerItem: playerItem)
+            self.player = avPlayer
+
+            // Auto-fallback to HLS if Direct stream fails (e.g., unsupported MKV/AC3 codec in MP4)
+            statusObserver = playerItem.observe(\.status, options: [.new]) { pItem, _ in
+                if pItem.status == .failed {
+                    Task { @MainActor in
+                        if !self.transcode {
+                            self.transcode = true
+                            await self.setupPlayer(startAt: startAt)
+                        } else {
+                            self.errorMsg = pItem.error?.localizedDescription ?? "Playback failed."
+                        }
+                    }
+                }
+            }
+
+            if !transcode && startAt > 5 {
+                await avPlayer.seek(to: CMTime(seconds: startAt, preferredTimescale: 1))
+            }
+
+            let interval = CMTime(seconds: 5, preferredTimescale: 1)
+            timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
+                let sec = time.seconds + (transcode ? startAt : 0)
+                self.currentSec = sec
+                let dur = avPlayer.currentItem?.duration.seconds ?? 0
+                Task {
+                    try? await APIClient.shared.saveMovieProgress(
+                        movieId: item.id,
+                        progress: sec,
+                        duration: dur.isFinite ? dur : 0
+                    )
+                }
+            }
+
+            avPlayer.play()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
     }
 
     private func saveProgress(completed: Bool? = nil) async {
@@ -679,6 +787,8 @@ struct WatchPlayerView: View {
     }
 
     private func cleanupPlayer() {
+        statusObserver?.invalidate()
+        statusObserver = nil
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }

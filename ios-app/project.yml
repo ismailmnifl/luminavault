@@ -51,6 +51,7 @@ targets:
         UIBackgroundModes:
           - fetch
           - processing
+          - audio
         BGTaskSchedulerPermittedIdentifiers:
           - com.luminavault.app.sync
         CFBundleURLTypes:

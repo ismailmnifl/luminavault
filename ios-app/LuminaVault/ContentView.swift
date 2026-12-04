@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var config = AppConfig.shared
-    @ObservedObject var syncManager = PhotoSyncManager.shared
 
     @State private var selectedTab = 0
     @State private var pcOnline = false
@@ -60,14 +59,14 @@ struct ContentView: View {
                 }
                 .tag(4)
         }
-        .tint(.indigo)
-        .preferredColorScheme(.dark)
+        .tint(Color.lvIndigo)
+        .preferredColorScheme(config.appearance.colorScheme)
         .fullScreenCover(isPresented: $showQRScanner) {
             QRScannerView {
                 Task {
                     await pollHealth()
                     if config.autoSyncOnOpen {
-                        await syncManager.scanLibraryAndDiff(autoStartSync: true)
+                        await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
                     }
                 }
             }
@@ -102,7 +101,7 @@ struct ContentView: View {
             if (wasOffline || !didAutoSyncThisSession) && config.autoSyncOnOpen {
                 didAutoSyncThisSession = true
                 Task {
-                    await syncManager.scanLibraryAndDiff(autoStartSync: true)
+                    await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
                 }
             }
         } catch {

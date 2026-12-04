@@ -13,6 +13,15 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("Appearance") {
+                    Picker("Theme", selection: $config.appearance) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Label(mode.label, systemImage: mode.icon).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section("PC Connection") {
                     Button {
                         dismiss()
@@ -22,7 +31,7 @@ struct SettingsView: View {
                     } label: {
                         Label("Scan PC QR Code", systemImage: "qrcode.viewfinder")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.indigo)
+                            .foregroundStyle(Color.lvIndigo)
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -73,6 +82,7 @@ struct SettingsView: View {
                 Section("Sync Preferences") {
                     Toggle("Auto-Sync when PC is Online", isOn: $config.autoSyncOnOpen)
                     Toggle("Sync on Wi-Fi Only", isOn: $config.wifiOnlySync)
+                    Toggle("Keep Alive When Screen Locked", isOn: $config.keepAliveWhileSyncing)
                 }
 
                 if config.vaultPin != nil {
@@ -95,7 +105,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(config.appearance.colorScheme)
     }
 
     private func testConnection() async {

@@ -23,12 +23,13 @@ struct VaultView: View {
                         Spacer()
                         Image(systemName: "wifi.slash")
                             .font(.system(size: 38))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                         Text("PC is Offline")
                             .font(.headline)
+                            .foregroundStyle(Color.lvText)
                         Text("Connect Tailscale to unlock your Private Vault.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.lvMuted)
                         Spacer()
                     }
                 } else if let token = vaultToken {
@@ -38,7 +39,7 @@ struct VaultView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black.ignoresSafeArea())
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Private Vault")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -52,19 +53,25 @@ struct VaultView: View {
                                 Text("Lock")
                             }
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Color.lvRose)
                         }
                     }
                 }
             }
             .fullScreenCover(item: $lightboxItem) { item in
-                let confirmed = items.filter { $0.vaultReviewStatus != "pending" }
+                let isPending = item.vaultReviewStatus == "pending"
+                let group = items.filter { ($0.vaultReviewStatus == "pending") == isPending }
                 MediaLightboxView(
-                    items: confirmed.isEmpty ? items : confirmed,
+                    items: group.isEmpty ? [item] : group,
                     initialItem: item,
                     vaultToken: vaultToken,
                     onDeleted: { deletedId in
                         items.removeAll { $0.id == deletedId }
+                    },
+                    onVaultReviewed: { mediaId, decision in
+                        if let tok = vaultToken {
+                            Task { await review(mediaId, decision: decision, token: tok) }
+                        }
                     }
                 )
             }
@@ -82,19 +89,20 @@ struct VaultView: View {
             VStack(spacing: 22) {
                 Image(systemName: status.hasPin ? "lock.shield.fill" : "key.fill")
                     .font(.system(size: 46))
-                    .foregroundStyle(.indigo)
+                    .foregroundStyle(Color.lvIndigo)
                     .padding(20)
-                    .background(Color.indigo.opacity(0.15))
+                    .background(Color.lvIndigo.opacity(0.15))
+                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.lvIndigo.opacity(0.3), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 24))
                     .padding(.top, 24)
 
                 VStack(spacing: 4) {
                     Text(status.hasPin ? "Private Vault Locked" : "Create Vault PIN")
                         .font(.title3.weight(.bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.lvText)
                     Text(status.hasPin ? "\(status.privateCount) protected items on PC" : "Set a 4–8 digit PIN to protect private media")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                 }
 
                 if !status.hasPin {
@@ -102,19 +110,23 @@ struct VaultView: View {
                         SecureField("New PIN (4-8 digits)", text: $pinInput)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.center)
+                            .foregroundStyle(Color.lvText)
                             .padding()
-                            .background(Color(white: 0.1))
+                            .background(Color.lvSurface)
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
                         SecureField("Confirm PIN", text: $confirmPinInput)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.center)
+                            .foregroundStyle(Color.lvText)
                             .padding()
-                            .background(Color(white: 0.1))
+                            .background(Color.lvSurface)
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
                         if let err = pinError {
-                            Text(err).font(.caption).foregroundStyle(.red)
+                            Text(err).font(.caption).foregroundStyle(Color.lvRose)
                         }
 
                         Button("Create PIN & Unlock") {
@@ -123,27 +135,25 @@ struct VaultView: View {
                         .font(.subheadline.weight(.bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 14)
-                        .background(Color.indigo)
+                        .background(Color.lvIndigo)
                         .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 16))
                     }
                     .padding(.horizontal, 28)
                 } else {
-                    // PIN Dots
                     HStack(spacing: 12) {
                         ForEach(0..<max(4, pinInput.count), id: \.self) { idx in
                             Circle()
-                                .fill(idx < pinInput.count ? Color.indigo : Color.white.opacity(0.15))
+                                .fill(idx < pinInput.count ? Color.lvIndigo : Color.lvSurface)
                                 .frame(width: 14, height: 14)
                         }
                     }
                     .padding(.vertical, 6)
 
                     if let err = pinError {
-                        Text(err).font(.caption).foregroundStyle(.red)
+                        Text(err).font(.caption).foregroundStyle(Color.lvRose)
                     }
 
-                    // Native Keypad
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
                         ForEach(1...9, id: \.self) { num in
                             keypadButton("\(num)") { appendDigit("\(num)") }
@@ -159,8 +169,9 @@ struct VaultView: View {
                             Image(systemName: "delete.left.fill")
                                 .font(.title3)
                                 .frame(maxWidth: .infinity, minHeight: 56)
-                                .background(Color(white: 0.1))
-                                .foregroundStyle(.white)
+                                .background(Color.lvCard)
+                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                                .foregroundStyle(Color.lvText)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
                     }
@@ -178,8 +189,9 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.white.opacity(0.1))
-                                .foregroundStyle(.white)
+                                .background(Color.lvSurface)
+                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                                .foregroundStyle(Color.lvText)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                             }
                         }
@@ -191,7 +203,7 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.indigo)
+                                .background(Color.lvIndigo)
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -212,8 +224,9 @@ struct VaultView: View {
             Text(label)
                 .font(isSmall ? .caption.weight(.semibold) : .title2.weight(.semibold))
                 .frame(maxWidth: .infinity, minHeight: 56)
-                .background(Color(white: 0.1))
-                .foregroundStyle(isSmall ? Color.secondary : Color.white)
+                .background(Color.lvCard)
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                .foregroundStyle(isSmall ? Color.lvMuted : Color.lvText)
                 .clipShape(RoundedRectangle(cornerRadius: 16))
         }
     }
@@ -225,46 +238,70 @@ struct VaultView: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if !pending.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 12) {
                         Text("AI FLAGGED REVIEW (\(pending.count))")
                             .font(.caption2.weight(.bold))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(Color.lvAmber)
 
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
                             ForEach(pending) { item in
-                                VStack(spacing: 6) {
-                                    AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
-                                        .aspectRatio(1, contentMode: .fill)
-                                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                                VStack(spacing: 8) {
+                                    Rectangle()
+                                        .fill(Color.lvSurface)
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .overlay(
+                                            AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
+                                        )
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                                        .overlay(alignment: .topTrailing) {
+                                            if item.mediaType == "video" {
+                                                Image(systemName: "play.circle.fill")
+                                                    .font(.system(size: 16))
+                                                    .foregroundStyle(.white)
+                                                    .shadow(radius: 3)
+                                                    .padding(6)
+                                            }
+                                        }
+                                        .contentShape(Rectangle())
                                         .onTapGesture { lightboxItem = item }
 
                                     HStack(spacing: 6) {
-                                        Button("Hide") {
+                                        Button {
                                             Task { await review(item.id, decision: "confirm_private", token: token) }
+                                        } label: {
+                                            Text("Keep")
+                                                .font(.caption2.weight(.bold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .background(Color.lvRose)
+                                                .foregroundStyle(.white)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
                                         }
-                                        .font(.caption2.weight(.bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(Color.red)
-                                        .foregroundStyle(.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                                        Button("Safe") {
+                                        Button {
                                             Task { await review(item.id, decision: "mark_safe", token: token) }
+                                        } label: {
+                                            Text("Safe")
+                                                .font(.caption2.weight(.bold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .background(Color.lvEmerald)
+                                                .foregroundStyle(.white)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
                                         }
-                                        .font(.caption2.weight(.bold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 6)
-                                        .background(Color.green)
-                                        .foregroundStyle(.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
                                     }
                                 }
+                                .padding(8)
+                                .background(Color.lvCard)
+                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
                             }
                         }
                     }
                     .padding(14)
-                    .background(Color.orange.opacity(0.08))
+                    .background(Color.lvAmber.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvAmber.opacity(0.25), lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 20))
                 }
 
@@ -272,27 +309,42 @@ struct VaultView: View {
                     ProgressView("Loading vault...")
                         .frame(maxWidth: .infinity)
                         .padding(.top, 50)
-                } else if confirmed.isEmpty {
+                } else if confirmed.isEmpty && pending.isEmpty {
                     Text("No private photos or videos yet.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                         .frame(maxWidth: .infinity)
                         .padding(40)
-                } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+                        .background(Color.lvCard)
+                        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 20))
+                } else if !confirmed.isEmpty {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
                         ForEach(confirmed) { item in
-                            GeometryReader { geo in
-                                AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
-                                    .frame(width: geo.size.width, height: geo.size.width)
-                                    .clipped()
-                            }
-                            .aspectRatio(1, contentMode: .fit)
-                            .onTapGesture { lightboxItem = item }
+                            Rectangle()
+                                .fill(Color.lvSurface)
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(
+                                    AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
+                                )
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .overlay(alignment: .topTrailing) {
+                                    if item.mediaType == "video" {
+                                        Image(systemName: "play.circle.fill")
+                                            .font(.system(size: 15))
+                                            .foregroundStyle(.white)
+                                            .shadow(radius: 3)
+                                            .padding(5)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture { lightboxItem = item }
                         }
                     }
                 }
             }
-            .padding(12)
+            .padding(14)
         }
         .refreshable {
             await loadVaultItems(token: token)

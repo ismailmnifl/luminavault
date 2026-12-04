@@ -6,6 +6,7 @@ struct LibraryView: View {
     let pcOnline: Bool
     @Binding var externalSearchQuery: String
 
+    @ObservedObject var config = AppConfig.shared
     @State private var items: [MediaItem] = []
     @State private var total = 0
     @State private var sources: [SourceFolder] = []
@@ -24,6 +25,7 @@ struct LibraryView: View {
     @State private var showDeleteConfirm = false
 
     @State private var lightboxItem: MediaItem? = nil
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -35,28 +37,37 @@ struct LibraryView: View {
                     mediaGrid
                 }
             }
-            .background(Color.black.ignoresSafeArea())
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("PC Library")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button {
+                            searchFocused = false
                             withAnimation(.spring(response: 0.25)) {
                                 gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
                             }
                         } label: {
                             Image(systemName: gridColumns == 2 ? "square.grid.2x2" : (gridColumns == 3 ? "square.grid.3x3" : "rectangle.grid.3x2"))
-                                .foregroundStyle(.indigo)
+                                .foregroundStyle(Color.lvIndigo)
                         }
 
                         Button(selectMode ? "Done" : "Select") {
+                            searchFocused = false
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             selectMode.toggle()
                             if !selectMode { selectedIds.removeAll() }
                         }
                         .font(.subheadline.weight(.semibold))
                     }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        searchFocused = false
+                    }
+                    .fontWeight(.semibold)
                 }
             }
             .confirmationDialog("Delete \(selectedIds.count) item(s)?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
@@ -102,12 +113,13 @@ struct LibraryView: View {
             Spacer()
             Image(systemName: "wifi.slash")
                 .font(.system(size: 40))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.lvMuted)
             Text("PC is Offline")
                 .font(.headline)
+                .foregroundStyle(Color.lvText)
             Text("Connect Tailscale and wake your Windows PC to browse your library.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.lvMuted)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 40)
             Spacer()
@@ -120,29 +132,35 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: semanticMode ? "sparkles" : "magnifyingglass")
-                        .foregroundStyle(semanticMode ? .indigo : .secondary)
+                        .foregroundStyle(semanticMode ? Color.lvIndigo : Color.lvMuted)
                     TextField(semanticMode ? "AI Search: \"beach\", \"dog\", \"receipt\"..." : "Search filename...", text: $searchText)
                         .font(.subheadline)
+                        .foregroundStyle(Color.lvText)
+                        .focused($searchFocused)
                         .submitLabel(.search)
                         .onSubmit {
+                            searchFocused = false
                             Task { await loadPage(reset: true) }
                         }
                     if !searchText.isEmpty {
                         Button {
                             searchText = ""
+                            searchFocused = false
                             Task { await loadPage(reset: true) }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.lvMuted)
                         }
                     }
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(Color(white: 0.11))
+                .background(Color.lvCard)
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
 
                 Button {
+                    searchFocused = false
                     semanticMode.toggle()
                     if !searchText.isEmpty {
                         Task { await loadPage(reset: true) }
@@ -152,8 +170,8 @@ struct LibraryView: View {
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 9)
-                        .background(semanticMode ? Color.indigo : Color(white: 0.14))
-                        .foregroundStyle(.white)
+                        .background(semanticMode ? Color.lvIndigo : Color.lvSurface)
+                        .foregroundStyle(semanticMode ? .white : Color.lvText)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
             }
@@ -168,27 +186,85 @@ struct LibraryView: View {
             .pickerStyle(.segmented)
             .padding(.horizontal, 14)
             .onChange(of: mediaType) { _, _ in
+                searchFocused = false
                 Task { await loadPage(reset: true) }
             }
 
-            // Folder Chips
-            if !sources.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        folderChip(label: "All Folders", id: "All")
-                        ForEach(sources) { src in
-                            folderChip(label: "\(src.sourceLabel) (\(src.count))", id: src.sourceLabel)
+            // Sleek Folder Selector Dropdown + Sort Order Selector
+            HStack(spacing: 10) {
+                Menu {
+                    Button {
+                        selectedSource = "All"
+                        Task { await loadPage(reset: true) }
+                    } label: {
+                        Label("All Folders", systemImage: selectedSource == "All" ? "checkmark" : "folder")
+                    }
+                    Divider()
+                    ForEach(sources) { src in
+                        Button {
+                            selectedSource = src.sourceLabel
+                            Task { await loadPage(reset: true) }
+                        } label: {
+                            Label("\(src.sourceLabel) (\(src.count))", systemImage: selectedSource == src.sourceLabel ? "checkmark" : "folder.fill")
                         }
                     }
-                    .padding(.horizontal, 14)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvIndigo)
+                        Text(selectedSource == "All" ? "All Folders" : selectedSource)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+
+                Menu {
+                    ForEach(MediaSort.allCases) { option in
+                        Button {
+                            config.librarySort = option
+                            Task { await loadPage(reset: true) }
+                        } label: {
+                            Label(option.label, systemImage: config.librarySort == option ? "checkmark" : option.icon)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvIndigo)
+                        Text(config.librarySort.shortLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Image(systemName: "chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
             }
+            .padding(.horizontal, 14)
 
             if selectMode {
                 HStack {
                     Text("\(selectedIds.count) selected")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.indigo)
+                        .foregroundStyle(Color.lvIndigo)
                     Spacer()
                     Button("Hide to Vault") {
                         Task { await hideSelectedToVault() }
@@ -200,33 +276,17 @@ struct LibraryView: View {
                         showDeleteConfirm = true
                     }
                     .font(.caption.weight(.bold))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(Color.lvRose)
                     .disabled(selectedIds.isEmpty)
                     .padding(.leading, 10)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(Color.indigo.opacity(0.14))
+                .background(Color.lvIndigo.opacity(0.14))
             }
         }
         .padding(.top, 8)
         .padding(.bottom, 8)
-    }
-
-    private func folderChip(label: String, id: String) -> some View {
-        let active = selectedSource == id
-        return Button {
-            selectedSource = id
-            Task { await loadPage(reset: true) }
-        } label: {
-            Text(label)
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(active ? Color.indigo : Color(white: 0.12))
-                .foregroundStyle(active ? .white : .secondary)
-                .clipShape(Capsule())
-        }
     }
 
     private var mediaGrid: some View {
@@ -238,10 +298,10 @@ struct LibraryView: View {
                 VStack(spacing: 10) {
                     Image(systemName: "photo.on.rectangle.angled")
                         .font(.system(size: 36))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                     Text("No photos or videos found")
                         .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.lvMuted)
                 }
                 .padding(.top, 80)
             } else {
@@ -264,6 +324,10 @@ struct LibraryView: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.immediately)
+        .onTapGesture {
+            if searchFocused { searchFocused = false }
+        }
         .refreshable {
             await loadSources()
             await loadPage(reset: true)
@@ -272,12 +336,14 @@ struct LibraryView: View {
 
     private func gridCell(_ item: MediaItem) -> some View {
         let checked = selectedIds.contains(item.id)
-        return GeometryReader { geo in
-            ZStack(alignment: .topTrailing) {
+        return Rectangle()
+            .fill(Color.lvSurface)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay(
                 AuthAsyncImage(pathOrURL: item.thumbUrl)
-                    .frame(width: geo.size.width, height: geo.size.width)
-                    .clipped()
-
+            )
+            .clipped()
+            .overlay(alignment: .topTrailing) {
                 if item.mediaType == "video" {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 16))
@@ -291,30 +357,42 @@ struct LibraryView: View {
                         .shadow(radius: 3)
                         .padding(5)
                 }
-
+            }
+            .overlay(alignment: .bottomLeading) {
+                if (config.librarySort == .largest || config.librarySort == .smallest),
+                   let sz = item.fileSize, sz > 0 {
+                    Text(ByteFormat.string(sz))
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.72))
+                        .foregroundStyle(Color.lvCyan)
+                        .clipShape(Capsule())
+                        .padding(4)
+                }
+            }
+            .overlay(alignment: .topLeading) {
                 if selectMode {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 20))
-                        .foregroundStyle(checked ? .indigo : .white.opacity(0.8))
-                        .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.3)))
+                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                        .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
                         .padding(6)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .overlay(
-            RoundedRectangle(cornerRadius: 2)
-                .stroke(checked ? Color.indigo : Color.clear, lineWidth: 3)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if selectMode {
-                if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
-            } else {
-                lightboxItem = item
+            .overlay(
+                RoundedRectangle(cornerRadius: 2)
+                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                searchFocused = false
+                if selectMode {
+                    if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                } else {
+                    lightboxItem = item
+                }
             }
-        }
     }
 
     private func loadSources() async {
@@ -340,6 +418,7 @@ struct LibraryView: View {
                 sourceLabel: selectedSource,
                 query: searchText.isEmpty ? nil : searchText,
                 semantic: isSemantic,
+                sort: config.librarySort,
                 limit: 120,
                 offset: isSemantic ? 0 : offset
             )
@@ -387,19 +466,27 @@ struct MediaLightboxView: View {
     let initialItem: MediaItem
     var vaultToken: String? = nil
     let onDeleted: (Int) -> Void
+    var onVaultReviewed: ((Int, String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var currentId: Int
     @State private var playingLive = false
-    @State private var transcodeVideo = false
+    @State private var useHLS = false
     @State private var showDeleteAlert = false
     @State private var saveToast: String? = nil
 
-    init(items: [MediaItem], initialItem: MediaItem, vaultToken: String? = nil, onDeleted: @escaping (Int) -> Void) {
+    init(
+        items: [MediaItem],
+        initialItem: MediaItem,
+        vaultToken: String? = nil,
+        onDeleted: @escaping (Int) -> Void,
+        onVaultReviewed: ((Int, String) -> Void)? = nil
+    ) {
         self.items = items
         self.initialItem = initialItem
         self.vaultToken = vaultToken
         self.onDeleted = onDeleted
+        self.onVaultReviewed = onVaultReviewed
         _currentId = State(initialValue: initialItem.id)
     }
 
@@ -420,10 +507,13 @@ struct MediaLightboxView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .onChange(of: currentId) { _, _ in
                 playingLive = false
-                transcodeVideo = false
+                useHLS = Self.needsHLSByExtension(currentItem.filename)
+            }
+            .onAppear {
+                useHLS = Self.needsHLSByExtension(currentItem.filename)
             }
 
-            // Top Overlay Controls
+            // Top & Bottom Overlay Controls
             VStack {
                 HStack {
                     Button {
@@ -458,13 +548,13 @@ struct MediaLightboxView: View {
 
                     if currentItem.mediaType == "video" {
                         Button {
-                            transcodeVideo.toggle()
+                            useHLS.toggle()
                         } label: {
-                            Text(transcodeVideo ? "Transcode: ON" : "Direct")
+                            Text(useHLS ? "HLS: ON" : "Direct")
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .background(transcodeVideo ? Color.indigo : Color.white.opacity(0.15))
+                                .background(useHLS ? Color.lvIndigo : Color.white.opacity(0.15))
                                 .foregroundStyle(.white)
                                 .clipShape(Capsule())
                         }
@@ -478,6 +568,7 @@ struct MediaLightboxView: View {
                 if let msg = saveToast {
                     Text(msg)
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
                         .background(.ultraThinMaterial)
@@ -486,13 +577,24 @@ struct MediaLightboxView: View {
                 }
 
                 // Bottom Action Bar
-                HStack(spacing: 28) {
+                HStack(spacing: 22) {
                     Button {
                         Task { await saveToiPhone() }
                     } label: {
                         VStack(spacing: 4) {
                             Image(systemName: "square.and.arrow.down")
                             Text("Save").font(.caption2)
+                        }
+                    }
+
+                    if currentItem.mediaType == "photo" {
+                        Button {
+                            Task { await copyImage() }
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "doc.on.doc")
+                                Text("Copy").font(.caption2)
+                            }
                         }
                     }
 
@@ -509,6 +611,30 @@ struct MediaLightboxView: View {
                                 Text("Hide").font(.caption2)
                             }
                         }
+                    } else {
+                        if currentItem.vaultReviewStatus == "pending" {
+                            Button {
+                                onVaultReviewed?(currentItem.id, "confirm_private")
+                                dismiss()
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "lock.shield.fill")
+                                    Text("Keep").font(.caption2)
+                                }
+                                .foregroundStyle(Color.lvAmber)
+                            }
+                        }
+
+                        Button {
+                            onVaultReviewed?(currentItem.id, "mark_safe")
+                            dismiss()
+                        } label: {
+                            VStack(spacing: 4) {
+                                Image(systemName: "checkmark.shield.fill")
+                                Text("Safe").font(.caption2)
+                            }
+                            .foregroundStyle(Color.lvEmerald)
+                        }
                     }
 
                     Button(role: .destructive) {
@@ -523,7 +649,7 @@ struct MediaLightboxView: View {
                 }
                 .font(.system(size: 18))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 28)
+                .padding(.horizontal, 24)
                 .padding(.vertical, 12)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())
@@ -545,10 +671,21 @@ struct MediaLightboxView: View {
     @ViewBuilder
     private func lightboxPage(_ item: MediaItem) -> some View {
         if item.mediaType == "video" {
-            let path = transcodeVideo ? "\(item.fileUrl ?? "")\(vaultToken != nil ? "&" : "?")transcode=1" : (item.fileUrl ?? "")
-            AuthenticatedVideoView(pathOrURL: path, vaultToken: vaultToken)
+            AuthenticatedVideoView(
+                pathOrURL: item.fileUrl ?? "",
+                hlsInitPath: vaultToken != nil ? "/api/vault/hls/\(item.id)" : "/api/media/\(item.id)/hls",
+                useHLS: item.id == currentItem.id && useHLS,
+                vaultToken: vaultToken
+            )
+            .padding(.vertical, 64)
         } else if playingLive, item.id == currentItem.id, let livePath = item.liveVideoUrl {
-            AuthenticatedVideoView(pathOrURL: livePath, vaultToken: vaultToken)
+            AuthenticatedVideoView(
+                pathOrURL: livePath,
+                hlsInitPath: nil,
+                useHLS: false,
+                vaultToken: vaultToken
+            )
+            .padding(.vertical, 64)
         } else {
             let sep = (item.fileUrl ?? "").contains("?") ? "&" : "?"
             AuthAsyncImage(pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1", vaultToken: vaultToken, contentMode: .fit)
@@ -562,25 +699,28 @@ struct MediaLightboxView: View {
         }
     }
 
+    private func copyImage() async {
+        guard let filePath = currentItem.fileUrl else { return }
+        let sep = filePath.contains("?") ? "&" : "?"
+        if let img = await APIClient.shared.loadImage(pathOrURL: "\(filePath)\(sep)web=1", vaultToken: vaultToken) {
+            UIPasteboard.general.image = img
+            saveToast = "Copied to clipboard!"
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            saveToast = nil
+        }
+    }
+
     private func saveToiPhone() async {
         guard let filePath = currentItem.fileUrl else { return }
         if currentItem.mediaType == "video" {
-            guard let url = await APIClient.shared.authenticatedURL(for: filePath, vaultToken: vaultToken) else {
-                saveToast = "Invalid video URL"
-                return
-            }
             saveToast = "Downloading video..."
             do {
-                let (downloadedURL, response) = try await URLSession.shared.download(from: url)
-                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                    saveToast = "Download failed"
-                    return
-                }
                 let ext = (currentItem.filename as NSString).pathExtension
-                let safeExt = ext.isEmpty ? "mp4" : ext
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(safeExt)")
-                try? FileManager.default.removeItem(at: tempURL)
-                try FileManager.default.moveItem(at: downloadedURL, to: tempURL)
+                let tempURL = try await APIClient.shared.downloadToTemp(
+                    pathOrURL: filePath,
+                    vaultToken: vaultToken,
+                    fileExtension: ext.isEmpty ? "mp4" : ext
+                )
                 defer { try? FileManager.default.removeItem(at: tempURL) }
 
                 try await PHPhotoLibrary.shared().performChanges {
@@ -603,35 +743,79 @@ struct MediaLightboxView: View {
             saveToast = nil
         }
     }
+
+    private static func needsHLSByExtension(_ filename: String) -> Bool {
+        let lower = filename.lowercased()
+        return ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains { lower.hasSuffix(".\($0)") }
+    }
 }
 
-// MARK: - Authenticated AVPlayer Wrapper
+// MARK: - Authenticated AVPlayer Wrapper (Direct Range + HLS Transcode)
 struct AuthenticatedVideoView: View {
     let pathOrURL: String
+    var hlsInitPath: String? = nil
+    var useHLS: Bool = false
     var vaultToken: String? = nil
 
     @State private var player: AVPlayer? = nil
+    @State private var errorMsg: String? = nil
 
     var body: some View {
-        Group {
-            if let player = player {
+        ZStack {
+            if let errorMsg {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.lvAmber)
+                    Text(errorMsg)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                }
+            } else if let player {
                 VideoPlayer(player: player)
                     .onDisappear {
                         player.pause()
                     }
             } else {
-                ProgressView()
+                ProgressView("Loading video...")
                     .tint(.white)
+                    .foregroundStyle(.white)
             }
         }
-        .task(id: pathOrURL) {
-            guard let url = await APIClient.shared.authenticatedURL(for: pathOrURL, vaultToken: vaultToken) else { return }
-            let headers = await APIClient.shared.authHeaders(vaultToken: vaultToken, contentType: nil)
-            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-            let item = AVPlayerItem(asset: asset)
-            let avPlayer = AVPlayer(playerItem: item)
-            self.player = avPlayer
-            avPlayer.play()
+        .task(id: "\(pathOrURL)|\(useHLS)") {
+            player?.pause()
+            player = nil
+            errorMsg = nil
+
+            do {
+                let streamURL: URL?
+                if useHLS, let hlsPath = hlsInitPath {
+                    let res: HLSStartResponse = try await APIClient.shared.request(
+                        hlsPath,
+                        method: "POST",
+                        vaultToken: vaultToken,
+                        timeout: 90
+                    )
+                    streamURL = APIClient.shared.authenticatedURL(for: res.playlistUrl, vaultToken: vaultToken)
+                } else {
+                    streamURL = APIClient.shared.authenticatedURL(for: pathOrURL, vaultToken: vaultToken)
+                }
+
+                guard let url = streamURL else {
+                    errorMsg = "Invalid stream URL"
+                    return
+                }
+                let headers = APIClient.shared.authHeaders(vaultToken: vaultToken, contentType: nil)
+                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+                let item = AVPlayerItem(asset: asset)
+                let avPlayer = AVPlayer(playerItem: item)
+                self.player = avPlayer
+                avPlayer.play()
+            } catch {
+                errorMsg = error.localizedDescription
+            }
         }
     }
 }

@@ -319,6 +319,14 @@ struct SyncCheckResponse: Codable {
     }
 }
 
+struct VerifyBackedUpResponse: Codable {
+    let verifiedClientIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case verifiedClientIds = "verified_client_ids"
+    }
+}
+
 // MARK: - Resumable background uploads
 /// Answer from the PC for one streamed upload request.
 struct StreamUploadAck: Codable {
@@ -351,7 +359,7 @@ struct HLSStartResponse: Codable {
     }
 }
 
-// MARK: - Media Library
+// MARK: - Media Library, Memories, Places & Duplicates
 struct MediaItem: Codable, Identifiable, Hashable {
     let id: Int
     let filename: String
@@ -363,6 +371,8 @@ struct MediaItem: Codable, Identifiable, Hashable {
     let duration: Double?
     let takenAt: String?
     let cameraModel: String?
+    let latitude: Double?
+    let longitude: Double?
     let nsfwScore: Double?
     let aiProcessed: Bool?
     let isPrivate: Bool?
@@ -374,7 +384,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
     let fileUrl: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, filename, width, height, duration
+        case id, filename, width, height, duration, latitude, longitude
         case sourceLabel = "source_label"
         case mediaType = "media_type"
         case fileSize = "file_size"
@@ -396,6 +406,66 @@ struct MediaListResponse: Codable {
     let items: [MediaItem]
     let total: Int
     let mode: String?
+}
+
+struct MemoriesResponse: Codable {
+    let items: [MediaItem]
+    let dateLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case items
+        case dateLabel = "date_label"
+    }
+}
+
+struct PlacesResponse: Codable {
+    let items: [MediaItem]
+    let total: Int
+}
+
+struct DuplicateItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let filename: String
+    let currentPath: String?
+    let sourceLabel: String?
+    let fileSize: Int64
+    let thumbUrl: String?
+    let takenAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename
+        case currentPath = "current_path"
+        case sourceLabel = "source_label"
+        case fileSize = "file_size"
+        case thumbUrl = "thumb_url"
+        case takenAt = "taken_at"
+    }
+}
+
+struct DuplicateGroup: Codable, Identifiable, Hashable {
+    var id: String { fileHash }
+    let fileHash: String
+    let fileSize: Int64
+    let count: Int
+    let reclaimableBytes: Int64
+    let items: [DuplicateItem]
+
+    enum CodingKeys: String, CodingKey {
+        case count, items
+        case fileHash = "file_hash"
+        case fileSize = "file_size"
+        case reclaimableBytes = "reclaimable_bytes"
+    }
+}
+
+struct DuplicatesResponse: Codable {
+    let groups: [DuplicateGroup]
+    let totalReclaimableBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case groups
+        case totalReclaimableBytes = "total_reclaimable_bytes"
+    }
 }
 
 struct SourceFolder: Codable, Identifiable, Hashable {

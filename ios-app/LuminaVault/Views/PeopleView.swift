@@ -10,8 +10,10 @@ struct PeopleView: View {
 
     @State private var renamingPerson: PersonCluster? = nil
     @State private var newNameText = ""
-
     @State private var deletingPerson: PersonCluster? = nil
+
+    @State private var mergeMode = false
+    @State private var mergeSource: PersonCluster? = nil
 
     private let smartCategories: [(String, String)] = [
         ("Dogs", "dog"),
@@ -45,11 +47,53 @@ struct PeopleView: View {
                     }
                     .padding(.top, 100)
                 } else {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        if mergeMode {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .foregroundStyle(Color.lvIndigo)
+                                Text(mergeSource == nil
+                                     ? "Tap the first face to merge"
+                                     : "Tap who to merge \"\(mergeSource!.name)\" into")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Spacer()
+                                Button("Cancel") {
+                                    mergeMode = false
+                                    mergeSource = nil
+                                }
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.lvRose)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 11)
+                            .background(Color.lvIndigo.opacity(0.14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvIndigo.opacity(0.35), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+
                         if isLoading && people.isEmpty {
-                            ProgressView("Loading people...")
-                                .frame(maxWidth: .infinity)
-                                .padding(.top, 40)
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                                spacing: 12
+                            ) {
+                                ForEach(0..<6, id: \.self) { _ in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        RoundedRectangle(cornerRadius: 16)
+                                            .fill(Color.lvSurface)
+                                            .aspectRatio(1, contentMode: .fit)
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .fill(Color.lvSurface)
+                                            .frame(height: 14)
+                                            .padding(.trailing, 40)
+                                    }
+                                    .padding(10)
+                                    .background(Color.lvCard)
+                                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 20))
+                                    .opacity(0.75)
+                                }
+                            }
                         } else if sortedPeople.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "person.2.crop.square.stack")
@@ -74,29 +118,45 @@ struct PeopleView: View {
                                 spacing: 12
                             ) {
                                 ForEach(sortedPeople) { person in
-                                    NavigationLink(
-                                        destination: PersonDetailView(
-                                            person: person,
-                                            onChanged: {
-                                                Task { await loadPeople() }
-                                            }
-                                        )
-                                    ) {
-                                        personCard(person)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
+                                    if mergeMode {
                                         Button {
-                                            newNameText = person.isNamed ? person.name : ""
-                                            renamingPerson = person
+                                            handleMergeTap(person)
                                         } label: {
-                                            Label("Rename", systemImage: "pencil")
+                                            personCard(person)
                                         }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        NavigationLink(
+                                            destination: PersonDetailView(
+                                                person: person,
+                                                onChanged: {
+                                                    Task { await loadPeople() }
+                                                }
+                                            )
+                                        ) {
+                                            personCard(person)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button {
+                                                newNameText = person.isNamed ? person.name : ""
+                                                renamingPerson = person
+                                            } label: {
+                                                Label("Rename", systemImage: "pencil")
+                                            }
 
-                                        Button(role: .destructive) {
-                                            deletingPerson = person
-                                        } label: {
-                                            Label("Delete All Photos", systemImage: "trash")
+                                            Button {
+                                                mergeMode = true
+                                                mergeSource = person
+                                            } label: {
+                                                Label("Merge Into Another Face...", systemImage: "arrow.triangle.merge")
+                                            }
+
+                                            Button(role: .destructive) {
+                                                deletingPerson = person
+                                            } label: {
+                                                Label("Delete All Photos", systemImage: "trash")
+                                            }
                                         }
                                     }
                                 }
@@ -145,21 +205,38 @@ struct PeopleView: View {
             .toolbar {
                 if pcOnline {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Menu {
-                            ForEach(PeopleSort.allCases) { option in
+                        HStack(spacing: 12) {
+                            if people.count >= 2 {
                                 Button {
-                                    config.peopleSort = option
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    mergeMode.toggle()
+                                    if !mergeMode { mergeSource = nil }
                                 } label: {
-                                    Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.triangle.merge")
+                                        Text(mergeMode ? "Done" : "Merge")
+                                            .font(.caption.weight(.semibold))
+                                    }
+                                    .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvIndigo)
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.up.arrow.down")
-                                Text("Sort")
-                                    .font(.caption.weight(.semibold))
+
+                            Menu {
+                                ForEach(PeopleSort.allCases) { option in
+                                    Button {
+                                        config.peopleSort = option
+                                    } label: {
+                                        Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up.arrow.down")
+                                    Text("Sort")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundStyle(Color.lvIndigo)
                             }
-                            .foregroundStyle(Color.lvIndigo)
                         }
                     }
                 }
@@ -206,7 +283,8 @@ struct PeopleView: View {
     }
 
     private func personCard(_ person: PersonCluster) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isMergeSource = mergeSource?.id == person.id
+        return VStack(alignment: .leading, spacing: 8) {
             Rectangle()
                 .fill(Color.lvSurface)
                 .aspectRatio(1, contentMode: .fit)
@@ -225,6 +303,18 @@ struct PeopleView: View {
                         .clipShape(Capsule())
                         .padding(7)
                 }
+                .overlay(alignment: .topLeading) {
+                    if isMergeSource {
+                        Text("Selected")
+                            .font(.system(size: 10, weight: .bold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.lvIndigo)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                            .padding(7)
+                    }
+                }
 
             HStack(spacing: 6) {
                 Text(person.name)
@@ -232,22 +322,46 @@ struct PeopleView: View {
                     .foregroundStyle(Color.lvText)
                     .lineLimit(1)
                 Spacer()
-                Button {
-                    newNameText = person.isNamed ? person.name : ""
-                    renamingPerson = person
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.caption)
-                        .foregroundStyle(Color.lvMuted)
-                        .padding(4)
+                if !mergeMode {
+                    Button {
+                        newNameText = person.isNamed ? person.name : ""
+                        renamingPerson = person
+                    } label: {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                            .padding(4)
+                    }
                 }
             }
             .padding(.horizontal, 4)
         }
         .padding(10)
         .background(Color.lvCard)
-        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(isMergeSource ? Color.lvIndigo : Color.lvBorder, lineWidth: isMergeSource ? 2.5 : 1)
+        )
         .clipShape(RoundedRectangle(cornerRadius: 20))
+    }
+
+    private func handleMergeTap(_ person: PersonCluster) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if let src = mergeSource {
+            if src.id == person.id {
+                mergeSource = nil
+            } else {
+                Task {
+                    try? await APIClient.shared.mergePeople(sourceId: src.id, targetId: person.id)
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    mergeSource = nil
+                    mergeMode = false
+                    await loadPeople()
+                }
+            }
+        } else {
+            mergeSource = person
+        }
     }
 
     private func loadPeople() async {

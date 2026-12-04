@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 
 struct ActivePlaybackItem: Identifiable {
     let id: Int
@@ -7,6 +8,8 @@ struct ActivePlaybackItem: Identifiable {
     let streamUrl: String
     let resumeAt: Double
     let fileHint: String
+    let subtitleUrl: String?
+    let hasSubtitles: Bool
     let seriesContext: SeriesGroup?
     let seasonKey: String?
 }
@@ -14,6 +17,7 @@ struct ActivePlaybackItem: Identifiable {
 struct WatchView: View {
     let pcOnline: Bool
 
+    @ObservedObject private var offlineManager = OfflineManager.shared
     @State private var subTab = "movies" // "movies" | "series" | "anime"
     @State private var movies: [MovieItem] = []
     @State private var seriesList: [SeriesGroup] = []
@@ -26,25 +30,14 @@ struct WatchView: View {
     @State private var selectedMovie: MovieItem? = nil
     @State private var selectedSeries: SeriesGroup? = nil
     @State private var playbackItem: ActivePlaybackItem? = nil
+    @State private var showOfflineSheet = false
     @FocusState private var searchFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if !pcOnline {
-                    VStack(spacing: 12) {
-                        Spacer()
-                        Image(systemName: "wifi.slash")
-                            .font(.system(size: 38))
-                            .foregroundStyle(Color.lvMuted)
-                        Text("PC is Offline")
-                            .font(.headline)
-                            .foregroundStyle(Color.lvText)
-                        Text("Connect Tailscale to stream Movies, TV Series & Anime.")
-                            .font(.caption)
-                            .foregroundStyle(Color.lvMuted)
-                        Spacer()
-                    }
+                    offlineModeView
                 } else {
                     controlsHeader
                     contentScroll
@@ -54,12 +47,43 @@ struct WatchView: View {
             .navigationTitle("Watch")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if !offlineManager.items.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showOfflineSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "airplane.circle.fill")
+                                Text("\(offlineManager.items.count)")
+                                    .font(.caption.weight(.bold))
+                            }
+                            .foregroundStyle(Color.lvCyan)
+                        }
+                    }
+                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") {
                         searchFocused = false
                     }
                     .fontWeight(.semibold)
+                }
+            }
+            .sheet(isPresented: $showOfflineSheet) {
+                OfflineDownloadsSheet { offItem in
+                    showOfflineSheet = false
+                    Task {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        startPlayback(
+                            id: offItem.id,
+                            title: offItem.title,
+                            streamUrl: "",
+                            resumeAt: offItem.watchProgress,
+                            fileHint: offItem.filename,
+                            subtitleUrl: nil,
+                            hasSubtitles: offItem.subtitleFilename != nil
+                        )
+                    }
                 }
             }
             .sheet(item: $selectedMovie) { mv in
@@ -74,7 +98,9 @@ struct WatchView: View {
                                 title: mv.title ?? mv.cleanTitle ?? mv.filename,
                                 streamUrl: mv.streamUrl ?? "/api/movies/\(mv.id)/stream",
                                 resumeAt: mv.watchProgress ?? 0,
-                                fileHint: mv.filename
+                                fileHint: mv.filename,
+                                subtitleUrl: mv.subtitleUrl,
+                                hasSubtitles: mv.hasSubtitles ?? false
                             )
                         }
                     },
@@ -97,6 +123,8 @@ struct WatchView: View {
                                 streamUrl: ep.streamUrl ?? "/api/movies/\(ep.id)/stream",
                                 resumeAt: ep.watchProgress ?? 0,
                                 fileHint: ep.filename,
+                                subtitleUrl: ep.subtitleUrl,
+                                hasSubtitles: ep.hasSubtitles ?? false,
                                 seriesContext: series,
                                 seasonKey: seasonKey
                             )
@@ -122,6 +150,96 @@ struct WatchView: View {
             }
             .task {
                 await loadMovies()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var offlineModeView: some View {
+        if offlineManager.items.isEmpty {
+            VStack(spacing: 12) {
+                Spacer()
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 38))
+                    .foregroundStyle(Color.lvMuted)
+                Text("PC is Offline")
+                    .font(.headline)
+                    .foregroundStyle(Color.lvText)
+                Text("Connect Tailscale to stream Movies, TV Series & Anime, or download items while online for Travel Mode.")
+                    .font(.caption)
+                    .foregroundStyle(Color.lvMuted)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+                Spacer()
+            }
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "airplane.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(Color.lvCyan)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Travel Mode • Offline Library")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.lvText)
+                            Text("PC is offline • \(offlineManager.items.count) downloaded (\(ByteFormat.string(offlineManager.totalStorageBytes)))")
+                                .font(.caption2)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                        Spacer()
+                    }
+                    .padding(14)
+                    .background(Color.lvCyan.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvCyan.opacity(0.35), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+
+                    ForEach(offlineManager.items) { offItem in
+                        HStack(spacing: 12) {
+                            Image(systemName: "play.circle.fill")
+                                .font(.title)
+                                .foregroundStyle(Color.lvIndigo)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(offItem.title)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.lvText)
+                                    .lineLimit(1)
+                                Text("\(ByteFormat.string(offItem.fileSize))\(offItem.watchProgress > 10 ? " • Resume at \(formatWatchTime(offItem.watchProgress))" : "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+
+                            Spacer()
+
+                            Button(role: .destructive) {
+                                offlineManager.remove(id: offItem.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.lvRose)
+                                    .padding(8)
+                            }
+                        }
+                        .padding(12)
+                        .background(Color.lvCard)
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            startPlayback(
+                                id: offItem.id,
+                                title: offItem.title,
+                                streamUrl: "",
+                                resumeAt: offItem.watchProgress,
+                                fileHint: offItem.filename,
+                                subtitleUrl: nil,
+                                hasSubtitles: offItem.subtitleFilename != nil
+                            )
+                        }
+                    }
+                }
+                .padding(16)
             }
         }
     }
@@ -177,9 +295,20 @@ struct WatchView: View {
                 }
 
                 if isLoading && movies.isEmpty && seriesList.isEmpty && animeList.isEmpty {
-                    ProgressView("Loading library...")
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 50)
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                        ForEach(0..<6, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 16)
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(2 / 3, contentMode: .fit)
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(Color.lvSurface)
+                                    .frame(height: 12)
+                                    .padding(.trailing, 30)
+                            }
+                            .opacity(0.75)
+                        }
+                    }
                 } else if subTab == "movies" {
                     if movies.isEmpty {
                         emptyState("No movies found. Run Scour PC on Windows first.")
@@ -191,7 +320,7 @@ struct WatchView: View {
                                     subtitle: mv.releaseYear.map(String.init) ?? "Movie",
                                     posterUrl: mv.posterUrl,
                                     rating: mv.rating,
-                                    badge: nil
+                                    badge: offlineManager.isDownloaded(mv.id) ? "Offline" : nil
                                 )
                                 .onTapGesture {
                                     searchFocused = false
@@ -272,18 +401,34 @@ struct WatchView: View {
                         .frame(width: 170)
                         .onTapGesture {
                             searchFocused = false
+                            let context = findSeriesContext(forEpisodeId: cw.id)
                             startPlayback(
                                 id: cw.id,
                                 title: cw.episodeLabel?.isEmpty == false ? "\(cw.title) — \(cw.episodeLabel!)" : cw.title,
                                 streamUrl: cw.streamUrl,
                                 resumeAt: cw.watchProgress,
-                                fileHint: cw.currentPath ?? ""
+                                fileHint: cw.currentPath ?? "",
+                                subtitleUrl: cw.subtitleUrl,
+                                hasSubtitles: cw.hasSubtitles ?? false,
+                                seriesContext: context?.0,
+                                seasonKey: context?.1
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    private func findSeriesContext(forEpisodeId episodeId: Int) -> (SeriesGroup, String)? {
+        for show in (seriesList + animeList) {
+            for (sKey, eps) in show.seasons {
+                if eps.contains(where: { $0.id == episodeId }) {
+                    return (show, sKey)
+                }
+            }
+        }
+        return nil
     }
 
     private func posterCard(title: String, subtitle: String, posterUrl: String?, rating: Double?, badge: String?) -> some View {
@@ -360,6 +505,8 @@ struct WatchView: View {
         streamUrl: String,
         resumeAt: Double,
         fileHint: String,
+        subtitleUrl: String? = nil,
+        hasSubtitles: Bool = false,
         seriesContext: SeriesGroup? = nil,
         seasonKey: String? = nil
     ) {
@@ -369,6 +516,8 @@ struct WatchView: View {
             streamUrl: streamUrl,
             resumeAt: resumeAt > 10 ? resumeAt : 0,
             fileHint: fileHint,
+            subtitleUrl: subtitleUrl,
+            hasSubtitles: hasSubtitles,
             seriesContext: seriesContext,
             seasonKey: seasonKey
         )
@@ -387,87 +536,299 @@ struct WatchView: View {
     }
 }
 
-// MARK: - Detail Sheets
+// MARK: - Offline Travel Downloads Sheet
+struct OfflineDownloadsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var offlineManager = OfflineManager.shared
+    let onPlay: (OfflineMediaItem) -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if offlineManager.items.isEmpty {
+                    Spacer()
+                    Image(systemName: "airplane")
+                        .font(.system(size: 40))
+                        .foregroundStyle(Color.lvMuted)
+                    Text("No Offline Downloads")
+                        .font(.headline)
+                        .foregroundStyle(Color.lvText)
+                    Spacer()
+                } else {
+                    HStack {
+                        Text("\(offlineManager.items.count) item(s) • \(ByteFormat.string(offlineManager.totalStorageBytes)) used")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvCyan)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+
+                    List {
+                        ForEach(offlineManager.items) { item in
+                            HStack(spacing: 12) {
+                                Image(systemName: "play.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(Color.lvIndigo)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.title)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                        .lineLimit(1)
+                                    Text("\(ByteFormat.string(item.fileSize))\(item.watchProgress > 10 ? " • \(formatWatchTime(item.watchProgress))" : "")")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvMuted)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onPlay(item)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Delete", role: .destructive) {
+                                    offlineManager.remove(id: item.id)
+                                }
+                            }
+                            .listRowBackground(Color.lvCard)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Travel Mode Downloads")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Cinematic Detail Sheets
 struct MovieDetailSheet: View {
     let movie: MovieItem
     let onPlay: () -> Void
     let onChanged: () -> Void
 
+    @ObservedObject private var offlineManager = OfflineManager.shared
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Cinematic Hero Backdrop
+                ZStack(alignment: .bottomLeading) {
                     Rectangle()
                         .fill(Color.lvSurface)
-                        .frame(width: 105, height: 155)
+                        .frame(height: 220)
                         .overlay(
-                            AuthAsyncImage(pathOrURL: movie.posterUrl)
+                            AuthAsyncImage(pathOrURL: movie.backdropUrl ?? movie.posterUrl)
+                                .blur(radius: movie.backdropUrl != nil ? 0 : 8)
                         )
                         .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .overlay(
+                            LinearGradient(
+                                colors: [.clear, Color.lvBg.opacity(0.6), Color.lvBg],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(movie.title ?? movie.cleanTitle ?? movie.filename)
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(Color.lvText)
-                        Text("\(movie.releaseYear.map(String.init) ?? "Movie") \(movie.runtime ?? 0 > 0 ? "• \(movie.runtime!)m" : "")")
+                    HStack(alignment: .bottom, spacing: 14) {
+                        Rectangle()
+                            .fill(Color.lvSurface)
+                            .frame(width: 96, height: 142)
+                            .overlay(AuthAsyncImage(pathOrURL: movie.posterUrl))
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(movie.title ?? movie.cleanTitle ?? movie.filename)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(Color.lvText)
+                                .lineLimit(2)
+
+                            HStack(spacing: 8) {
+                                Text(movie.releaseYear.map(String.init) ?? "Movie")
+                                if let rt = movie.runtime, rt > 0 {
+                                    Text("• \(rt)m")
+                                }
+                                if let r = movie.rating, r > 0 {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                        Text(String(format: "%.1f", r))
+                                    }
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(Color.lvText)
+                                }
+                            }
                             .font(.caption)
                             .foregroundStyle(Color.lvMuted)
 
-                        if let genres = movie.genres, !genres.isEmpty {
-                            Text(genres.joined(separator: " • "))
-                                .font(.caption2)
-                                .foregroundStyle(Color.lvIndigo)
+                            if movie.hasSubtitles == true {
+                                Label("Subtitles Ready", systemImage: "captions.bubble.fill")
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.lvCyan.opacity(0.18))
+                                    .foregroundStyle(Color.lvCyan)
+                                    .clipShape(Capsule())
+                            }
                         }
                     }
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
                 }
 
-                Text(movie.overview?.isEmpty == false ? movie.overview! : "Stored locally on your Windows PC.")
-                    .font(.caption)
-                    .foregroundStyle(Color.lvMuted)
-
-                Button(action: onPlay) {
-                    HStack {
-                        Image(systemName: "play.fill")
-                        Text((movie.watchProgress ?? 0) > 10 && movie.watchCompleted != true ? "Resume (\(formatWatchTime(movie.watchProgress ?? 0)))" : "Watch Now")
+                VStack(alignment: .leading, spacing: 16) {
+                    if let genres = movie.genres, !genres.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(genres, id: \.self) { g in
+                                    Text(g)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.lvSurface)
+                                        .foregroundStyle(Color.lvText)
+                                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
                     }
-                    .font(.subheadline.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
-                    .background(Color.lvIndigo)
-                    .foregroundStyle(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                }
 
-                HStack(spacing: 8) {
-                    ForEach(["movie", "series", "anime"], id: \.self) { kind in
-                        Button(kind.capitalized) {
+                    Text(movie.overview?.isEmpty == false ? movie.overview! : "Stored locally on your Windows PC.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                        .lineSpacing(3)
+
+                    HStack(spacing: 10) {
+                        Button(action: onPlay) {
+                            HStack {
+                                Image(systemName: "play.fill")
+                                Text((movie.watchProgress ?? 0) > 10 && movie.watchCompleted != true
+                                     ? "Resume (\(formatWatchTime(movie.watchProgress ?? 0)))"
+                                     : "Watch Now")
+                            }
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(
+                                LinearGradient(colors: [Color.lvIndigo, Color.lvCyan.opacity(0.9)], startPoint: .leading, endPoint: .trailing)
+                            )
+                            .foregroundStyle(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+
+                        Button {
+                            if offlineManager.isDownloaded(movie.id) {
+                                offlineManager.remove(id: movie.id)
+                            } else {
+                                Task {
+                                    await offlineManager.download(
+                                        id: movie.id,
+                                        title: movie.title ?? movie.cleanTitle ?? movie.filename,
+                                        filename: movie.filename,
+                                        streamUrl: movie.streamUrl ?? "/api/movies/\(movie.id)/stream",
+                                        subtitleUrl: movie.hasSubtitles == true ? movie.subtitleUrl : nil,
+                                        posterUrl: movie.posterUrl,
+                                        initialProgress: movie.watchProgress ?? 0,
+                                        duration: movie.duration ?? 0
+                                    )
+                                }
+                            }
+                        } label: {
+                            Group {
+                                if offlineManager.isDownloading(movie.id) {
+                                    ProgressView().tint(Color.lvCyan)
+                                } else if offlineManager.isDownloaded(movie.id) {
+                                    Image(systemName: "checkmark.icloud.fill")
+                                        .foregroundStyle(Color.lvEmerald)
+                                } else {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .foregroundStyle(Color.lvCyan)
+                                }
+                            }
+                            .font(.title3)
+                            .frame(width: 52, height: 48)
+                            .background(Color.lvSurface)
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                        .disabled(offlineManager.isDownloading(movie.id))
+                    }
+
+                    if let cast = movie.cast, !cast.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("TOP CAST")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.lvMuted)
+
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 12) {
+                                    ForEach(cast.indices, id: \.self) { idx in
+                                        let actor = cast[idx]
+                                        VStack(spacing: 5) {
+                                            Circle()
+                                                .fill(Color.lvSurface)
+                                                .frame(width: 56, height: 56)
+                                                .overlay(AuthAsyncImage(pathOrURL: actor.profile))
+                                                .clipShape(Circle())
+                                            Text(actor.name ?? "")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(Color.lvText)
+                                                .lineLimit(1)
+                                            if let ch = actor.character, !ch.isEmpty {
+                                                Text(ch)
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(Color.lvMuted)
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        .frame(width: 72)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(["movie", "series", "anime"], id: \.self) { kind in
+                            Button(kind.capitalized) {
+                                Task {
+                                    try? await APIClient.shared.setMovieKind(movieId: movie.id, kind: kind)
+                                    onChanged()
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(movie.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
+                            .foregroundStyle(movie.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
+                            .clipShape(Capsule())
+                        }
+                        Spacer()
+                        Button("Exclude", role: .destructive) {
                             Task {
-                                try? await APIClient.shared.setMovieKind(movieId: movie.id, kind: kind)
+                                try? await APIClient.shared.excludeMovieFolder(movieId: movie.id)
                                 onChanged()
                             }
                         }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(movie.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
-                        .foregroundStyle(movie.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
-                        .clipShape(Capsule())
+                        .font(.caption2.weight(.bold))
                     }
-                    Spacer()
-                    Button("Exclude", role: .destructive) {
-                        Task {
-                            try? await APIClient.shared.excludeMovieFolder(movieId: movie.id)
-                            onChanged()
-                        }
-                    }
-                    .font(.caption2.weight(.bold))
                 }
+                .padding(18)
             }
-            .padding(20)
         }
         .background(Color.lvBg.ignoresSafeArea())
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
     }
 }
 
@@ -476,86 +837,282 @@ struct SeriesDetailSheet: View {
     let onPlayEpisode: (EpisodeItem, String) -> Void
     let onChanged: () -> Void
 
+    @ObservedObject private var offlineManager = OfflineManager.shared
     @State private var activeSeason: String = "1"
 
     private var sortedSeasons: [String] {
         series.seasons.keys.sorted { (Int($0) ?? 999) < (Int($1) ?? 999) }
     }
 
+    private var nextUnwatched: (EpisodeItem, String)? {
+        for sKey in sortedSeasons {
+            for ep in (series.seasons[sKey] ?? []) {
+                if ep.watchCompleted != true {
+                    return (ep, sKey)
+                }
+            }
+        }
+        if let firstSeason = sortedSeasons.first, let firstEp = series.seasons[firstSeason]?.first {
+            return (firstEp, firstSeason)
+        }
+        return nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                Rectangle()
-                    .fill(Color.lvSurface)
-                    .frame(width: 90, height: 135)
-                    .overlay(
-                        AuthAsyncImage(pathOrURL: series.posterUrl)
-                    )
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                // Cinematic Hero Backdrop
+                ZStack(alignment: .bottomLeading) {
+                    Rectangle()
+                        .fill(Color.lvSurface)
+                        .frame(height: 200)
+                        .overlay(
+                            AuthAsyncImage(pathOrURL: series.backdropUrl ?? series.posterUrl)
+                                .blur(radius: series.backdropUrl != nil ? 0 : 8)
+                        )
+                        .clipped()
+                        .overlay(
+                            LinearGradient(
+                                colors: [.clear, Color.lvBg.opacity(0.65), Color.lvBg],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(series.seriesTitle)
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(Color.lvText)
-                    Text("\(series.seasonCount) Season(s) • \(series.episodeCount) Episodes")
-                        .font(.caption)
-                        .foregroundStyle(Color.lvMuted)
-                    if let ov = series.overview, !ov.isEmpty {
-                        Text(ov)
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
-                            .lineLimit(3)
-                    }
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 20)
+                    HStack(alignment: .bottom, spacing: 14) {
+                        Rectangle()
+                            .fill(Color.lvSurface)
+                            .frame(width: 86, height: 128)
+                            .overlay(AuthAsyncImage(pathOrURL: series.posterUrl))
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(sortedSeasons, id: \.self) { sKey in
-                        Button("Season \(sKey)") {
-                            activeSeason = sKey
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(activeSeason == sKey ? Color.lvIndigo : Color.lvSurface)
-                        .foregroundStyle(activeSeason == sKey ? .white : Color.lvText)
-                        .clipShape(Capsule())
-                    }
-                }
-                .padding(.horizontal, 20)
-            }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(series.seriesTitle)
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(Color.lvText)
+                                .lineLimit(2)
 
-            List {
-                ForEach(series.seasons[activeSeason] ?? []) { ep in
-                    Button {
-                        onPlayEpisode(ep, activeSeason)
-                    } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("E\(ep.episodeNumber ?? 1) • \(ep.episodeTitle ?? ep.filename)")
-                                    .font(.caption.weight(.semibold))
+                            HStack(spacing: 8) {
+                                Text("\(series.seasonCount)S • \(series.episodeCount) Ep")
+                                if let r = series.rating, r > 0 {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "star.fill").foregroundStyle(.yellow)
+                                        Text(String(format: "%.1f", r))
+                                    }
+                                    .fontWeight(.semibold)
                                     .foregroundStyle(Color.lvText)
-                                if (ep.watchProgress ?? 0) > 10 && ep.watchCompleted != true {
-                                    Text("Resume at \(formatWatchTime(ep.watchProgress ?? 0))")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.lvIndigo)
                                 }
                             }
-                            Spacer()
-                            Image(systemName: "play.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(Color.lvIndigo)
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
                         }
                     }
-                    .listRowBackground(Color.lvCard)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
                 }
+
+                VStack(alignment: .leading, spacing: 14) {
+                    if let genres = series.genres, !genres.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(genres, id: \.self) { g in
+                                    Text(g)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.lvSurface)
+                                        .foregroundStyle(Color.lvText)
+                                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    if let ov = series.overview, !ov.isEmpty {
+                        Text(ov)
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                            .lineLimit(4)
+                    }
+
+                    if let (nextEp, nextS) = nextUnwatched {
+                        Button {
+                            onPlayEpisode(nextEp, nextS)
+                        } label: {
+                            HStack {
+                                Image(systemName: "play.fill")
+                                if (nextEp.watchProgress ?? 0) > 10 {
+                                    Text("Resume S\(nextS)E\(nextEp.episodeNumber ?? 1) (\(formatWatchTime(nextEp.watchProgress ?? 0)))")
+                                } else {
+                                    Text("Play Next Unwatched (S\(nextS)E\(nextEp.episodeNumber ?? 1))")
+                                }
+                            }
+                            .font(.subheadline.weight(.bold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(
+                                LinearGradient(colors: [Color.lvIndigo, Color.lvCyan.opacity(0.9)], startPoint: .leading, endPoint: .trailing)
+                            )
+                            .foregroundStyle(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        }
+                    }
+
+                    // Season Tabs
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(sortedSeasons, id: \.self) { sKey in
+                                Button("Season \(sKey)") {
+                                    activeSeason = sKey
+                                }
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(activeSeason == sKey ? Color.lvIndigo : Color.lvSurface)
+                                .foregroundStyle(activeSeason == sKey ? .white : Color.lvText)
+                                .clipShape(Capsule())
+                            }
+                        }
+                    }
+
+                    // Episodes
+                    VStack(spacing: 8) {
+                        ForEach(series.seasons[activeSeason] ?? []) { ep in
+                            let dur = ep.duration ?? 0
+                            let prog = ep.watchProgress ?? 0
+                            let pct = (dur > 0 && prog > 10 && ep.watchCompleted != true) ? min(0.98, prog / dur) : 0
+                            HStack(spacing: 8) {
+                                Button {
+                                    onPlayEpisode(ep, activeSeason)
+                                } label: {
+                                    VStack(spacing: 8) {
+                                        HStack(spacing: 12) {
+                                            Text("E\(ep.episodeNumber ?? 1)")
+                                                .font(.caption.weight(.bold))
+                                                .frame(width: 36, height: 36)
+                                                .background(ep.watchCompleted == true ? Color.lvEmerald.opacity(0.18) : Color.lvIndigo.opacity(0.16))
+                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvIndigo)
+                                                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                HStack(spacing: 6) {
+                                                    Text(ep.episodeTitle ?? ep.filename)
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(Color.lvText)
+                                                        .lineLimit(1)
+                                                    if ep.hasSubtitles == true {
+                                                        Text("SUB")
+                                                            .font(.system(size: 9, weight: .bold))
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 2)
+                                                            .background(Color.lvCyan.opacity(0.2))
+                                                            .foregroundStyle(Color.lvCyan)
+                                                            .clipShape(Capsule())
+                                                    }
+                                                }
+                                                if ep.watchCompleted == true {
+                                                    Text("Watched")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(Color.lvEmerald)
+                                                } else if prog > 10 {
+                                                    Text("Resume at \(formatWatchTime(prog))")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(Color.lvIndigo)
+                                                } else {
+                                                    Text(ep.filename)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(Color.lvMuted)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+
+                                            Spacer()
+
+                                            Image(systemName: ep.watchCompleted == true ? "checkmark.circle.fill" : "play.circle.fill")
+                                                .font(.title3)
+                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvIndigo)
+                                        }
+
+                                        if pct > 0 {
+                                            ProgressView(value: pct)
+                                                .tint(Color.lvIndigo)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    if offlineManager.isDownloaded(ep.id) {
+                                        offlineManager.remove(id: ep.id)
+                                    } else {
+                                        Task {
+                                            await offlineManager.download(
+                                                id: ep.id,
+                                                title: "\(series.seriesTitle) — S\(activeSeason)E\(ep.episodeNumber ?? 1)",
+                                                filename: ep.filename,
+                                                streamUrl: ep.streamUrl ?? "/api/movies/\(ep.id)/stream",
+                                                subtitleUrl: ep.hasSubtitles == true ? ep.subtitleUrl : nil,
+                                                posterUrl: series.posterUrl,
+                                                initialProgress: ep.watchProgress ?? 0,
+                                                duration: ep.duration ?? 0
+                                            )
+                                        }
+                                    }
+                                } label: {
+                                    Group {
+                                        if offlineManager.isDownloading(ep.id) {
+                                            ProgressView().scaleEffect(0.75)
+                                        } else if offlineManager.isDownloaded(ep.id) {
+                                            Image(systemName: "checkmark.icloud.fill")
+                                                .foregroundStyle(Color.lvEmerald)
+                                        } else {
+                                            Image(systemName: "arrow.down.circle")
+                                                .foregroundStyle(Color.lvCyan)
+                                        }
+                                    }
+                                    .font(.title3)
+                                    .padding(6)
+                                }
+                                .disabled(offlineManager.isDownloading(ep.id))
+                            }
+                            .padding(12)
+                            .background(Color.lvCard)
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        ForEach(["movie", "series", "anime"], id: \.self) { kind in
+                            Button(kind.capitalized) {
+                                Task {
+                                    try? await APIClient.shared.setMovieKind(movieId: series.primaryId, kind: kind)
+                                    onChanged()
+                                }
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(series.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
+                            .foregroundStyle(series.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
+                            .clipShape(Capsule())
+                        }
+                        Spacer()
+                        Button("Exclude", role: .destructive) {
+                            Task {
+                                try? await APIClient.shared.excludeMovieFolder(movieId: series.primaryId)
+                                onChanged()
+                            }
+                        }
+                        .font(.caption2.weight(.bold))
+                    }
+                    .padding(.top, 4)
+                }
+                .padding(18)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
         }
         .background(Color.lvBg.ignoresSafeArea())
         .presentationDetents([.large])
@@ -567,7 +1124,61 @@ struct SeriesDetailSheet: View {
     }
 }
 
-// MARK: - Full-Screen Video Player (Direct Byte-Range + HLS Transcoding)
+// MARK: - WebVTT Subtitle Parser
+private struct SubtitleCue {
+    let start: Double
+    let end: Double
+    let text: String
+}
+
+private enum WebVTTParser {
+    static func parse(_ raw: String) -> [SubtitleCue] {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var cues: [SubtitleCue] = []
+
+        for block in blocks {
+            let lines = block.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            guard let timingIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let timingLine = lines[timingIdx]
+            let parts = timingLine.components(separatedBy: "-->")
+            guard parts.count >= 2 else { continue }
+
+            let startSec = parseTimestamp(parts[0])
+            let endPart = parts[1].trimmingCharacters(in: .whitespaces).split(separator: " ").first.map(String.init) ?? ""
+            let endSec = parseTimestamp(endPart)
+            guard let s = startSec, let e = endSec, e > s else { continue }
+
+            let bodyLines = lines[(timingIdx + 1)...].joined(separator: "\n")
+            let cleaned = bodyLines
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                cues.append(SubtitleCue(start: s, end: e, text: cleaned))
+            }
+        }
+        return cues
+    }
+
+    private static func parseTimestamp(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let parts = trimmed.replacingOccurrences(of: ",", with: ".").split(separator: ":")
+        if parts.count == 3,
+           let h = Double(parts[0]),
+           let m = Double(parts[1]),
+           let s = Double(parts[2]) {
+            return h * 3600 + m * 60 + s
+        }
+        if parts.count == 2,
+           let m = Double(parts[0]),
+           let s = Double(parts[1]) {
+            return m * 60 + s
+        }
+        return nil
+    }
+}
+
+// MARK: - Full-Screen Video Player (Offline + Direct + HLS + AirPlay + PiP + Subtitles)
 struct WatchPlayerView: View {
     let item: ActivePlaybackItem
     let onSwitchEpisode: (ActivePlaybackItem) -> Void
@@ -575,10 +1186,16 @@ struct WatchPlayerView: View {
 
     @State private var player: AVPlayer? = nil
     @State private var transcode = false
+    @State private var isPlayingOffline = false
+    @State private var activeHLSPlaylist: String? = nil
     @State private var timeObserver: Any? = nil
     @State private var statusObserver: NSKeyValueObservation? = nil
     @State private var currentSec: Double = 0
+    @State private var lastProgressSaveAt: Date = .distantPast
     @State private var errorMsg: String? = nil
+
+    @State private var subtitleCues: [SubtitleCue] = []
+    @State private var subtitlesEnabled = true
 
     private var nextEpisode: (EpisodeItem, String)? {
         guard let series = item.seriesContext, let sKey = item.seasonKey else { return nil }
@@ -596,6 +1213,11 @@ struct WatchPlayerView: View {
         return nil
     }
 
+    private var activeSubtitleText: String? {
+        guard subtitlesEnabled, !subtitleCues.isEmpty else { return nil }
+        return subtitleCues.first(where: { currentSec >= $0.start && currentSec <= $0.end })?.text
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -610,28 +1232,48 @@ struct WatchPlayerView: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
-                    Button("Retry with HLS Transcode") {
-                        transcode = true
-                        Task { await setupPlayer(startAt: currentSec) }
+                    if !isPlayingOffline {
+                        Button("Retry with HLS Transcode") {
+                            transcode = true
+                            Task { await setupPlayer(startAt: currentSec) }
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Color.lvIndigo)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
                     }
-                    .font(.caption.weight(.bold))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(Color.lvIndigo)
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
                 }
             } else if let player = player {
-                VideoPlayer(player: player)
+                NativeAVPlayerView(player: player)
                     .padding(.top, 54)
             } else {
-                ProgressView(transcode ? "Starting HLS stream..." : "Loading stream...")
+                ProgressView(transcode ? "Starting HLS stream..." : "Loading video...")
                     .tint(.white)
                     .foregroundStyle(.white)
             }
 
+            // Subtitle Overlay
+            if let subText = activeSubtitleText {
+                VStack {
+                    Spacer()
+                    Text(subText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.72))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 76)
+                }
+                .allowsHitTesting(false)
+            }
+
             VStack {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         Task {
                             await saveProgress()
@@ -654,16 +1296,40 @@ struct WatchPlayerView: View {
 
                     Spacer()
 
-                    Button(transcode ? "HLS: ON" : "Direct") {
-                        transcode.toggle()
-                        Task { await setupPlayer(startAt: currentSec) }
+                    if !subtitleCues.isEmpty {
+                        Button {
+                            subtitlesEnabled.toggle()
+                        } label: {
+                            Text("CC")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(subtitlesEnabled ? Color.lvCyan : Color.white.opacity(0.15))
+                                .foregroundStyle(subtitlesEnabled ? .black : .white)
+                                .clipShape(Capsule())
+                        }
                     }
-                    .font(.caption2.weight(.bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(transcode ? Color.lvIndigo : Color.white.opacity(0.15))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
+
+                    if isPlayingOffline {
+                        Label("Offline", systemImage: "airplane")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.lvCyan.opacity(0.25))
+                            .foregroundStyle(Color.lvCyan)
+                            .clipShape(Capsule())
+                    } else {
+                        Button(transcode ? "HLS: ON" : "Direct") {
+                            transcode.toggle()
+                            Task { await setupPlayer(startAt: currentSec) }
+                        }
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(transcode ? Color.lvIndigo : Color.white.opacity(0.15))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
 
                     if let (nextEp, nextS) = nextEpisode {
                         Button {
@@ -677,6 +1343,8 @@ struct WatchPlayerView: View {
                                         streamUrl: nextEp.streamUrl ?? "/api/movies/\(nextEp.id)/stream",
                                         resumeAt: nextEp.watchProgress ?? 0,
                                         fileHint: nextEp.filename,
+                                        subtitleUrl: nextEp.subtitleUrl,
+                                        hasSubtitles: nextEp.hasSubtitles ?? false,
                                         seriesContext: item.seriesContext,
                                         seasonKey: nextS
                                     )
@@ -703,10 +1371,19 @@ struct WatchPlayerView: View {
             }
         }
         .task(id: item.id) {
-            let needsTx = ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
+            isPlayingOffline = OfflineManager.shared.localVideoURL(for: item.id) != nil
+            let needsTx = !isPlayingOffline && ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
                 item.fileHint.lowercased().hasSuffix(".\($0)")
             }
             transcode = needsTx
+            subtitleCues = []
+            if let localSub = OfflineManager.shared.localSubtitleText(for: item.id) {
+                subtitleCues = WebVTTParser.parse(localSub)
+            } else if item.hasSubtitles, let subPath = item.subtitleUrl {
+                if let vtt = await APIClient.shared.fetchSubtitles(pathOrURL: subPath) {
+                    subtitleCues = WebVTTParser.parse(vtt)
+                }
+            }
             await setupPlayer(startAt: item.resumeAt)
         }
         .onDisappear {
@@ -719,30 +1396,41 @@ struct WatchPlayerView: View {
         errorMsg = nil
 
         do {
-            let url: URL?
-            if transcode {
-                let res = try await APIClient.shared.startHLS(movieId: item.id, startAt: startAt)
-                url = APIClient.shared.authenticatedURL(for: res.playlistUrl)
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+
+            let asset: AVURLAsset
+            if let localURL = OfflineManager.shared.localVideoURL(for: item.id) {
+                isPlayingOffline = true
+                asset = AVURLAsset(url: localURL)
             } else {
-                url = APIClient.shared.authenticatedURL(for: item.streamUrl)
+                isPlayingOffline = false
+                let url: URL?
+                if transcode {
+                    let res = try await APIClient.shared.startHLS(movieId: item.id, startAt: startAt)
+                    activeHLSPlaylist = res.playlistUrl
+                    url = APIClient.shared.authenticatedURL(for: res.playlistUrl)
+                } else {
+                    url = APIClient.shared.authenticatedURL(for: item.streamUrl)
+                }
+
+                guard let streamURL = url else {
+                    errorMsg = "Invalid video URL"
+                    return
+                }
+                let headers = APIClient.shared.authHeaders(contentType: nil)
+                asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
             }
 
-            guard let streamURL = url else {
-                errorMsg = "Invalid video URL"
-                return
-            }
-
-            let headers = APIClient.shared.authHeaders(contentType: nil)
-            let asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
             let playerItem = AVPlayerItem(asset: asset)
             let avPlayer = AVPlayer(playerItem: playerItem)
+            avPlayer.allowsExternalPlayback = true
             self.player = avPlayer
 
-            // Auto-fallback to HLS if Direct stream fails (e.g., unsupported MKV/AC3 codec in MP4)
             statusObserver = playerItem.observe(\.status, options: [.new]) { pItem, _ in
                 if pItem.status == .failed {
                     Task { @MainActor in
-                        if !self.transcode {
+                        if !self.isPlayingOffline && !self.transcode {
                             self.transcode = true
                             await self.setupPlayer(startAt: startAt)
                         } else {
@@ -752,21 +1440,29 @@ struct WatchPlayerView: View {
                 }
             }
 
-            if !transcode && startAt > 5 {
+            if (isPlayingOffline || !transcode) && startAt > 5 {
                 await avPlayer.seek(to: CMTime(seconds: startAt, preferredTimescale: 1))
             }
 
-            let interval = CMTime(seconds: 5, preferredTimescale: 1)
+            let interval = CMTime(seconds: 0.4, preferredTimescale: 10)
             timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
-                let sec = time.seconds + (transcode ? startAt : 0)
+                let sec = time.seconds + ((!isPlayingOffline && transcode) ? startAt : 0)
                 self.currentSec = sec
-                let dur = avPlayer.currentItem?.duration.seconds ?? 0
-                Task {
-                    try? await APIClient.shared.saveMovieProgress(
-                        movieId: item.id,
-                        progress: sec,
-                        duration: dur.isFinite ? dur : 0
-                    )
+                let now = Date()
+                if now.timeIntervalSince(self.lastProgressSaveAt) >= 5.0 {
+                    self.lastProgressSaveAt = now
+                    let dur = avPlayer.currentItem?.duration.seconds ?? 0
+                    let validDur = dur.isFinite ? dur : 0
+                    if self.isPlayingOffline {
+                        OfflineManager.shared.updateOfflineProgress(id: item.id, progress: sec, duration: validDur)
+                    }
+                    Task {
+                        try? await APIClient.shared.saveMovieProgress(
+                            movieId: item.id,
+                            progress: sec,
+                            duration: validDur
+                        )
+                    }
                 }
             }
 
@@ -778,10 +1474,19 @@ struct WatchPlayerView: View {
 
     private func saveProgress(completed: Bool? = nil) async {
         let dur = player?.currentItem?.duration.seconds ?? 0
+        let validDur = dur.isFinite ? dur : 0
+        if isPlayingOffline {
+            OfflineManager.shared.updateOfflineProgress(
+                id: item.id,
+                progress: currentSec,
+                duration: validDur,
+                completed: completed
+            )
+        }
         try? await APIClient.shared.saveMovieProgress(
             movieId: item.id,
             progress: currentSec,
-            duration: dur.isFinite ? dur : 0,
+            duration: validDur,
             completed: completed
         )
     }
@@ -795,6 +1500,10 @@ struct WatchPlayerView: View {
         timeObserver = nil
         player?.pause()
         player = nil
+        if let playlist = activeHLSPlaylist {
+            activeHLSPlaylist = nil
+            Task { await APIClient.shared.stopHLS(playlistUrl: playlist) }
+        }
     }
 }
 

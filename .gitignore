@@ -1,0 +1,22 @@
+# Python / PC Server
+pc-server/venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+pc-server/data/
+
+# Node / Web UI
+node_modules/
+dist/
+.wrangler/
+
+# iOS / Xcode
+ios-app/build/
+ios-app/output/
+ios-app/LuminaVault.xcodeproj/
+.DS_Store
+
+# OS / IDE
+Thumbs.db

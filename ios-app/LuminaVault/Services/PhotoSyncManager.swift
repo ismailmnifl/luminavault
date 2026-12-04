@@ -2,6 +2,8 @@ import Foundation
 import Photos
 import UIKit
 import Network
+import UserNotifications
+import CryptoKit
 
 struct PendingSyncAsset: Identifiable {
     var id: String { asset.localIdentifier }
@@ -27,14 +29,32 @@ final class PhotoSyncManager: ObservableObject {
 
     @Published var uploadedThisSession = 0
     @Published var failedThisSession = 0
+    @Published var failedIds: Set<String> = []
     @Published var currentFilename = ""
     @Published var currentProgress: Double = 0
     @Published var currentBytesSent: Int64 = 0
     @Published var currentTotalBytes: Int64 = 0
+    @Published var uploadSpeedBytesPerSec: Double = 0
+    @Published var estimatedSecondsRemaining: TimeInterval? = nil
+    @Published var syncDirectlyToVault = false
     @Published var statusMessage = "Tap Scan Library to check what's new"
     @Published var lastError: String? = nil
 
+    // Free Up iPhone Space (Verified Cleanup)
+    @Published var isScanningCleanup = false
+    @Published var isDeletingCleanup = false
+    @Published var cleanupStatusText = ""
+    @Published var verifiedCleanupAssets: [PendingSyncAsset] = []
+
+    var totalReclaimableBytes: Int64 {
+        verifiedCleanupAssets.reduce(0) { $0 + $1.fileSize }
+    }
+
     @Published var isOnWiFi = true
+
+    var failedAssetsCount: Int {
+        pendingAssets.filter { failedIds.contains($0.id) }.count
+    }
 
     private var syncTask: Task<Void, Never>? = nil
     private let pathMonitor = NWPathMonitor()
@@ -69,6 +89,7 @@ final class PhotoSyncManager: ObservableObject {
         guard let idx = pendingAssets.firstIndex(where: { $0.id == id }), idx > 0 else { return }
         let item = pendingAssets.remove(at: idx)
         pendingAssets.insert(item, at: 0)
+        failedIds.remove(id)
         statusMessage = "Prioritized \(item.filename) to upload next"
     }
 
@@ -79,10 +100,22 @@ final class PhotoSyncManager: ObservableObject {
         guard !prioritized.isEmpty else { return }
         let rest = pendingAssets.filter { !idSet.contains($0.id) }
         pendingAssets = prioritized + rest
+        failedIds.subtract(idSet)
         statusMessage = "Prioritized \(prioritized.count) item(s) to upload next"
     }
 
+    /// Clears failed flags and retries failed uploads.
+    func retryFailed() {
+        failedIds.removeAll()
+        failedThisSession = 0
+        lastError = nil
+        if !isSyncing {
+            startSync()
+        }
+    }
+
     /// Loads a small thumbnail for a `PHAsset` for the Pending Upload queue UI.
+    /// Safely handles iCloud cancellations/errors so the continuation never hangs.
     func loadThumbnail(for asset: PHAsset, targetSize: CGSize = CGSize(width: 140, height: 140)) async -> UIImage? {
         await withCheckedContinuation { cont in
             let opts = PHImageRequestOptions()
@@ -91,7 +124,9 @@ final class PhotoSyncManager: ObservableObject {
             opts.isNetworkAccessAllowed = true
             opts.isSynchronous = false
 
+            let lock = NSLock()
             var resumed = false
+
             thumbManager.requestImage(
                 for: asset,
                 targetSize: targetSize,
@@ -99,14 +134,209 @@ final class PhotoSyncManager: ObservableObject {
                 options: opts
             ) { image, info in
                 let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if !resumed && (!isDegraded || image != nil) {
-                    if !isDegraded {
-                        resumed = true
-                        cont.resume(returning: image)
-                    }
+                let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
+                let hasError = info?[PHImageErrorKey] != nil
+
+                guard !isDegraded || isCancelled || hasError else { return }
+
+                lock.lock()
+                let shouldResume = !resumed
+                if shouldResume { resumed = true }
+                lock.unlock()
+
+                if shouldResume {
+                    cont.resume(returning: (isCancelled || hasError) ? nil : image)
                 }
             }
         }
+    }
+
+    // MARK: - Free Up iPhone Space (Hash-Verified 2-Way Cleanup)
+    func scanForVerifiedSpaceCleanup() async {
+        guard !isScanningCleanup && !isDeletingCleanup else { return }
+
+        if authStatus != .authorized && authStatus != .limited {
+            let granted = await requestPermission()
+            if !granted {
+                cleanupStatusText = "Photo Library permission denied."
+                return
+            }
+        }
+
+        guard AppConfig.shared.isConfigured else {
+            cleanupStatusText = "Pair with your Windows PC first."
+            return
+        }
+
+        isScanningCleanup = true
+        cleanupStatusText = "Scanning iPhone library..."
+
+        let allAssets = await fetchAllPhotoAndVideoAssets()
+        var verifiedList: [PendingSyncAsset] = []
+
+        let chunkSize = 300
+        for start in stride(from: 0, to: allAssets.count, by: chunkSize) {
+            let end = min(start + chunkSize, allAssets.count)
+            let slice = allAssets[start..<end]
+            let checkItems = slice.map {
+                SyncCheckItem(clientId: $0.id, filename: $0.filename, fileSize: $0.fileSize, fileHash: nil)
+            }
+            cleanupStatusText = "Verifying \(end) / \(allAssets.count) against PC disk..."
+            if let res = try? await APIClient.shared.verifyBackedUp(items: checkItems) {
+                let okSet = Set(res.verifiedClientIds)
+                for item in slice where okSet.contains(item.id) && item.fileSize > 0 {
+                    verifiedList.append(item)
+                }
+            }
+        }
+
+        // Largest files first so huge 4K videos appear at the top
+        verifiedCleanupAssets = verifiedList.sorted { $0.fileSize > $1.fileSize }
+        isScanningCleanup = false
+        if verifiedCleanupAssets.isEmpty {
+            cleanupStatusText = "No backed-up items found to clean up."
+        } else {
+            cleanupStatusText = "\(verifiedCleanupAssets.count) verified item(s) • \(ByteFormat.string(totalReclaimableBytes)) reclaimable"
+        }
+    }
+
+    func deleteVerifiedAssetsFromiPhone(ids: Set<String>) async -> Int {
+        let targets = verifiedCleanupAssets.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return 0 }
+
+        isDeletingCleanup = true
+        defer { isDeletingCleanup = false }
+
+        cleanupStatusText = "Computing SHA-256 hashes to double-verify..."
+        var checkItems: [SyncCheckItem] = []
+        let tempDir = FileManager.default.temporaryDirectory
+
+        for item in targets {
+            let resources = PHAssetResource.assetResources(for: item.asset)
+            if let primary = Self.pickPrimaryResource(from: resources, mediaType: item.asset.mediaType) {
+                let tmpURL = tempDir.appendingPathComponent("verify_\(UUID().uuidString)_\(item.filename)")
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                if (try? await writeResource(primary, to: tmpURL)) != nil,
+                   let hash = Self.computeCompatibleFileHash(url: tmpURL) {
+                    checkItems.append(
+                        SyncCheckItem(clientId: item.id, filename: item.filename, fileSize: item.fileSize, fileHash: hash)
+                    )
+                    continue
+                }
+            }
+            checkItems.append(
+                SyncCheckItem(clientId: item.id, filename: item.filename, fileSize: item.fileSize, fileHash: nil)
+            )
+        }
+
+        var confirmedIds = Set<String>()
+        for start in stride(from: 0, to: checkItems.count, by: 200) {
+            let end = min(start + 200, checkItems.count)
+            let slice = Array(checkItems[start..<end])
+            if let res = try? await APIClient.shared.verifyBackedUp(items: slice) {
+                confirmedIds.formUnion(res.verifiedClientIds)
+            }
+        }
+
+        let phAssetsToDelete = targets.filter { confirmedIds.contains($0.id) }.map { $0.asset }
+        guard !phAssetsToDelete.isEmpty else {
+            cleanupStatusText = "Could not verify files on PC disk. Cancelled for safety."
+            return 0
+        }
+
+        cleanupStatusText = "Deleting \(phAssetsToDelete.count) verified item(s) from iPhone..."
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.deleteAssets(phAssetsToDelete as NSArray)
+            }
+            verifiedCleanupAssets.removeAll { confirmedIds.contains($0.id) }
+            pendingAssets.removeAll { confirmedIds.contains($0.id) }
+            totalOnPhone = max(0, totalOnPhone - phAssetsToDelete.count)
+            cleanupStatusText = "Freed space by removing \(phAssetsToDelete.count) backed-up item(s)!"
+            return phAssetsToDelete.count
+        } catch {
+            cleanupStatusText = "Deletion cancelled or failed: \(error.localizedDescription)"
+            return 0
+        }
+    }
+
+    /// Matches `scanner.py`'s `compute_file_hash` exactly (full SHA-256 <= 80 MB, `fast_` sampled hash > 80 MB).
+    nonisolated private static func computeCompatibleFileHash(url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        if size <= 80 * 1024 * 1024 {
+            while true {
+                let chunk = (try? handle.read(upToCount: 1024 * 1024)) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+
+        if let sizeData = "\(size)".data(using: .utf8) {
+            hasher.update(data: sizeData)
+        }
+        let chunkSize = 2 * 1024 * 1024
+        if let head = try? handle.read(upToCount: chunkSize), !head.isEmpty {
+            hasher.update(data: head)
+        }
+        if size > Int64(chunkSize * 2) {
+            try? handle.seek(toOffset: UInt64(size / 2))
+            if let mid = try? handle.read(upToCount: chunkSize), !mid.isEmpty {
+                hasher.update(data: mid)
+            }
+        }
+        if size > Int64(chunkSize) {
+            try? handle.seek(toOffset: UInt64(max(0, size - Int64(chunkSize))))
+            if let tail = try? handle.read(upToCount: chunkSize), !tail.isEmpty {
+                hasher.update(data: tail)
+            }
+        }
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return "fast_\(hex)"
+    }
+
+    private func fetchAllPhotoAndVideoAssets() async -> [PendingSyncAsset] {
+        await Task.detached(priority: .userInitiated) { () -> [PendingSyncAsset] in
+            let opts = PHFetchOptions()
+            opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let result = PHAsset.fetchAssets(with: opts)
+
+            let isoFormatter = ISO8601DateFormatter()
+            var collected: [PendingSyncAsset] = []
+            collected.reserveCapacity(result.count)
+
+            result.enumerateObjects { asset, _, _ in
+                guard asset.mediaType == .image || asset.mediaType == .video else { return }
+                let resources = PHAssetResource.assetResources(for: asset)
+                let primary = Self.pickPrimaryResource(from: resources, mediaType: asset.mediaType)
+                let filename = primary?.originalFilename
+                    ?? "IMG_\(asset.localIdentifier.prefix(8)).\(asset.mediaType == .video ? "MOV" : "HEIC")"
+                let stem = (filename as NSString).deletingPathExtension
+                let fSize = (primary?.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
+                let takenISO = asset.creationDate.map { isoFormatter.string(from: $0) }
+                let isLive = asset.mediaSubtypes.contains(.photoLive)
+
+                collected.append(
+                    PendingSyncAsset(
+                        asset: asset,
+                        filename: filename,
+                        stem: stem,
+                        fileSize: fSize,
+                        isVideo: asset.mediaType == .video,
+                        isLivePhoto: isLive,
+                        takenAtISO: takenISO
+                    )
+                )
+            }
+            return collected
+        }.value
     }
 
     func scanLibraryAndDiff(autoStartSync: Bool = false) async {
@@ -130,40 +360,7 @@ final class PhotoSyncManager: ObservableObject {
         statusMessage = "Scanning iPhone Photo Library..."
 
         do {
-            let allAssets = await Task.detached(priority: .userInitiated) { () -> [PendingSyncAsset] in
-                let opts = PHFetchOptions()
-                opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-                let result = PHAsset.fetchAssets(with: opts)
-
-                let isoFormatter = ISO8601DateFormatter()
-                var collected: [PendingSyncAsset] = []
-                collected.reserveCapacity(result.count)
-
-                result.enumerateObjects { asset, _, _ in
-                    guard asset.mediaType == .image || asset.mediaType == .video else { return }
-                    let resources = PHAssetResource.assetResources(for: asset)
-                    let primary = Self.pickPrimaryResource(from: resources, mediaType: asset.mediaType)
-                    let filename = primary?.originalFilename
-                        ?? "IMG_\(asset.localIdentifier.prefix(8)).\(asset.mediaType == .video ? "MOV" : "HEIC")"
-                    let stem = (filename as NSString).deletingPathExtension
-                    let fSize = (primary?.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
-                    let takenISO = asset.creationDate.map { isoFormatter.string(from: $0) }
-                    let isLive = asset.mediaSubtypes.contains(.photoLive)
-
-                    collected.append(
-                        PendingSyncAsset(
-                            asset: asset,
-                            filename: filename,
-                            stem: stem,
-                            fileSize: fSize,
-                            isVideo: asset.mediaType == .video,
-                            isLivePhoto: isLive,
-                            takenAtISO: takenISO
-                        )
-                    )
-                }
-                return collected
-            }.value
+            let allAssets = await fetchAllPhotoAndVideoAssets()
 
             self.totalOnPhone = allAssets.count
             statusMessage = "Comparing \(allAssets.count) items against PC backups..."
@@ -209,6 +406,7 @@ final class PhotoSyncManager: ObservableObject {
 
             self.alreadySyncedCount = matchedCount
             self.pendingAssets = finalPending
+            self.failedIds.removeAll()
             self.isScanningLibrary = false
 
             // Report exact aligned counts to PC so both apps match 100%
@@ -242,15 +440,21 @@ final class PhotoSyncManager: ObservableObject {
             return
         }
 
+        requestLocalNotificationPermissionIfNeeded()
+
         isSyncing = true
         lastError = nil
         uploadedThisSession = 0
         failedThisSession = 0
+        uploadSpeedBytesPerSec = 0
+        estimatedSecondsRemaining = nil
         UIApplication.shared.isIdleTimerDisabled = true
 
         if AppConfig.shared.keepAliveWhileSyncing {
             BackgroundKeepAlive.shared.start()
         }
+
+        let sessionStart = Date()
 
         syncTask = Task {
             var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -273,6 +477,8 @@ final class PhotoSyncManager: ObservableObject {
                     self.currentProgress = 0
                     self.currentBytesSent = 0
                     self.currentTotalBytes = 0
+                    self.uploadSpeedBytesPerSec = 0
+                    self.estimatedSecondsRemaining = nil
                     try? await APIClient.shared.reportPhone(
                         total: self.totalOnPhone,
                         synced: self.alreadySyncedCount,
@@ -281,7 +487,7 @@ final class PhotoSyncManager: ObservableObject {
                 }
             }
 
-            var failedIds = Set<String>()
+            var completedBytesThisSession: Int64 = 0
 
             while !Task.isCancelled {
                 if AppConfig.shared.wifiOnlySync && !self.isOnWiFi {
@@ -290,7 +496,7 @@ final class PhotoSyncManager: ObservableObject {
                 }
 
                 // Always pick the first pending item not failed in this batch so prioritized items run immediately next
-                guard let item = self.pendingAssets.first(where: { !failedIds.contains($0.id) }) else {
+                guard let item = self.pendingAssets.first(where: { !self.failedIds.contains($0.id) }) else {
                     break
                 }
 
@@ -298,22 +504,39 @@ final class PhotoSyncManager: ObservableObject {
                 self.currentProgress = 0.01
                 self.currentBytesSent = 0
                 self.currentTotalBytes = item.fileSize
-                self.statusMessage = "Uploading \(item.filename)..."
+                self.statusMessage = self.syncDirectlyToVault
+                    ? "Uploading to Vault: \(item.filename)..."
+                    : "Uploading \(item.filename)..."
+
+                let makePrivate = self.syncDirectlyToVault
 
                 do {
-                    try await self.uploadSingleAsset(item) { pct, sent, total in
+                    try await self.uploadSingleAsset(item, makePrivate: makePrivate) { pct, sent, total in
                         Task { @MainActor in
                             self.currentProgress = pct
                             self.currentBytesSent = sent
                             self.currentTotalBytes = total
+
+                            let elapsed = Date().timeIntervalSince(sessionStart)
+                            if elapsed > 0.8 {
+                                let totalSent = completedBytesThisSession + sent
+                                let speed = Double(totalSent) / elapsed
+                                self.uploadSpeedBytesPerSec = speed
+                                if speed > 1024 {
+                                    let totalPendingBytes = self.pendingAssets.reduce(Int64(0)) { $0 + $1.fileSize }
+                                    let remainingBytes = max(Int64(0), totalPendingBytes - sent)
+                                    self.estimatedSecondsRemaining = Double(remainingBytes) / speed
+                                }
+                            }
                         }
                     }
 
+                    completedBytesThisSession += item.fileSize
                     self.uploadedThisSession += 1
                     self.alreadySyncedCount += 1
                     self.pendingAssets.removeAll { $0.id == item.id }
                 } catch {
-                    failedIds.insert(item.id)
+                    self.failedIds.insert(item.id)
                     self.failedThisSession += 1
                     self.lastError = "\(item.filename): \(error.localizedDescription)"
                 }
@@ -323,8 +546,20 @@ final class PhotoSyncManager: ObservableObject {
                 self.statusMessage = "Sync paused (\(self.uploadedThisSession) uploaded)"
             } else if self.pendingAssets.isEmpty {
                 self.statusMessage = "All \(self.totalOnPhone) items 100% Backed Up!"
+                if self.uploadedThisSession > 0 {
+                    self.sendCompletionNotification(
+                        title: "LuminaVault Backup Complete",
+                        body: "Uploaded \(self.uploadedThisSession) item(s) safely to your Windows PC."
+                    )
+                }
             } else {
                 self.statusMessage = "Finished batch: \(self.uploadedThisSession) uploaded, \(self.pendingAssets.count) left"
+                if self.uploadedThisSession > 0 {
+                    self.sendCompletionNotification(
+                        title: "LuminaVault Batch Finished",
+                        body: "\(self.uploadedThisSession) uploaded, \(self.pendingAssets.count) remaining."
+                    )
+                }
             }
         }
     }
@@ -338,8 +573,26 @@ final class PhotoSyncManager: ObservableObject {
         statusMessage = "Sync paused"
     }
 
+    private func requestLocalNotificationPermissionIfNeeded() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    private func sendCompletionNotification(title: String, body: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let req = UNNotificationRequest(
+            identifier: "lv_sync_\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
     private func uploadSingleAsset(
         _ item: PendingSyncAsset,
+        makePrivate: Bool,
         onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
     ) async throws {
         let resources = PHAssetResource.assetResources(for: item.asset)
@@ -361,7 +614,8 @@ final class PhotoSyncManager: ObservableObject {
             fileURL: primaryTempURL,
             uploadId: "p_\(stableId)",
             filename: item.filename,
-            takenAt: item.takenAtISO
+            takenAt: item.takenAtISO,
+            makePrivate: makePrivate
         ) { pct, sent, total in
             onProgress(pct * (item.isLivePhoto ? 0.90 : 1.0), sent, total)
         }
@@ -377,7 +631,8 @@ final class PhotoSyncManager: ObservableObject {
                     fileURL: movTempURL,
                     uploadId: "m_\(stableId)",
                     filename: movFilename,
-                    takenAt: item.takenAtISO
+                    takenAt: item.takenAtISO,
+                    makePrivate: makePrivate
                 ) { _, _, _ in }
             }
         }

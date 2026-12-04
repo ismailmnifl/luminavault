@@ -1,0 +1,3094 @@
+
+import hashlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import quote, unquote, urlencode
+
+import psutil
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
+from pydantic import BaseModel
+
+import ai_engine
+import push_service
+import scanner
+import vault_manager
+from config import (
+    BASE_DIR,
+    DATA_DIR,
+    FACES_DIR,
+    MOVIE_POSTERS_DIR,
+    PHOTO_EXTENSIONS,
+    STATIC_DIR,
+    TEMP_CHUNKS_DIR,
+    THUMBS_DIR,
+    VIDEO_EXTENSIONS,
+)
+from database import (
+    db_session,
+    get_all_settings,
+    get_setting,
+    init_db,
+    rows_to_dicts,
+    set_setting,
+)
+
+register_heif_opener()
+
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "LuminaVault"
+
+_phone_presence: Dict[str, Any] = {
+    "last_seen_epoch": 0.0,
+    "device_name": "iPhone 17 Pro Max",
+}
+_upload_activity: Dict[str, Any] = {
+    "active": False,
+    "filename": "",
+    "session_count": 0,
+    "last_upload_epoch": 0.0,
+}
+_sync_session: Dict[str, Any] = {
+    "stage": "idle",
+    "message": "Ready to sync",
+    "last_filename": "",
+    "current_file_size": 0,
+    "received_bytes": 0,
+    "session_uploaded": 0,
+    "session_skipped": 0,
+    "started_epoch": 0.0,
+    "updated_epoch": 0.0,
+    "last_error": None,
+    "recent_uploads": [],
+}
+_tailscale_cache: Dict[str, Any] = {
+    "checked_at": 0.0,
+    "data": {
+        "installed": False,
+        "running": False,
+        "tailscale_url": "",
+        "self_ip": "",
+        "self_name": "",
+        "serve_enabled": False,
+        "phone_peer_online": False,
+        "phone_peer_name": None,
+        "phone_peer_ip": None,
+        "peers": [],
+    },
+}
+
+_hls_lock = threading.Lock()
+_hls_sessions: Dict[str, Dict[str, Any]] = {}
+_nvenc_available: Optional[bool] = None
+
+
+def _decode_header(val: Optional[str], replace_plus: bool = False) -> str:
+    if not val:
+        return ""
+    decoded = unquote(val)
+    if replace_plus:
+        decoded = decoded.replace("+", " ")
+    return decoded.strip()
+
+
+def _clean_label(val: Optional[str], fallback: str = "iPhone 17 Pro Max") -> str:
+    decoded = _decode_header(val, replace_plus=True)
+    return decoded or fallback
+
+
+def _fmt_bytes(num_bytes: int) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return "0 MB"
+    gb = num_bytes / (1024 ** 3)
+    if gb >= 1.0:
+        return f"{gb:.2f} GB"
+    mb = num_bytes / (1024 ** 2)
+    if mb >= 1.0:
+        return f"{mb:.1f} MB"
+    kb = num_bytes / 1024.0
+    return f"{max(1, int(kb))} KB"
+
+
+def _touch_sync_session(
+    stage: str,
+    message: str,
+    filename: str = "",
+    file_size: Optional[int] = None,
+    received_bytes: Optional[int] = None,
+    uploaded_inc: int = 0,
+    skipped_inc: int = 0,
+    reset_counts: bool = False,
+    error: Optional[str] = None,
+) -> None:
+    now = time.time()
+    if reset_counts or (now - _sync_session["updated_epoch"] > 90.0):
+        _sync_session["session_uploaded"] = 0
+        _sync_session["session_skipped"] = 0
+        _sync_session["started_epoch"] = now
+    _sync_session["stage"] = stage
+    _sync_session["message"] = message
+    if filename:
+        _sync_session["last_filename"] = filename
+    if file_size is not None:
+        _sync_session["current_file_size"] = int(file_size)
+    if received_bytes is not None:
+        _sync_session["received_bytes"] = int(received_bytes)
+    _sync_session["session_uploaded"] += uploaded_inc
+    _sync_session["session_skipped"] += skipped_inc
+    _sync_session["updated_epoch"] = now
+    _sync_session["last_error"] = error
+
+
+def _merge_plus_encoded_phone_folders() -> None:
+    """Fixes any old 'iPhone+17+Pro+Max' or '%20' labels and merges them cleanly."""
+    cur_folder = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    set_setting("default_upload_folder", cur_folder)
+
+    with db_session() as conn:
+        dirty_labels = conn.execute(
+            "SELECT DISTINCT source_label FROM media_items WHERE source_label LIKE '%+%' OR source_label LIKE '%\\%20%'"
+        ).fetchall()
+        for row in dirty_labels:
+            old_lbl = row["source_label"]
+            new_lbl = _clean_label(old_lbl, old_lbl)
+            if new_lbl and new_lbl != old_lbl:
+                conn.execute(
+                    "UPDATE media_items SET source_label = ? WHERE source_label = ?",
+                    (new_lbl, old_lbl),
+                )
+
+        for wf in conn.execute(
+            "SELECT id, label FROM watched_folders WHERE label LIKE '%+%' OR label LIKE '%\\%20%'"
+        ).fetchall():
+            new_lbl = _clean_label(wf["label"], wf["label"])
+            conn.execute("UPDATE watched_folders SET label = ? WHERE id = ?", (new_lbl, wf["id"]))
+
+        conn.execute(
+            "UPDATE sync_history SET device_name = REPLACE(device_name, '+', ' ') WHERE device_name LIKE '%+%'"
+        )
+        dirty_ps = conn.execute(
+            "SELECT device_name, folder_name, phone_total, synced_count, pending_count FROM phone_sync_state WHERE device_name LIKE '%+%' OR folder_name LIKE '%+%' OR device_name LIKE '%\\%20%' OR folder_name LIKE '%\\%20%'"
+        ).fetchall()
+        for ps in dirty_ps:
+            clean_dev = _clean_label(ps["device_name"], ps["device_name"])
+            clean_fld = _clean_label(ps["folder_name"], ps["folder_name"])
+            conn.execute("DELETE FROM phone_sync_state WHERE device_name = ?", (ps["device_name"],))
+            conn.execute(
+                """
+                INSERT INTO phone_sync_state (device_name, folder_name, phone_total, synced_count, pending_count, reported_at)
+                VALUES (?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(device_name) DO UPDATE SET
+                    folder_name = excluded.folder_name,
+                    phone_total = MAX(phone_sync_state.phone_total, excluded.phone_total),
+                    synced_count = COALESCE(excluded.synced_count, phone_sync_state.synced_count),
+                    pending_count = COALESCE(excluded.pending_count, phone_sync_state.pending_count)
+                """,
+                (clean_dev, clean_fld, ps["phone_total"], ps["synced_count"], ps["pending_count"]),
+            )
+
+
+def _pick_largest_drive() -> str:
+    best_mount = "C:\\"
+    best_free = -1
+    for part in psutil.disk_partitions(all=False):
+        if "cdrom" in part.opts.lower() or not part.fstype:
+            continue
+        try:
+            free = psutil.disk_usage(part.mountpoint).free
+            if free > best_free:
+                best_free = free
+                best_mount = part.mountpoint
+        except Exception:
+            continue
+    return best_mount
+
+
+def _is_autostart_enabled() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, winreg.KEY_READ) as k:
+            winreg.QueryValueEx(k, AUTOSTART_VALUE_NAME)
+            return True
+    except Exception:
+        return False
+
+
+def _set_autostart_enabled(enabled: bool) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH) as k:
+            if enabled:
+                py_exe = Path(sys.executable)
+                pythonw = py_exe.with_name("pythonw.exe")
+                launcher = str(pythonw if pythonw.exists() else py_exe)
+                tray_script = str((BASE_DIR / "tray.py").resolve())
+                winreg.SetValueEx(k, AUTOSTART_VALUE_NAME, 0, winreg.REG_SZ, f'"{launcher}" "{tray_script}" --silent')
+            else:
+                try:
+                    winreg.DeleteValue(k, AUTOSTART_VALUE_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
+        return False
+
+
+def _get_tailscale_info() -> Dict[str, Any]:
+    now = time.time()
+    if now - _tailscale_cache["checked_at"] < 5.0:
+        return _tailscale_cache["data"]
+
+    result: Dict[str, Any] = {
+        "installed": bool(shutil.which("tailscale")),
+        "running": False,
+        "tailscale_url": "",
+        "self_ip": "",
+        "self_name": "",
+        "serve_enabled": False,
+        "phone_peer_online": False,
+        "phone_peer_name": None,
+        "phone_peer_ip": None,
+        "peers": [],
+    }
+    if result["installed"]:
+        try:
+            proc = subprocess.run(
+                ["tailscale", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.5,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                self_node = data.get("Self") or {}
+                self_dns = (self_node.get("DNSName") or "").rstrip(".")
+                self_ips = self_node.get("TailscaleIPs") or []
+                result["running"] = (data.get("BackendState") or "") == "Running"
+                result["self_name"] = self_node.get("HostName") or socket.gethostname()
+                result["self_ip"] = self_ips[0] if self_ips else ""
+                if self_dns:
+                    result["tailscale_url"] = f"https://{self_dns}"
+
+                peers_list = []
+                for p in (data.get("Peer") or {}).values():
+                    p_ips = p.get("TailscaleIPs") or []
+                    p_os = (p.get("OS") or "").lower()
+                    p_item = {
+                        "name": p.get("HostName") or "Device",
+                        "os": p.get("OS") or "",
+                        "ip": p_ips[0] if p_ips else "",
+                        "online": bool(p.get("Online")),
+                    }
+                    peers_list.append(p_item)
+                    if p_os == "ios":
+                        result["phone_peer_name"] = p_item["name"]
+                        result["phone_peer_ip"] = p_item["ip"]
+                        if p_item["online"]:
+                            result["phone_peer_online"] = True
+                result["peers"] = peers_list
+
+            serve_proc = subprocess.run(
+                ["tailscale", "serve", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if serve_proc.returncode == 0 and serve_proc.stdout.strip() not in ("", "{}"):
+                result["serve_enabled"] = True
+        except Exception:
+            pass
+
+    _tailscale_cache["checked_at"] = now
+    _tailscale_cache["data"] = result
+    return result
+
+
+def _stop_hls_session(session_id: str) -> bool:
+    with _hls_lock:
+        info = _hls_sessions.pop(session_id, None)
+    if not info:
+        return False
+    proc = info.get("proc")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    shutil.rmtree(info["dir"], ignore_errors=True)
+    return True
+
+
+def _cleanup_old_hls_sessions() -> None:
+    now = time.time()
+    with _hls_lock:
+        expired = [sid for sid, info in _hls_sessions.items() if now - info["created_at"] > 3600]
+    for sid in expired:
+        _stop_hls_session(sid)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    _merge_plus_encoded_phone_folders()
+    push_service.ensure_vapid_keys()
+    if not get_setting("default_upload_folder"):
+        set_setting("default_upload_folder", "iPhone 17 Pro Max")
+    if not get_setting("default_upload_drive"):
+        set_setting("default_upload_drive", _pick_largest_drive())
+    if not get_setting("pwa_url"):
+        set_setting("pwa_url", "luminavault://pair")
+    if not get_setting("api_pairing_key"):
+        set_setting("api_pairing_key", secrets.token_urlsafe(16))
+
+    try:
+        push_service.send_push_to_all(
+            title="LuminaVault PC Online",
+            body=f"{socket.gethostname()} is awake and ready to sync your photos & videos.",
+            url="/",
+            tag="pc-online",
+        )
+    except Exception:
+        pass
+    yield
+    with _hls_lock:
+        sids = list(_hls_sessions.keys())
+    for sid in sids:
+        _stop_hls_session(sid)
+
+
+app = FastAPI(title="LuminaVault API", version="2.1.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def optional_api_key_guard(request: Request, call_next):
+    """If user enables 'require_api_key', requires QR pairing key for remote/Tailscale /api requests."""
+    if request.method == "OPTIONS":
+        return await call_next(request)
+
+    path = request.url.path
+    if path.startswith("/api/") and not path.startswith("/api/hls/") and get_setting("require_api_key", "0") == "1":
+        client_host = request.client.host if request.client else ""
+        is_proxied_remote = bool(
+            request.headers.get("tailscale-user-login") or request.headers.get("x-forwarded-for")
+        )
+        if client_host not in ("127.0.0.1", "::1", "localhost") or is_proxied_remote:
+            expected = get_setting("api_pairing_key", "")
+            provided = request.headers.get("X-API-Key") or request.query_params.get("key") or ""
+            if expected and provided != expected:
+                if path.startswith("/api/sync/"):
+                    _sync_session["last_error"] = "Blocked (401): Missing X-API-Key header"
+                    _sync_session["updated_epoch"] = time.time()
+                return Response(
+                    content=json.dumps({"detail": "Pairing key required. Re-scan the PC QR code."}),
+                    status_code=401,
+                    media_type="application/json",
+                )
+    return await call_next(request)
+
+
+app.mount("/thumbs", StaticFiles(directory=str(THUMBS_DIR)), name="thumbs")
+app.mount("/faces", StaticFiles(directory=str(FACES_DIR)), name="faces")
+app.mount("/movie_posters", StaticFiles(directory=str(MOVIE_POSTERS_DIR)), name="movie_posters")
+
+
+# ---------------- Pydantic Request Models ----------------
+class FolderCreateReq(BaseModel):
+    path: str
+    label: Optional[str] = None
+    folder_type: str = "media"
+    hide_on_disk: bool = True
+
+
+class ExcludedFolderReq(BaseModel):
+    path: str
+    label: Optional[str] = None
+    create_if_missing: bool = False
+
+
+class MkdirReq(BaseModel):
+    parent_path: str
+    folder_name: str
+
+
+class MediaDeleteReq(BaseModel):
+    ids: List[int]
+    delete_from_disk: bool = False
+
+
+class PinSetReq(BaseModel):
+    new_pin: str
+    current_pin: Optional[str] = None
+
+
+class PinUnlockReq(BaseModel):
+    pin: str
+
+
+class PrivacyToggleReq(BaseModel):
+    make_private: bool
+    hide_on_disk: bool = True
+
+
+class DiskVisibilityReq(BaseModel):
+    show_on_disk: bool
+
+
+class ReviewReq(BaseModel):
+    decision: str
+
+
+class PersonRenameReq(BaseModel):
+    name: str
+
+
+class PersonMergeReq(BaseModel):
+    source_id: int
+    target_id: int
+
+
+class SyncCheckItem(BaseModel):
+    client_id: str
+    filename: str
+    file_size: int
+    file_hash: Optional[str] = None
+
+
+class SyncCheckReq(BaseModel):
+    items: List[SyncCheckItem]
+
+
+class PhoneReportReq(BaseModel):
+    device_name: Optional[str] = None
+    folder_name: Optional[str] = None
+    phone_total: int
+    synced_count: Optional[int] = None
+    pending_count: Optional[int] = None
+
+
+class SyncConfigReq(BaseModel):
+    drive: str
+    folder_name: str
+
+
+class LargeVideoItem(BaseModel):
+    filename: str
+    file_size: int = 0
+
+
+class LargeVideosReportReq(BaseModel):
+    device_name: Optional[str] = None
+    items: Optional[List[LargeVideoItem]] = None
+    filename: Optional[str] = None
+    file_size: Optional[int] = 0
+    names_text: Optional[str] = None
+    replace: bool = False
+
+
+class SettingsUpdateReq(BaseModel):
+    tmdb_api_key: Optional[str] = None
+    theme: Optional[str] = None
+    default_upload_drive: Optional[str] = None
+    default_upload_folder: Optional[str] = None
+    pwa_url: Optional[str] = None
+    autostart: Optional[bool] = None
+    require_api_key: Optional[bool] = None
+
+
+class PushSubReq(BaseModel):
+    endpoint: str
+    p256dh: str
+    auth: str
+    device_name: str = "iPhone 17 Pro Max"
+
+
+class ScourMoviesReq(BaseModel):
+    drives: Optional[List[str]] = None
+
+
+class MovieKindReq(BaseModel):
+    media_kind: str
+    series_title: Optional[str] = None
+
+
+class MovieExcludeReq(BaseModel):
+    movie_id: Optional[int] = None
+    path: Optional[str] = None
+
+
+class MovieProgressReq(BaseModel):
+    progress: float
+    duration: Optional[float] = None
+    completed: Optional[bool] = None
+
+
+# ---------------- Helper Functions ----------------
+def _require_vault_token(x_vault_token: Optional[str], token_query: Optional[str] = None) -> str:
+    tok = x_vault_token or token_query
+    if not vault_manager.verify_vault_token(tok):
+        raise HTTPException(status_code=401, detail="Private Vault is locked. Enter PIN to unlock.")
+    return tok  # type: ignore
+
+
+def _find_subtitle_file(video_path: Path) -> Optional[Path]:
+    if not video_path.exists():
+        return None
+    stem = video_path.stem
+    parent = video_path.parent
+    candidates = [
+        parent / f"{stem}.vtt",
+        parent / f"{stem}.srt",
+        parent / f"{stem}.en.srt",
+        parent / f"{stem}.eng.srt",
+        parent / "Subs" / f"{stem}.srt",
+        parent / "Subtitles" / f"{stem}.srt",
+    ]
+    for c in candidates:
+        if c.exists() and c.is_file():
+            return c
+    return None
+
+
+def _format_media_row(row: Dict[str, Any], vault_token: Optional[str] = None) -> Dict[str, Any]:
+    thumb_name = Path(row["thumb_path"]).name if row.get("thumb_path") else None
+    has_live = bool(row.get("live_video_path")) and Path(row["live_video_path"]).exists()
+    if row["is_private"]:
+        thumb_url = f"/api/vault/thumb/{row['id']}?token={vault_token or ''}" if thumb_name else None
+        file_url = f"/api/vault/file/{row['id']}?token={vault_token or ''}"
+        live_url = None
+    else:
+        thumb_url = f"/thumbs/{thumb_name}" if thumb_name else None
+        file_url = f"/api/media/{row['id']}/file"
+        live_url = f"/api/media/{row['id']}/live" if has_live else None
+
+    return {
+        "id": row["id"],
+        "filename": row["filename"],
+        "source_label": _clean_label(row["source_label"], row["source_label"]),
+        "source_folder_id": row["source_folder_id"],
+        "media_type": row["media_type"],
+        "file_size": row["file_size"],
+        "width": row["width"],
+        "height": row["height"],
+        "duration": row["duration"],
+        "taken_at": row["taken_at"],
+        "camera_model": row["camera_model"],
+        "latitude": row.get("latitude"),
+        "longitude": row.get("longitude"),
+        "nsfw_score": row["nsfw_score"],
+        "ai_processed": bool(row.get("ai_processed", 0)),
+        "is_private": bool(row["is_private"]),
+        "is_hidden_on_disk": bool(row["is_hidden_on_disk"]),
+        "vault_review_status": row["vault_review_status"],
+        "original_path": row["original_path"],
+        "has_live_video": has_live,
+        "live_video_url": live_url,
+        "thumb_url": thumb_url,
+        "file_url": file_url,
+    }
+
+
+def _find_ffmpeg() -> Optional[str]:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in (
+        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+        Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe",
+    ):
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def _has_nvenc(ffmpeg_bin: str) -> bool:
+    global _nvenc_available
+    if _nvenc_available is not None:
+        return _nvenc_available
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        _nvenc_available = "h264_nvenc" in (proc.stdout or "")
+    except Exception:
+        _nvenc_available = False
+    return _nvenc_available
+
+
+def _launch_hls_ffmpeg(ffmpeg_bin: str, file_path: Path, start_at: float, playlist_path: Path, seg_pattern: str, use_nvenc: bool):
+    cmd = [ffmpeg_bin, "-y", "-fflags", "+genpts"]
+    if start_at > 0:
+        cmd.extend(["-ss", f"{start_at:.2f}"])
+    cmd.extend([
+        "-i", str(file_path),
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+    ])
+    if use_nvenc:
+        cmd.extend([
+            "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-pix_fmt", "yuv420p",
+        ])
+    else:
+        cmd.extend([
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+        ])
+    cmd.extend([
+        "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+        "-f", "hls",
+        "-hls_time", "4",
+        "-hls_list_size", "0",
+        "-hls_playlist_type", "event",
+        "-hls_segment_filename", seg_pattern,
+        str(playlist_path),
+    ])
+    return subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+
+def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]:
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Video file not found on disk.")
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        raise HTTPException(
+            status_code=500,
+            detail="FFmpeg is not installed on PC. Install FFmpeg (`winget install Gyan.FFmpeg`) to stream MKV/AVI videos.",
+        )
+
+    _cleanup_old_hls_sessions()
+    session_id = secrets.token_urlsafe(18)
+    hls_dir = TEMP_CHUNKS_DIR / f"hls_{session_id}"
+    hls_dir.mkdir(parents=True, exist_ok=True)
+    playlist_path = hls_dir / "index.m3u8"
+    seg_pattern = str(hls_dir / "seg_%05d.ts")
+    first_seg = hls_dir / "seg_00000.ts"
+
+    use_nvenc = _has_nvenc(ffmpeg_bin)
+    proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, use_nvenc)
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if playlist_path.exists() and first_seg.exists() and first_seg.stat().st_size > 0:
+            break
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+
+    # Automatic fallback to software libx264 if NVENC fails on an unusual pixel format
+    if use_nvenc and (not playlist_path.exists() or (proc.poll() is not None and not first_seg.exists())):
+        proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, False)
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            if playlist_path.exists() and first_seg.exists() and first_seg.stat().st_size > 0:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+
+    if not playlist_path.exists():
+        shutil.rmtree(hls_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail="Could not initialize HLS stream for this video.")
+
+    with _hls_lock:
+        _hls_sessions[session_id] = {
+            "dir": hls_dir,
+            "proc": proc,
+            "created_at": time.time(),
+        }
+
+    return {"playlist_url": f"/api/hls/{session_id}/index.m3u8"}
+
+
+def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        raise HTTPException(status_code=500, detail="ffmpeg is not installed on PC for transcoding.")
+
+    cmd = [ffmpeg_bin, "-fflags", "+genpts"]
+    if t > 0:
+        cmd.extend(["-ss", f"{t:.2f}"])
+    cmd.extend([
+        "-i", str(path),
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:v", "h264_nvenc" if _has_nvenc(ffmpeg_bin) else "libx264",
+        "-preset", "p4" if _has_nvenc(ffmpeg_bin) else "veryfast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+        "-avoid_negative_ts", "make_zero",
+        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+        "-f", "mp4", "pipe:1",
+    ])
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
+
+    def iter_stream():
+        try:
+            while True:
+                chunk = proc.stdout.read(65536) if proc.stdout else b""
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        iter_stream(),
+        media_type="video/mp4",
+        headers={"Accept-Ranges": "none", "Cache-Control": "no-store"},
+    )
+
+
+def _serve_range_file(request: Optional[Request], file_path: Path, media_type: str):
+    """Full RFC-compliant HTTP 206 Partial Content byte-range server for iOS AVPlayer."""
+    file_size = file_path.stat().st_size
+    range_header = request.headers.get("range") if request else None
+
+    if request and request.method == "HEAD":
+        return Response(
+            status_code=200,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(file_size),
+                "Content-Type": media_type,
+            },
+        )
+
+    if not range_header or not range_header.lower().startswith("bytes="):
+        return FileResponse(
+            str(file_path),
+            media_type=media_type,
+            headers={"Accept-Ranges": "bytes"},
+        )
+
+    spec = range_header.strip()[6:].split(",")[0].strip()
+    if "-" not in spec:
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+
+    start_str, end_str = spec.split("-", 1)
+    if start_str == "":
+        suffix_len = int(end_str) if end_str.isdigit() else 0
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_str)
+        end = int(end_str) if end_str.isdigit() else file_size - 1
+
+    if start >= file_size or start < 0 or end < start:
+        return Response(
+            status_code=416,
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    end = min(end, file_size - 1)
+    length = end - start + 1
+
+    def iter_range():
+        chunk_size = 256 * 1024
+        with open(file_path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                data = f.read(min(chunk_size, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    return StreamingResponse(
+        iter_range(),
+        status_code=206,
+        media_type=media_type,
+        headers={
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(length),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _serve_media_file(file_path: Path, web_friendly: bool = False, request: Optional[Request] = None):
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Media file not found on disk.")
+
+    ext = file_path.suffix.lower()
+    clean_ext = ext if ext != ".lvault" else file_path.with_suffix("").suffix.lower()
+
+    if web_friendly and clean_ext in {".heic", ".heif", ".dng", ".tiff", ".tif"}:
+        try:
+            with Image.open(file_path) as img:
+                rgb = ImageOps.exif_transpose(img).convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(buf, format="JPEG", quality=92)
+                buf.seek(0)
+                return Response(content=buf.getvalue(), media_type="image/jpeg")
+        except Exception:
+            pass
+
+    media_types = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".m4v": "video/mp4",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+        ".avi": "video/x-msvideo",
+        ".wmv": "video/x-ms-wmv",
+        ".ts": "video/mp2t",
+    }
+    mtype = media_types.get(clean_ext, "application/octet-stream")
+    if mtype.startswith("video/"):
+        return _serve_range_file(request, file_path, mtype)
+    return FileResponse(str(file_path), media_type=mtype)
+
+
+def _guess_extension_from_bytes(head: bytes, content_type: str = "") -> str:
+    ct = (content_type or "").lower()
+    if "heic" in ct or "heif" in ct:
+        return ".heic"
+    if "png" in ct:
+        return ".png"
+    if "quicktime" in ct:
+        return ".mov"
+    if "mp4" in ct:
+        return ".mp4"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith(b"\x89PNG"):
+        return ".png"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in (b"heic", b"heix", b"mif1", b"msf1"):
+            return ".heic"
+        if brand in (b"qt  ",):
+            return ".mov"
+        return ".mp4"
+    return ".jpg"
+
+
+def _compute_bytes_hash(data: bytes) -> str:
+    size = len(data)
+    h = hashlib.sha256()
+    if size <= 80 * 1024 * 1024:
+        h.update(data)
+        return h.hexdigest()
+    h.update(str(size).encode("utf-8"))
+    chunk_size = 2 * 1024 * 1024
+    h.update(data[:chunk_size])
+    if size > chunk_size * 2:
+        mid = size // 2
+        h.update(data[mid : mid + chunk_size])
+    if size > chunk_size:
+        h.update(data[max(0, size - chunk_size) :])
+    return f"fast_{h.hexdigest()}"
+
+
+def _path_matches_prefix(path_str: Optional[str], prefix_clean: str, prefix_with_sep: str) -> bool:
+    if not path_str:
+        return False
+    p = path_str.lower()
+    return p == prefix_clean or p.startswith(prefix_with_sep)
+
+
+def _exclude_folder_path(folder_path: Path, label: Optional[str] = None) -> Dict[str, Any]:
+    resolved = str(folder_path.resolve())
+    clean_label = (label or folder_path.name or resolved).strip()
+    prefix_clean = resolved.rstrip("\\/").lower()
+    prefix_with_sep = prefix_clean + os.sep
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO excluded_folders (path, label) VALUES (?, ?)
+            ON CONFLICT(path) DO UPDATE SET label = excluded.label
+            """,
+            (resolved, clean_label),
+        )
+        purged_media = 0
+        for row in conn.execute("SELECT id, current_path, original_path, thumb_path FROM media_items").fetchall():
+            if _path_matches_prefix(row["current_path"], prefix_clean, prefix_with_sep) or _path_matches_prefix(
+                row["original_path"], prefix_clean, prefix_with_sep
+            ):
+                if row["thumb_path"]:
+                    Path(row["thumb_path"]).unlink(missing_ok=True)
+                conn.execute("DELETE FROM media_items WHERE id = ?", (row["id"],))
+                purged_media += 1
+
+        purged_movies = 0
+        for mv in conn.execute("SELECT id, current_path, original_path FROM movies").fetchall():
+            if _path_matches_prefix(mv["current_path"], prefix_clean, prefix_with_sep) or _path_matches_prefix(
+                mv["original_path"], prefix_clean, prefix_with_sep
+            ):
+                conn.execute("DELETE FROM movies WHERE id = ?", (mv["id"],))
+                purged_movies += 1
+
+        for wf in conn.execute("SELECT id, path FROM watched_folders").fetchall():
+            if _path_matches_prefix(wf["path"], prefix_clean, prefix_with_sep):
+                conn.execute("DELETE FROM watched_folders WHERE id = ?", (wf["id"],))
+
+        conn.execute(
+            "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)"
+        )
+
+    return {"added": True, "path": resolved, "purged_media": purged_media, "purged_movies": purged_movies}
+
+
+# ---------------- System, Tailscale, Drives & QR Info ----------------
+@app.get("/api/health")
+def health(x_client_device: Optional[str] = Header(None)):
+    if x_client_device:
+        _phone_presence["last_seen_epoch"] = time.time()
+        _phone_presence["device_name"] = _clean_label(x_client_device, _phone_presence["device_name"])
+
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    with db_session() as conn:
+        media_count = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0"
+        ).fetchone()[0]
+        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1").fetchone()[0]
+        movies_count = conn.execute(
+            """
+            SELECT COUNT(DISTINCT CASE
+                WHEN media_kind IN ('series', 'anime') AND series_title IS NOT NULL AND series_title != '' THEN media_kind || ':' || lower(series_title)
+                ELSE 'm:' || CAST(id AS TEXT)
+            END)
+            FROM movies WHERE is_private = 0
+            """
+        ).fetchone()[0]
+        people_count = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+        ai_pending = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+        ).fetchone()[0]
+        phone_count = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND source_label = ?",
+            (current_phone,),
+        ).fetchone()[0]
+        phone_live_companions = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 1 AND source_label = ?",
+            (current_phone,),
+        ).fetchone()[0]
+        aliases_count = conn.execute("SELECT COUNT(*) FROM sync_aliases").fetchone()[0]
+        phone_ai_done = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND source_label = ? AND ai_processed = 1",
+            (current_phone,),
+        ).fetchone()[0]
+        ps_row = conn.execute(
+            """
+            SELECT phone_total, synced_count, pending_count, reported_at
+            FROM phone_sync_state
+            WHERE folder_name = ? OR device_name = ?
+            ORDER BY reported_at DESC LIMIT 1
+            """,
+            (current_phone, current_phone),
+        ).fetchone()
+
+    reported_total = int(ps_row["phone_total"]) if ps_row else None
+    reported_synced = int(ps_row["synced_count"]) if (ps_row and ps_row["synced_count"] is not None) else None
+    reported_pending = int(ps_row["pending_count"]) if (ps_row and ps_row["pending_count"] is not None) else None
+    reported_at = ps_row["reported_at"] if ps_row else None
+
+    if reported_synced is not None and reported_pending is not None:
+        backed_up_total = reported_synced
+        remaining = reported_pending
+        if reported_total is None or reported_total == 0:
+            reported_total = backed_up_total + remaining
+    elif reported_total is not None:
+        backed_up_total = min(reported_total, phone_count)
+        remaining = max(0, reported_total - backed_up_total)
+    else:
+        backed_up_total = phone_count
+        remaining = None
+
+    now = time.time()
+    ts_info = _get_tailscale_info()
+    pwa_active = (now - _phone_presence["last_seen_epoch"]) < 35.0
+    phone_live = pwa_active or ts_info["phone_peer_online"]
+    upload_live = (now - _upload_activity["last_upload_epoch"]) < 15.0
+    sync_active = (now - _sync_session["updated_epoch"]) < 60.0 and _sync_session["stage"] != "idle"
+
+    ai_status = ai_engine.get_ai_status()
+    ai_status["pending_queue"] = ai_pending
+
+    return {
+        "status": "online",
+        "hostname": socket.gethostname(),
+        "data_dir": str(DATA_DIR),
+        "current_phone_folder": current_phone,
+        "counts": {
+            "media": media_count,
+            "private": private_count,
+            "movies": movies_count,
+            "people": people_count,
+            "current_phone": phone_count,
+            "current_phone_ai_done": phone_ai_done,
+        },
+        "phone_sync": {
+            "folder_name": current_phone,
+            "synced_count": phone_count,
+            "duplicates_backed_up": aliases_count,
+            "live_companions": phone_live_companions,
+            "total_backed_up": backed_up_total,
+            "phone_total": reported_total,
+            "phone_synced": reported_synced,
+            "remaining": remaining,
+            "reported_at": reported_at,
+        },
+        "upload_activity": {
+            "active": upload_live,
+            "filename": _upload_activity["filename"] if upload_live else "",
+            "session_count": _upload_activity["session_count"] if upload_live else 0,
+        },
+        "sync_session": {
+            "active": sync_active,
+            "stage": _sync_session["stage"] if sync_active else "idle",
+            "message": _sync_session["message"] if sync_active else (
+                f"{remaining:,} remaining to sync" if remaining is not None and remaining > 0 else (
+                    "100% Backed Up" if reported_total else "Ready to sync"
+                )
+            ),
+            "last_filename": _sync_session["last_filename"],
+            "current_file_size": _sync_session["current_file_size"],
+            "received_bytes": _sync_session["received_bytes"],
+            "session_uploaded": _sync_session["session_uploaded"],
+            "session_skipped": _sync_session["session_skipped"],
+            "seconds_ago": int(now - _sync_session["updated_epoch"]) if _sync_session["updated_epoch"] > 0 else None,
+            "last_error": _sync_session["last_error"],
+            "recent_uploads": _sync_session["recent_uploads"][:6],
+        },
+        "phone": {
+            "live": phone_live,
+            "pwa_active": pwa_active,
+            "tailscale_online": ts_info["phone_peer_online"],
+            "name": _phone_presence["device_name"] if pwa_active else (ts_info["phone_peer_name"] or current_phone),
+        },
+        "tailscale": ts_info,
+        "tailscale_url": ts_info["tailscale_url"],
+        "ai": ai_status,
+        "scanner": scanner.get_scan_status(),
+    }
+
+
+@app.get("/api/qr-info")
+def get_qr_info():
+    ts_info = _get_tailscale_info()
+    pc_url = ts_info["tailscale_url"] or f"http://{socket.gethostbyname(socket.gethostname())}:8000"
+    pwa_url = (get_setting("pwa_url", "luminavault://pair") or "luminavault://pair").rstrip("/")
+    drive = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
+    folder = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    pairing_key = get_setting("api_pairing_key", "") or ""
+
+    qs_dict = {"connect": pc_url, "drive": drive, "folder": folder, "device": folder}
+    if pairing_key:
+        qs_dict["key"] = pairing_key
+    qs = urlencode(qs_dict, quote_via=quote)
+    return {
+        "pc_url": pc_url,
+        "tailscale_ready": bool(ts_info["tailscale_url"]),
+        "tailscale": ts_info,
+        "pwa_url": pwa_url,
+        "drive": drive,
+        "folder": folder,
+        "pairing_key": pairing_key,
+        "require_api_key": get_setting("require_api_key", "0") == "1",
+        "qr_url": f"luminavault://pair?{qs}",
+    }
+
+
+@app.get("/api/drives")
+def list_drives():
+    drives = []
+    for part in psutil.disk_partitions(all=False):
+        if "cdrom" in part.opts.lower() or not part.fstype:
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            drives.append(
+                {
+                    "mountpoint": part.mountpoint,
+                    "fstype": part.fstype,
+                    "total_gb": round(usage.total / (1024**3), 1),
+                    "free_gb": round(usage.free / (1024**3), 1),
+                    "used_percent": usage.percent,
+                }
+            )
+        except Exception:
+            continue
+    return {"drives": drives}
+
+
+@app.get("/api/fs/browse")
+def browse_directory(path: str = Query(...)):
+    target = Path(path)
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail="Directory does not exist.")
+    dirs = []
+    try:
+        for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir() and not entry.name.startswith(".") and not entry.name.startswith("$"):
+                dirs.append({"name": entry.name, "path": str(entry)})
+    except PermissionError:
+        pass
+    parent = str(target.parent) if target.parent != target else None
+    return {"current": str(target), "parent": parent, "directories": dirs}
+
+
+@app.post("/api/fs/mkdir")
+def create_directory(req: MkdirReq):
+    parent = Path(req.parent_path)
+    if not parent.exists() or not parent.is_dir():
+        raise HTTPException(status_code=400, detail="Parent directory does not exist.")
+    safe_name = "".join(c for c in req.folder_name.strip() if c not in '<>:"/\\|?*').strip()
+    if not safe_name:
+        raise HTTPException(status_code=400, detail="Invalid folder name.")
+    new_dir = parent / safe_name
+    new_dir.mkdir(parents=True, exist_ok=True)
+    return {"path": str(new_dir.resolve()), "name": safe_name}
+
+
+@app.get("/api/settings")
+def get_settings_api():
+    raw = get_all_settings()
+    default_drv = _pick_largest_drive()
+    return {
+        "tmdb_api_key_set": bool(raw.get("tmdb_api_key")),
+        "tmdb_api_key": raw.get("tmdb_api_key", ""),
+        "theme": raw.get("theme", "dark"),
+        "default_upload_drive": raw.get("default_upload_drive", default_drv),
+        "default_upload_folder": _clean_label(raw.get("default_upload_folder", "iPhone 17 Pro Max")),
+        "pwa_url": raw.get("pwa_url", "luminavault://pair"),
+        "autostart": _is_autostart_enabled(),
+        "require_api_key": raw.get("require_api_key", "0") == "1",
+        "api_pairing_key": raw.get("api_pairing_key", ""),
+        "data_dir": str(DATA_DIR),
+    }
+
+
+@app.post("/api/settings")
+def update_settings_api(req: SettingsUpdateReq, background_tasks: BackgroundTasks):
+    if req.tmdb_api_key is not None:
+        set_setting("tmdb_api_key", req.tmdb_api_key.strip())
+        if req.tmdb_api_key.strip():
+            background_tasks.add_task(scanner.reclassify_and_fetch_all_movies)
+    if req.theme in ("dark", "light"):
+        set_setting("theme", req.theme)
+    if req.default_upload_drive is not None:
+        set_setting("default_upload_drive", req.default_upload_drive)
+    if req.default_upload_folder is not None:
+        set_setting("default_upload_folder", _clean_label(req.default_upload_folder))
+    if req.pwa_url is not None and req.pwa_url.strip():
+        set_setting("pwa_url", req.pwa_url.strip().rstrip("/"))
+    if req.autostart is not None:
+        _set_autostart_enabled(req.autostart)
+    if req.require_api_key is not None:
+        set_setting("require_api_key", "1" if req.require_api_key else "0")
+    return get_settings_api()
+
+
+# ---------------- Excluded (Adult / Hidden) Folders ----------------
+@app.get("/api/excluded-folders")
+def list_excluded_folders():
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM excluded_folders ORDER BY created_at DESC").fetchall()
+    return {"folders": rows_to_dicts(rows)}
+
+
+@app.post("/api/excluded-folders")
+def add_excluded_folder(req: ExcludedFolderReq):
+    target = Path(req.path)
+    if req.create_if_missing and not target.exists():
+        target.mkdir(parents=True, exist_ok=True)
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=400, detail="Folder does not exist. Enable 'Create if missing' or select a valid folder.")
+    return _exclude_folder_path(target, req.label)
+
+
+@app.delete("/api/excluded-folders/{folder_id}")
+def delete_excluded_folder(folder_id: int):
+    with db_session() as conn:
+        conn.execute("DELETE FROM excluded_folders WHERE id = ?", (folder_id,))
+    return {"deleted": True}
+
+
+# ---------------- Watched Folders & Scanning ----------------
+@app.get("/api/folders")
+def list_folders():
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT wf.*,
+                   (SELECT COUNT(*) FROM media_items m WHERE m.source_folder_id = wf.id) AS item_count
+            FROM watched_folders wf
+            ORDER BY wf.created_at DESC
+            """
+        ).fetchall()
+    return {"folders": rows_to_dicts(rows)}
+
+
+@app.post("/api/folders")
+def add_folder(req: FolderCreateReq, background_tasks: BackgroundTasks):
+    target = Path(req.path).resolve()
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=400, detail="Selected folder path does not exist on PC.")
+
+    label = (req.label or target.name or str(target)).strip()
+    is_private = 1 if req.folder_type == "private" else 0
+    hidden_on_disk = 1 if (is_private and req.hide_on_disk) else 0
+
+    with db_session() as conn:
+        existing = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (str(target),)).fetchone()
+        if existing:
+            folder_id = existing["id"]
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO watched_folders (path, label, folder_type, is_private, hidden_on_disk)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(target), label, req.folder_type, is_private, hidden_on_disk),
+            )
+            folder_id = cur.lastrowid
+
+    background_tasks.add_task(scanner.scan_watched_folder, folder_id)
+    return {"id": folder_id, "label": label, "status": "scanning_started"}
+
+
+@app.delete("/api/folders/{folder_id}")
+def remove_folder(folder_id: int, remove_media: bool = Query(False)):
+    removed_items = 0
+    with db_session() as conn:
+        if remove_media:
+            rows = conn.execute(
+                "SELECT id, thumb_path FROM media_items WHERE source_folder_id = ?",
+                (folder_id,),
+            ).fetchall()
+            for r in rows:
+                if r["thumb_path"]:
+                    Path(r["thumb_path"]).unlink(missing_ok=True)
+                removed_items += 1
+            conn.execute("DELETE FROM media_items WHERE source_folder_id = ?", (folder_id,))
+            conn.execute(
+                "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)"
+            )
+        conn.execute("DELETE FROM watched_folders WHERE id = ?", (folder_id,))
+    return {"deleted": True, "removed_items": removed_items}
+
+
+@app.post("/api/folders/{folder_id}/scan")
+def trigger_folder_scan(folder_id: int, background_tasks: BackgroundTasks):
+    background_tasks.add_task(scanner.scan_watched_folder, folder_id)
+    return {"status": "scanning_started"}
+
+
+@app.post("/api/scan-all")
+def trigger_scan_all(background_tasks: BackgroundTasks):
+    background_tasks.add_task(scanner.scan_all_watched_folders)
+    return {"status": "scan_all_started"}
+
+
+@app.post("/api/scan-stop")
+def stop_scan_api():
+    return scanner.request_scan_stop()
+
+
+# ---------------- Photos, Videos, Memories, Places, Duplicates & People ----------------
+@app.get("/api/sources")
+def list_sources():
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT source_label, COUNT(*) as count
+            FROM media_items
+            WHERE is_private = 0 AND is_live_companion = 0
+            GROUP BY source_label
+            ORDER BY count DESC
+            """
+        ).fetchall()
+    merged: Dict[str, int] = {}
+    for r in rows:
+        lbl = _clean_label(r["source_label"], r["source_label"])
+        merged[lbl] = merged.get(lbl, 0) + int(r["count"])
+    sources = [{"source_label": k, "count": v} for k, v in sorted(merged.items(), key=lambda x: -x[1])]
+    return {"sources": sources}
+
+
+@app.get("/api/memories")
+def get_on_this_day_memories(limit: int = Query(30, ge=1, le=100)):
+    """Returns 'On This Day' photos & videos from previous years."""
+    now = datetime.now()
+    mm_dd = now.strftime("%m-%d")
+    current_year = str(now.year)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM media_items
+            WHERE is_private = 0
+              AND is_live_companion = 0
+              AND taken_at IS NOT NULL
+              AND substr(taken_at, 6, 5) = ?
+              AND substr(taken_at, 1, 4) < ?
+            ORDER BY taken_at DESC
+            LIMIT ?
+            """,
+            (mm_dd, current_year, limit),
+        ).fetchall()
+    items = [_format_media_row(dict(r)) for r in rows]
+    return {"items": items, "date_label": now.strftime("%B %d")}
+
+
+@app.get("/api/places")
+def get_places_media(limit: int = Query(500, ge=1, le=2000)):
+    """Returns GPS-tagged photos for the interactive Places Map."""
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM media_items
+            WHERE is_private = 0
+              AND is_live_companion = 0
+              AND latitude IS NOT NULL
+              AND longitude IS NOT NULL
+            ORDER BY COALESCE(taken_at, created_at) DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    items = [_format_media_row(dict(r)) for r in rows]
+    return {"items": items, "total": len(items)}
+
+
+@app.get("/api/media/duplicates")
+def list_duplicate_media():
+    groups = scanner.find_duplicate_media()
+    total_reclaimable = sum(g["reclaimable_bytes"] for g in groups)
+    return {"groups": groups, "total_reclaimable_bytes": total_reclaimable}
+
+
+@app.get("/api/media")
+def list_media(
+    media_type: str = Query("all"),
+    source_label: Optional[str] = Query(None),
+    person_id: Optional[int] = Query(None),
+    q: Optional[str] = Query(None),
+    semantic: bool = Query(False),
+    sort: str = Query("newest"),
+    limit: int = Query(120, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    if q and semantic:
+        matches = ai_engine.semantic_search(q, include_private=False, limit=limit)
+        if not matches:
+            return {"items": [], "total": 0, "mode": "semantic"}
+        ordered_ids = [m[0] for m in matches]
+        score_map = {m[0]: m[1] for m in matches}
+        placeholders = ",".join("?" * len(ordered_ids))
+        with db_session() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM media_items WHERE id IN ({placeholders}) AND is_private = 0 AND is_live_companion = 0",
+                ordered_ids,
+            ).fetchall()
+        row_map = {r["id"]: dict(r) for r in rows}
+        items = []
+        for mid in ordered_ids:
+            if mid in row_map:
+                formatted = _format_media_row(row_map[mid])
+                formatted["score"] = round(score_map[mid], 3)
+                items.append(formatted)
+        return {"items": items, "total": len(items), "mode": "semantic"}
+
+    clauses = ["m.is_private = 0", "m.is_live_companion = 0"]
+    params: List[Any] = []
+    join_sql = ""
+
+    if media_type in ("photo", "video"):
+        clauses.append("m.media_type = ?")
+        params.append(media_type)
+    if source_label and source_label != "All":
+        clean_src = _clean_label(source_label, source_label)
+        clauses.append("m.source_label = ?")
+        params.append(clean_src)
+    if person_id is not None:
+        join_sql = "JOIN faces f ON f.media_id = m.id"
+        clauses.append("f.person_id = ?")
+        params.append(person_id)
+    if q:
+        clauses.append("(m.filename LIKE ? OR m.source_label LIKE ? OR m.camera_model LIKE ?)")
+        like = f"%{q.strip()}%"
+        params.extend([like, like, like])
+
+    order_map = {
+        "newest": "COALESCE(m.taken_at, m.created_at) DESC, m.id DESC",
+        "oldest": "COALESCE(m.taken_at, m.created_at) ASC, m.id ASC",
+        "largest": "m.file_size DESC, m.id DESC",
+        "smallest": "m.file_size ASC, m.id ASC",
+    }
+    order_sql = order_map.get(sort, order_map["newest"])
+
+    where_sql = " AND ".join(clauses)
+    with db_session() as conn:
+        total = conn.execute(
+            f"SELECT COUNT(DISTINCT m.id) FROM media_items m {join_sql} WHERE {where_sql}",
+            params,
+        ).fetchone()[0]
+        rows = conn.execute(
+            f"""
+            SELECT DISTINCT m.*
+            FROM media_items m
+            {join_sql}
+            WHERE {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            params + [limit, offset],
+        ).fetchall()
+
+    return {
+        "items": [_format_media_row(dict(r)) for r in rows],
+        "total": total,
+        "mode": "filter",
+    }
+
+
+@app.post("/api/media/{media_id}/reveal")
+def reveal_media_in_explorer(media_id: int):
+    """Opens Windows File Explorer and highlights the exact file on disk."""
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path FROM media_items WHERE id = ?", (media_id,)).fetchone()
+    if not row or not row["current_path"]:
+        raise HTTPException(status_code=404, detail="Media item not found.")
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="File no longer exists at that path on disk.")
+    if os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    return {"opened": True, "path": str(path)}
+
+
+@app.post("/api/media/delete")
+def delete_media_items(req: MediaDeleteReq):
+    if not req.ids:
+        return {"deleted": 0}
+
+    deleted = 0
+    chunk_size = 400
+    with db_session() as conn:
+        for i in range(0, len(req.ids), chunk_size):
+            batch_ids = req.ids[i : i + chunk_size]
+            placeholders = ",".join("?" * len(batch_ids))
+            rows = conn.execute(
+                f"SELECT id, filename, file_size, file_hash, current_path, thumb_path, live_video_path FROM media_items WHERE id IN ({placeholders})",
+                batch_ids,
+            ).fetchall()
+
+            face_rows = conn.execute(
+                f"SELECT crop_path FROM faces WHERE media_id IN ({placeholders})",
+                batch_ids,
+            ).fetchall()
+
+            for r in rows:
+                if r["thumb_path"]:
+                    Path(r["thumb_path"]).unlink(missing_ok=True)
+                if req.delete_from_disk and r["current_path"]:
+                    Path(r["current_path"]).unlink(missing_ok=True)
+                    if r["live_video_path"]:
+                        Path(r["live_video_path"]).unlink(missing_ok=True)
+                    if r["file_hash"]:
+                        conn.execute("DELETE FROM sync_history WHERE file_hash = ?", (r["file_hash"],))
+                        conn.execute("DELETE FROM sync_aliases WHERE file_hash = ?", (r["file_hash"],))
+                    conn.execute(
+                        "DELETE FROM sync_history WHERE filename = ? AND file_size = ?",
+                        (r["filename"], r["file_size"]),
+                    )
+                    conn.execute("DELETE FROM sync_aliases WHERE filename = ?", (r["filename"],))
+                deleted += 1
+
+            for fr in face_rows:
+                if fr["crop_path"]:
+                    Path(fr["crop_path"]).unlink(missing_ok=True)
+
+            conn.execute(f"DELETE FROM media_items WHERE id IN ({placeholders})", batch_ids)
+
+        conn.execute(
+            "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)"
+        )
+
+    return {"deleted": deleted, "deleted_from_disk": req.delete_from_disk}
+
+
+@app.api_route("/api/media/{media_id}/file", methods=["GET", "HEAD"])
+def stream_public_media(
+    request: Request,
+    media_id: int,
+    web: bool = Query(False),
+    transcode: bool = Query(False),
+    t: float = Query(0.0, ge=0.0),
+):
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT current_path, is_private, media_type FROM media_items WHERE id = ?", (media_id,)
+        ).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Media not available.")
+    path = Path(row["current_path"])
+    if transcode and row["media_type"] == "video":
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Media file not found on disk.")
+        return _transcode_video_stream(path, t=t)
+    return _serve_media_file(path, web_friendly=web, request=request)
+
+
+@app.post("/api/media/{media_id}/hls")
+def start_public_media_hls(media_id: int, t: float = Query(0.0, ge=0.0)):
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT current_path, is_private, media_type FROM media_items WHERE id = ?", (media_id,)
+        ).fetchone()
+    if not row or row["is_private"] == 1 or row["media_type"] != "video":
+        raise HTTPException(status_code=404, detail="Video not available.")
+    return _start_hls_session(Path(row["current_path"]), start_at=t)
+
+
+@app.api_route("/api/media/{media_id}/live", methods=["GET", "HEAD"])
+def stream_live_photo_video(request: Request, media_id: int):
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT live_video_path, is_private FROM media_items WHERE id = ?", (media_id,)
+        ).fetchone()
+    if not row or row["is_private"] == 1 or not row["live_video_path"]:
+        raise HTTPException(status_code=404, detail="Live photo clip not found.")
+    return _serve_media_file(Path(row["live_video_path"]), web_friendly=False, request=request)
+
+
+@app.get("/api/people")
+def list_people():
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.id, p.name, p.is_named,
+                   COUNT(DISTINCT f.media_id) AS photo_count,
+                   fc.crop_path AS cover_crop_path
+            FROM people p
+            JOIN faces f ON f.person_id = p.id
+            JOIN media_items m ON m.id = f.media_id AND m.is_private = 0
+            LEFT JOIN faces fc ON fc.id = p.cover_face_id
+            GROUP BY p.id
+            ORDER BY p.is_named DESC, photo_count DESC
+            """
+        ).fetchall()
+
+    people = []
+    for r in rows:
+        crop = Path(r["cover_crop_path"]).name if r["cover_crop_path"] else None
+        people.append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "is_named": bool(r["is_named"]),
+                "photo_count": r["photo_count"],
+                "avatar_url": f"/faces/{crop}" if crop else None,
+            }
+        )
+    return {"people": people}
+
+
+@app.patch("/api/people/{person_id}")
+def rename_person(person_id: int, req: PersonRenameReq):
+    clean = req.name.strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="Name cannot be empty.")
+    with db_session() as conn:
+        conn.execute("UPDATE people SET name = ?, is_named = 1 WHERE id = ?", (clean, person_id))
+    return {"id": person_id, "name": clean}
+
+
+@app.post("/api/people/merge")
+def merge_people(req: PersonMergeReq):
+    if req.source_id == req.target_id:
+        raise HTTPException(status_code=400, detail="Choose two different people to merge.")
+    with db_session() as conn:
+        conn.execute("UPDATE faces SET person_id = ? WHERE person_id = ?", (req.target_id, req.source_id))
+        conn.execute("DELETE FROM people WHERE id = ?", (req.source_id,))
+    return {"merged": True, "target_id": req.target_id}
+
+
+@app.post("/api/people/{person_id}/delete-media")
+def delete_person_media(person_id: int, delete_from_disk: bool = Query(False)):
+    """Deletes every photo/video associated with a specific person."""
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT media_id FROM faces WHERE person_id = ?",
+            (person_id,),
+        ).fetchall()
+    ids = [r["media_id"] for r in rows]
+    if not ids:
+        return {"deleted": 0}
+    return delete_media_items(MediaDeleteReq(ids=ids, delete_from_disk=delete_from_disk))
+
+
+# ---------------- AI Control ----------------
+@app.get("/api/ai/status")
+def get_ai_status_api():
+    with db_session() as conn:
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+        ).fetchone()[0]
+    status = ai_engine.get_ai_status()
+    status["pending_queue"] = pending
+    return status
+
+
+@app.post("/api/ai/run")
+def run_ai_api(background_tasks: BackgroundTasks, batch: int = Query(100), continuous: bool = Query(True)):
+    ai_engine.set_ai_paused(False)
+    background_tasks.add_task(ai_engine.run_ai_pipeline, batch, continuous)
+    return {"status": "ai_started"}
+
+
+@app.post("/api/ai/pause")
+def pause_ai_api():
+    ai_engine.set_ai_paused(True)
+    return {"status": "pausing"}
+
+
+@app.post("/api/ai/recluster")
+def recluster_people_api():
+    groups = ai_engine.recluster_faces()
+    return {"groups_created": groups}
+
+
+# ---------------- Movies, TV Series & Anime Tab ----------------
+def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    groups: Dict[str, Dict[str, Any]] = {}
+    for d in rows:
+        key = (d.get("series_title") or d.get("title") or d.get("clean_title") or "Unknown").strip()
+        norm_key = key.lower()
+        if norm_key not in groups:
+            groups[norm_key] = {
+                "media_kind": kind,
+                "series_title": key,
+                "primary_id": d["id"],
+                "current_path": d["current_path"],
+                "poster_url": d.get("poster_url"),
+                "backdrop_url": d.get("backdrop_url"),
+                "overview": d.get("overview") or "",
+                "genres": d["genres"],
+                "rating": d.get("rating") or 0.0,
+                "release_year": d.get("release_year"),
+                "cast": d["cast"],
+                "seasons": {},
+                "episode_count": 0,
+                "ids": [],
+            }
+        entry = groups[norm_key]
+        entry["ids"].append(d["id"])
+        if not entry["poster_url"] and d.get("poster_url"):
+            entry["poster_url"] = d["poster_url"]
+        if not entry["backdrop_url"] and d.get("backdrop_url"):
+            entry["backdrop_url"] = d["backdrop_url"]
+        if not entry["overview"] and d.get("overview"):
+            entry["overview"] = d["overview"]
+
+        s_num = str(d.get("season_number") or 1)
+        entry["seasons"].setdefault(s_num, []).append(
+            {
+                "id": d["id"],
+                "episode_number": d.get("episode_number"),
+                "episode_title": d.get("episode_title") or d["filename"],
+                "filename": d["filename"],
+                "duration": d.get("duration") or 0,
+                "runtime": d.get("runtime") or 0,
+                "watch_progress": d.get("watch_progress") or 0.0,
+                "watch_completed": bool(d.get("watch_completed")),
+                "has_subtitles": d["has_subtitles"],
+                "subtitle_url": d["subtitle_url"],
+                "stream_url": d["stream_url"],
+                "current_path": d["current_path"],
+            }
+        )
+        entry["episode_count"] += 1
+
+    result = []
+    for s in groups.values():
+        sorted_seasons = {}
+        for s_key in sorted(s["seasons"].keys(), key=lambda x: int(x) if x.isdigit() else 999):
+            eps = sorted(
+                s["seasons"][s_key],
+                key=lambda e: (e["episode_number"] if e["episode_number"] is not None else 9999, e["filename"]),
+            )
+            sorted_seasons[s_key] = eps
+        s["seasons"] = sorted_seasons
+        s["season_count"] = len(sorted_seasons)
+        result.append(s)
+    return result
+
+
+@app.get("/api/movies")
+def list_movies(q: Optional[str] = Query(None)):
+    with db_session() as conn:
+        if q:
+            like = f"%{q.strip()}%"
+            rows = conn.execute(
+                """
+                SELECT * FROM movies
+                WHERE is_private = 0
+                  AND (title LIKE ? OR clean_title LIKE ? OR series_title LIKE ? OR genres_json LIKE ?)
+                ORDER BY series_title ASC, season_number ASC, episode_number ASC, rating DESC
+                """,
+                (like, like, like, like),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM movies
+                WHERE is_private = 0
+                ORDER BY media_kind ASC, series_title ASC, season_number ASC, episode_number ASC, created_at DESC
+                """
+            ).fetchall()
+
+        cw_rows = conn.execute(
+            """
+            SELECT * FROM movies
+            WHERE is_private = 0 AND watch_progress > 10 AND watch_completed = 0
+            ORDER BY last_watched_at DESC
+            LIMIT 12
+            """
+        ).fetchall()
+
+    movies = []
+    series_rows = []
+    anime_rows = []
+
+    for r in rows:
+        d = dict(r)
+        d["genres"] = json.loads(d.pop("genres_json") or "[]")
+        d["cast"] = json.loads(d.pop("cast_json") or "[]")
+        d["stream_url"] = f"/api/movies/{d['id']}/stream"
+        d["watch_completed"] = bool(d.get("watch_completed"))
+        sub_file = _find_subtitle_file(Path(d["current_path"]))
+        d["has_subtitles"] = bool(sub_file)
+        d["subtitle_url"] = f"/api/movies/{d['id']}/subtitles" if sub_file else None
+
+        kind = d.get("media_kind") or "movie"
+        if kind == "anime":
+            anime_rows.append(d)
+        elif kind == "series":
+            series_rows.append(d)
+        else:
+            movies.append(d)
+
+    continue_watching = []
+    for r in cw_rows:
+        d = dict(r)
+        sub_file = _find_subtitle_file(Path(d["current_path"]))
+        continue_watching.append(
+            {
+                "id": d["id"],
+                "title": d.get("series_title") or d.get("title") or d.get("clean_title"),
+                "episode_label": (
+                    f"S{d['season_number'] or 1}E{d['episode_number']}"
+                    if d.get("episode_number") is not None
+                    else d.get("episode_title") or ""
+                ),
+                "poster_url": d.get("poster_url"),
+                "media_kind": d.get("media_kind") or "movie",
+                "watch_progress": float(d.get("watch_progress") or 0.0),
+                "duration": float(d.get("duration") or 0.0),
+                "stream_url": f"/api/movies/{d['id']}/stream",
+                "current_path": d.get("current_path") or "",
+                "has_subtitles": bool(sub_file),
+                "subtitle_url": f"/api/movies/{d['id']}/subtitles" if sub_file else None,
+            }
+        )
+
+    return {
+        "movies": movies,
+        "series": _build_grouped_shows(series_rows, "series"),
+        "anime": _build_grouped_shows(anime_rows, "anime"),
+        "continue_watching": continue_watching,
+    }
+
+
+@app.post("/api/movies/scour")
+def scour_movies_api(req: ScourMoviesReq, background_tasks: BackgroundTasks):
+    background_tasks.add_task(scanner.scour_pc_for_movies, req.drives)
+    return {"status": "movie_scour_started"}
+
+
+@app.post("/api/movies/refresh-tmdb")
+def refresh_tmdb_api(background_tasks: BackgroundTasks):
+    background_tasks.add_task(scanner.reclassify_and_fetch_all_movies)
+    return {"status": "posters_and_series_refresh_started"}
+
+
+@app.post("/api/movies/{movie_id}/kind")
+def set_movie_kind_api(movie_id: int, req: MovieKindReq):
+    if req.media_kind not in ("movie", "series", "anime"):
+        raise HTTPException(status_code=400, detail="media_kind must be 'movie', 'series', or 'anime'.")
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Item not found.")
+
+        series_title = None
+        if req.media_kind in ("series", "anime"):
+            series_title = (req.series_title or row["series_title"] or row["title"] or row["clean_title"]).strip()
+            if row["series_title"]:
+                conn.execute(
+                    """
+                    UPDATE movies
+                    SET media_kind = ?, series_title = ?, manual_kind_override = 1
+                    WHERE lower(series_title) = lower(?)
+                    """,
+                    (req.media_kind, series_title, row["series_title"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE movies
+                    SET media_kind = ?, series_title = ?, season_number = COALESCE(season_number, 1), manual_kind_override = 1
+                    WHERE id = ?
+                    """,
+                    (req.media_kind, series_title, movie_id),
+                )
+        else:
+            conn.execute(
+                """
+                UPDATE movies
+                SET media_kind = 'movie', series_title = NULL, manual_kind_override = 1
+                WHERE id = ?
+                """,
+                (movie_id,),
+            )
+    return {"updated": True, "media_kind": req.media_kind}
+
+
+@app.post("/api/movies/exclude-folder")
+def exclude_movie_folder_api(req: MovieExcludeReq):
+    target_dir: Optional[Path] = None
+    if req.movie_id is not None:
+        with db_session() as conn:
+            row = conn.execute("SELECT current_path FROM movies WHERE id = ?", (req.movie_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Video not found.")
+        target_dir = Path(row["current_path"]).parent
+    elif req.path:
+        p = Path(req.path)
+        target_dir = p if p.is_dir() else p.parent
+
+    if not target_dir:
+        raise HTTPException(status_code=400, detail="Provide movie_id or path.")
+    return _exclude_folder_path(target_dir)
+
+
+@app.post("/api/movies/{movie_id}/progress")
+def save_movie_progress_api(movie_id: int, req: MovieProgressReq):
+    dur = req.duration or 0.0
+    completed = req.completed if req.completed is not None else (dur > 60 and req.progress >= dur * 0.93)
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE movies
+            SET watch_progress = ?,
+                duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                watch_completed = ?,
+                last_watched_at = datetime('now')
+            WHERE id = ?
+            """,
+            (max(0.0, req.progress), dur, dur, 1 if completed else 0, movie_id),
+        )
+    return {"saved": True, "completed": completed}
+
+
+@app.get("/api/movies/{movie_id}/subtitles")
+def get_movie_subtitles(movie_id: int):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Subtitles not available.")
+    sub_path = _find_subtitle_file(Path(row["current_path"]))
+    if not sub_path:
+        raise HTTPException(status_code=404, detail="No subtitle file found.")
+
+    raw_text = sub_path.read_text(encoding="utf-8", errors="replace")
+    if sub_path.suffix.lower() == ".vtt":
+        return Response(content=raw_text, media_type="text/vtt")
+
+    vtt_body = re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", raw_text.replace("\r\n", "\n"))
+    return Response(content=f"WEBVTT\n\n{vtt_body}", media_type="text/vtt")
+
+
+@app.api_route("/api/movies/{movie_id}/stream", methods=["GET", "HEAD"])
+def stream_movie(request: Request, movie_id: int, transcode: bool = Query(False), t: float = Query(0.0, ge=0.0)):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Movie not found.")
+
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Movie file missing on disk.")
+
+    if transcode and _find_ffmpeg():
+        return _transcode_video_stream(path, t=t)
+
+    return _serve_media_file(path, web_friendly=False, request=request)
+
+
+@app.post("/api/movies/{movie_id}/hls")
+def start_movie_hls(movie_id: int, t: float = Query(0.0, ge=0.0)):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Movie not found.")
+    return _start_hls_session(Path(row["current_path"]), start_at=t)
+
+
+@app.get("/api/hls/{session_id}/{file_name}")
+def serve_hls_asset(session_id: str, file_name: str):
+    with _hls_lock:
+        info = _hls_sessions.get(session_id)
+    if not info:
+        raise HTTPException(status_code=404, detail="HLS session expired.")
+
+    safe_name = Path(file_name).name
+    target = info["dir"] / safe_name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="HLS segment not ready.")
+
+    if safe_name.endswith(".m3u8"):
+        text = target.read_text(encoding="utf-8", errors="replace")
+        return Response(
+            content=text,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"},
+        )
+    return FileResponse(str(target), media_type="video/mp2t", headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/hls/{session_id}")
+def stop_hls_session_api(session_id: str):
+    stopped = _stop_hls_session(session_id)
+    return {"stopped": stopped}
+
+
+# ---------------- PIN-Locked Private Vault ----------------
+@app.get("/api/vault/status")
+def vault_status(x_vault_token: Optional[str] = Header(None)):
+    with db_session() as conn:
+        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1").fetchone()[0]
+        pending_count = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND vault_review_status = 'pending'"
+        ).fetchone()[0]
+    return {
+        "has_pin": vault_manager.has_pin(),
+        "unlocked": vault_manager.verify_vault_token(x_vault_token),
+        "private_count": private_count,
+        "pending_review_count": pending_count,
+    }
+
+
+@app.post("/api/vault/pin")
+def set_vault_pin(req: PinSetReq):
+    ok, msg = vault_manager.set_pin(req.new_pin, req.current_pin)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.post("/api/vault/unlock")
+def unlock_vault_api(req: PinUnlockReq):
+    if not vault_manager.has_pin():
+        raise HTTPException(status_code=400, detail="Set a PIN first.")
+    token = vault_manager.unlock_vault(req.pin)
+    if not token:
+        raise HTTPException(status_code=401, detail="Incorrect PIN.")
+    return {"token": token}
+
+
+@app.post("/api/vault/lock")
+def lock_vault_api(x_vault_token: Optional[str] = Header(None)):
+    vault_manager.lock_vault(x_vault_token)
+    return {"locked": True}
+
+
+@app.get("/api/vault/items")
+def list_vault_items(x_vault_token: Optional[str] = Header(None)):
+    tok = _require_vault_token(x_vault_token)
+    with db_session() as conn:
+        media_rows = conn.execute(
+            """
+            SELECT * FROM media_items
+            WHERE is_private = 1
+            ORDER BY COALESCE(taken_at, created_at) DESC
+            """
+        ).fetchall()
+        private_folders = conn.execute(
+            """
+            SELECT wf.*,
+                   (SELECT COUNT(*) FROM media_items m WHERE m.source_folder_id = wf.id) AS item_count
+            FROM watched_folders wf
+            WHERE wf.is_private = 1
+            ORDER BY wf.label ASC
+            """
+        ).fetchall()
+        private_movies = conn.execute("SELECT * FROM movies WHERE is_private = 1").fetchall()
+
+    return {
+        "items": [_format_media_row(dict(r), tok) for r in media_rows],
+        "folders": rows_to_dicts(private_folders),
+        "movies": rows_to_dicts(private_movies),
+    }
+
+
+@app.get("/api/vault/thumb/{media_id}")
+def get_vault_thumb(
+    media_id: int,
+    x_vault_token: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+):
+    _require_vault_token(x_vault_token, token)
+    with db_session() as conn:
+        row = conn.execute("SELECT thumb_path FROM media_items WHERE id = ? AND is_private = 1", (media_id,)).fetchone()
+    if not row or not row["thumb_path"]:
+        raise HTTPException(status_code=404, detail="Thumbnail not found.")
+    p = Path(row["thumb_path"])
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail missing.")
+    return FileResponse(str(p), media_type="image/webp")
+
+
+@app.api_route("/api/vault/file/{media_id}", methods=["GET", "HEAD"])
+def stream_vault_file(
+    request: Request,
+    media_id: int,
+    x_vault_token: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+    web: bool = Query(False),
+    transcode: bool = Query(False),
+    t: float = Query(0.0, ge=0.0),
+):
+    _require_vault_token(x_vault_token, token)
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT current_path, media_type FROM media_items WHERE id = ? AND is_private = 1",
+            (media_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Vault file not found.")
+    path = Path(row["current_path"])
+    if transcode and row["media_type"] == "video":
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="Vault file not found.")
+        return _transcode_video_stream(path, t=t)
+    return _serve_media_file(path, web_friendly=web, request=request)
+
+
+@app.post("/api/vault/hls/{media_id}")
+def start_vault_hls(
+    media_id: int,
+    x_vault_token: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+    t: float = Query(0.0, ge=0.0),
+):
+    _require_vault_token(x_vault_token, token)
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT current_path, media_type FROM media_items WHERE id = ? AND is_private = 1",
+            (media_id,),
+        ).fetchone()
+    if not row or row["media_type"] != "video":
+        raise HTTPException(status_code=404, detail="Vault video not found.")
+    return _start_hls_session(Path(row["current_path"]), start_at=t)
+
+
+@app.post("/api/vault/folder/{folder_id}/privacy")
+def set_folder_privacy(folder_id: int, req: PrivacyToggleReq, x_vault_token: Optional[str] = Header(None)):
+    if not req.make_private:
+        _require_vault_token(x_vault_token)
+    elif not vault_manager.has_pin():
+        raise HTTPException(status_code=400, detail="Create a Private Vault PIN before hiding folders.")
+
+    return vault_manager.toggle_folder_privacy(folder_id, req.make_private, req.hide_on_disk)
+
+
+@app.post("/api/vault/folder/{folder_id}/disk-visibility")
+def toggle_folder_disk_visibility_api(
+    folder_id: int,
+    req: DiskVisibilityReq,
+    x_vault_token: Optional[str] = Header(None),
+):
+    _require_vault_token(x_vault_token)
+    return vault_manager.toggle_folder_disk_visibility(folder_id, req.show_on_disk)
+
+
+@app.post("/api/vault/media/{media_id}/hide")
+def hide_single_media_api(media_id: int):
+    if not vault_manager.has_pin():
+        raise HTTPException(status_code=400, detail="Create a Private Vault PIN first.")
+    ok = vault_manager.hide_media_item_on_disk(media_id, "confirmed_private")
+    return {"hidden": ok}
+
+
+@app.post("/api/vault/review/{media_id}")
+def review_flagged_media(
+    media_id: int,
+    req: ReviewReq,
+    x_vault_token: Optional[str] = Header(None),
+):
+    _require_vault_token(x_vault_token)
+    ok = vault_manager.review_ai_flagged_item(media_id, req.decision)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Invalid review action.")
+    return {"updated": True}
+
+
+# ---------------- iPhone Native App Sync ----------------
+@app.get("/api/sync/config")
+def get_sync_config():
+    default_drv = _pick_largest_drive()
+    return {
+        "drive": get_setting("default_upload_drive", default_drv),
+        "folder_name": _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max")),
+    }
+
+
+@app.post("/api/sync/config")
+def save_sync_config(req: SyncConfigReq):
+    if not Path(req.drive).exists():
+        raise HTTPException(status_code=400, detail="Selected drive does not exist on PC.")
+    set_setting("default_upload_drive", req.drive)
+    set_setting("default_upload_folder", _clean_label(req.folder_name))
+    return get_sync_config()
+
+
+@app.post("/api/sync/phone-report")
+def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Header(None)):
+    """Receives the real, live count of photos & videos on the user's iPhone."""
+    _phone_presence["last_seen_epoch"] = time.time()
+    folder_name = _clean_label(req.folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    device_name = _clean_label(req.device_name or x_client_device or folder_name, folder_name)
+    _phone_presence["device_name"] = device_name
+    total = max(0, int(req.phone_total))
+
+    _touch_sync_session(
+        stage="preparing",
+        message=f"Preparing sync — {total:,} items on {device_name}",
+        reset_counts=True,
+    )
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO phone_sync_state (device_name, folder_name, phone_total, synced_count, pending_count, reported_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(device_name) DO UPDATE SET
+                folder_name = excluded.folder_name,
+                phone_total = excluded.phone_total,
+                synced_count = COALESCE(excluded.synced_count, phone_sync_state.synced_count),
+                pending_count = COALESCE(excluded.pending_count, phone_sync_state.pending_count),
+                reported_at = datetime('now')
+            """,
+            (device_name, folder_name, total, req.synced_count, req.pending_count),
+        )
+        synced_db = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND source_label = ?",
+            (folder_name,),
+        ).fetchone()[0]
+        aliases_count = conn.execute("SELECT COUNT(*) FROM sync_aliases").fetchone()[0]
+
+    backed_up_total = req.synced_count if req.synced_count is not None else min(total, synced_db)
+    remaining = req.pending_count if req.pending_count is not None else max(0, total - backed_up_total)
+
+    return {
+        "reported": True,
+        "device_name": device_name,
+        "folder_name": folder_name,
+        "phone_total": total,
+        "synced_count": synced_db,
+        "duplicates_backed_up": aliases_count,
+        "total_backed_up": backed_up_total,
+        "remaining": remaining,
+    }
+
+
+@app.post("/api/sync/verify-backed-up")
+def verify_backed_up_for_cleanup(req: SyncCheckReq):
+    """Strict verification (exact file_hash OR filename + exact file_size + file exists on disk) for 'Free Up iPhone Space'."""
+    verified_ids: List[str] = []
+    with db_session() as conn:
+        by_hash = {}
+        by_name_size = {}
+        for r in conn.execute("SELECT file_hash, filename, file_size, current_path FROM media_items").fetchall():
+            if r["current_path"] and Path(r["current_path"]).exists():
+                if r["file_hash"]:
+                    by_hash[r["file_hash"]] = True
+                if r["filename"]:
+                    by_name_size[(r["filename"].lower(), int(r["file_size"] or 0))] = True
+
+    for item in req.items:
+        ok = False
+        if item.file_hash and item.file_hash in by_hash:
+            ok = True
+        elif item.file_size > 0 and (item.filename.lower(), int(item.file_size)) in by_name_size:
+            ok = True
+        if ok:
+            verified_ids.append(item.client_id)
+
+    return {"verified_client_ids": verified_ids}
+
+
+@app.post("/api/sync/large-videos")
+def report_large_videos(req: LargeVideosReportReq, x_client_device: Optional[str] = Header(None)):
+    _phone_presence["last_seen_epoch"] = time.time()
+    device_name = _clean_label(req.device_name or x_client_device or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+
+    entries: List[tuple] = []
+    if req.items:
+        for it in req.items:
+            if it.filename and it.filename.strip():
+                entries.append((it.filename.strip(), max(0, int(it.file_size or 0))))
+    if req.filename and req.filename.strip():
+        entries.append((req.filename.strip(), max(0, int(req.file_size or 0))))
+    if req.names_text:
+        for line in req.names_text.splitlines():
+            clean = line.strip()
+            if clean:
+                entries.append((clean, 0))
+
+    with db_session() as conn:
+        if req.replace:
+            conn.execute("DELETE FROM phone_large_videos WHERE device_name = ?", (device_name,))
+        for fname, fsize in entries:
+            conn.execute(
+                """
+                INSERT INTO phone_large_videos (device_name, filename, file_size, reported_at)
+                VALUES (?, ?, ?, datetime('now'))
+                ON CONFLICT(device_name, filename) DO UPDATE SET
+                    file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE phone_large_videos.file_size END,
+                    reported_at = datetime('now')
+                """,
+                (device_name, fname, fsize),
+            )
+    return {"recorded": len(entries), "device_name": device_name}
+
+
+@app.get("/api/sync/large-videos")
+def list_large_videos():
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    with db_session() as conn:
+        rows = conn.execute(
+            "SELECT * FROM phone_large_videos ORDER BY file_size DESC, reported_at DESC"
+        ).fetchall()
+        known_names = set()
+        known_stems = set()
+        for r in conn.execute(
+            "SELECT filename FROM media_items WHERE source_label = ? OR is_private = 1",
+            (current_phone,),
+        ).fetchall():
+            if r["filename"]:
+                known_names.add(r["filename"].lower())
+                known_stems.add(Path(r["filename"]).stem.lower())
+        for r in conn.execute("SELECT filename FROM sync_history").fetchall():
+            if r["filename"]:
+                known_names.add(r["filename"].lower())
+                known_stems.add(Path(r["filename"]).stem.lower())
+        for r in conn.execute("SELECT filename, stem FROM sync_aliases").fetchall():
+            if r["filename"]:
+                known_names.add(r["filename"].lower())
+            if r["stem"]:
+                known_stems.add(r["stem"].lower())
+
+    items = []
+    for r in rows:
+        fname = r["filename"]
+        stem = Path(fname).stem.lower()
+        is_synced = (fname.lower() in known_names) or (len(stem) >= 3 and stem in known_stems)
+        items.append(
+            {
+                "id": r["id"],
+                "device_name": r["device_name"],
+                "filename": fname,
+                "file_size": r["file_size"],
+                "reported_at": r["reported_at"],
+                "synced": is_synced,
+            }
+        )
+
+    pending_count = sum(1 for i in items if not i["synced"])
+    return {
+        "items": items,
+        "total": len(items),
+        "pending_count": pending_count,
+        "synced_count": len(items) - pending_count,
+    }
+
+
+@app.delete("/api/sync/large-videos/{video_id}")
+def delete_large_video_entry(video_id: int):
+    with db_session() as conn:
+        conn.execute("DELETE FROM phone_large_videos WHERE id = ?", (video_id,))
+    return {"deleted": True}
+
+
+@app.get("/api/sync/synced-names")
+def get_synced_names(folder_name: Optional[str] = Query(None)):
+    """Fast, compact list for the native iOS app."""
+    _phone_presence["last_seen_epoch"] = time.time()
+    target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    names_set = set()
+    stems_set = set()
+
+    def _add_name(fname: Optional[str], stem: Optional[str] = None):
+        if fname and fname.strip():
+            clean_f = fname.strip()
+            names_set.add(clean_f)
+            s = (stem or Path(clean_f).stem).strip()
+            if len(s) >= 3:
+                stems_set.add(s)
+
+    with db_session() as conn:
+        for row in conn.execute(
+            "SELECT filename FROM media_items WHERE source_label = ? OR is_private = 1",
+            (target_folder,),
+        ).fetchall():
+            _add_name(row["filename"])
+        for row in conn.execute("SELECT filename FROM sync_history").fetchall():
+            _add_name(row["filename"])
+        for row in conn.execute("SELECT filename, stem FROM sync_aliases").fetchall():
+            _add_name(row["filename"], row["stem"])
+
+    sorted_names = sorted(names_set)
+    sorted_stems = sorted(stems_set)
+    wrapped_entries = sorted({f"[{s}]" for s in sorted_stems} | {f"[{n}]" for n in sorted_names})
+
+    _touch_sync_session(
+        stage="checking",
+        message=f"Checked {len(sorted_names):,} synced items — waiting for new photos...",
+    )
+
+    return {
+        "folder_name": target_folder,
+        "count": len(sorted_names),
+        "filenames": sorted_names,
+        "stems": sorted_stems,
+        "names_text": "\n".join(sorted_names),
+        "stems_text": "\n".join(sorted_stems),
+        "wrapped_stems_text": "\n".join(wrapped_entries),
+    }
+
+
+@app.post("/api/sync/check")
+def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None)):
+    _phone_presence["last_seen_epoch"] = time.time()
+    if x_client_device:
+        _phone_presence["device_name"] = _clean_label(x_client_device, _phone_presence["device_name"])
+
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    generic_stems = {"image", "photo", "video", "movie", "download", "screenshot", "camera", "trimmed", "img"}
+
+    known_hashes = set()
+    known_name_size = set()
+    known_aliases = set()
+    known_stems = set()
+
+    with db_session() as conn:
+        for r in conn.execute(
+            "SELECT file_hash, filename, file_size, media_type, source_label, is_private FROM media_items"
+        ).fetchall():
+            if r["file_hash"]:
+                known_hashes.add(r["file_hash"])
+            if r["filename"]:
+                known_name_size.add((r["filename"].lower(), int(r["file_size"] or 0)))
+                stem_l = Path(r["filename"]).stem.lower()
+                if r["source_label"] == current_phone or r["is_private"] == 1 or (
+                    len(stem_l) >= 5 and stem_l not in generic_stems
+                ):
+                    known_stems.add((stem_l, r["media_type"]))
+        for r in conn.execute("SELECT file_hash, filename, file_size FROM sync_history").fetchall():
+            if r["file_hash"]:
+                known_hashes.add(r["file_hash"])
+            if r["filename"]:
+                known_name_size.add((r["filename"].lower(), int(r["file_size"] or 0)))
+        for r in conn.execute("SELECT filename, file_hash FROM sync_aliases").fetchall():
+            if r["filename"]:
+                known_aliases.add(r["filename"].lower())
+            if r["file_hash"]:
+                known_hashes.add(r["file_hash"])
+
+    results = []
+    for item in req.items:
+        synced = False
+        if item.file_hash and item.file_hash in known_hashes:
+            synced = True
+        elif (item.filename.lower(), int(item.file_size)) in known_name_size:
+            synced = True
+        elif item.filename.lower() in known_aliases:
+            synced = True
+        else:
+            ext = Path(item.filename).suffix.lower()
+            stem_lower = Path(item.filename).stem.lower()
+            mtype = "photo" if ext in PHOTO_EXTENSIONS else ("video" if ext in VIDEO_EXTENSIONS else None)
+            if mtype and len(stem_lower) >= 5 and stem_lower not in generic_stems:
+                if (stem_lower, mtype) in known_stems:
+                    synced = True
+
+        results.append({"client_id": item.client_id, "synced": synced})
+
+    synced_count = sum(1 for r in results if r["synced"])
+    _touch_sync_session(
+        stage="checking",
+        message=f"Checked {len(req.items)} selected ({len(req.items) - synced_count} new)",
+    )
+    return {
+        "results": results,
+        "synced_count": synced_count,
+        "unsynced_count": len(results) - synced_count,
+    }
+
+
+def _finalize_uploaded_file(
+    saved_path: Path,
+    target_dir: Path,
+    folder_name: str,
+    device_name: str,
+    taken_at: Optional[str],
+    background_tasks: BackgroundTasks,
+    make_private: bool = False,
+) -> Dict[str, Any]:
+    now = time.time()
+    _phone_presence["last_seen_epoch"] = now
+    _phone_presence["device_name"] = device_name
+    if now - _upload_activity["last_upload_epoch"] > 25.0:
+        _upload_activity["session_count"] = 0
+    _upload_activity["active"] = True
+    _upload_activity["filename"] = saved_path.name
+    _upload_activity["session_count"] += 1
+    _upload_activity["last_upload_epoch"] = now
+
+    fsize = saved_path.stat().st_size
+
+    _touch_sync_session(
+        stage="uploading",
+        message=f"Saved #{_upload_activity['session_count']}: {saved_path.name} ({_fmt_bytes(fsize)})",
+        filename=saved_path.name,
+        file_size=fsize,
+        received_bytes=fsize,
+        uploaded_inc=1,
+    )
+
+    with db_session() as conn:
+        wf = conn.execute("SELECT id FROM watched_folders WHERE path = ?", (str(target_dir.resolve()),)).fetchone()
+        if wf:
+            folder_id = wf["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO watched_folders (path, label, folder_type) VALUES (?, ?, 'media')",
+                (str(target_dir.resolve()), folder_name),
+            )
+            folder_id = cur.lastrowid
+
+    should_hide = make_private and vault_manager.has_pin()
+    media_id = scanner.index_single_media_file(
+        saved_path,
+        source_folder_id=folder_id,
+        source_label=folder_name,
+        is_private=should_hide,
+        hide_on_disk=should_hide,
+        camera_override=device_name,
+        taken_at_override=taken_at,
+    )
+    fhash = scanner.compute_file_hash(saved_path if saved_path.exists() else Path(saved_path)) if saved_path.exists() else None
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO sync_history (device_name, filename, file_hash, file_size, target_path)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (device_name, saved_path.name, fhash, fsize, str(saved_path)),
+        )
+        if media_id:
+            row = conn.execute("SELECT * FROM media_items WHERE id = ?", (media_id,)).fetchone()
+            if row:
+                if row["is_live_companion"] == 0:
+                    conn.execute(
+                        """
+                        UPDATE phone_sync_state
+                        SET synced_count = CASE WHEN synced_count IS NOT NULL THEN synced_count + 1 ELSE NULL END,
+                            pending_count = CASE WHEN pending_count IS NOT NULL AND pending_count > 0 THEN pending_count - 1 ELSE pending_count END,
+                            reported_at = datetime('now')
+                        WHERE folder_name = ? OR device_name = ?
+                        """,
+                        (folder_name, device_name),
+                    )
+                if row["is_private"] == 0 and row["is_live_companion"] == 0:
+                    formatted = _format_media_row(dict(row))
+                    _sync_session["recent_uploads"] = [formatted] + _sync_session["recent_uploads"][:5]
+
+    if not ai_engine.get_ai_status().get("running"):
+        background_tasks.add_task(ai_engine.run_ai_pipeline, 10, False)
+
+    return {"synced": True, "media_id": media_id, "filename": saved_path.name, "path": str(saved_path)}
+
+
+@app.get("/api/sync/stream-status")
+def get_stream_status(upload_id: str = Query(...)):
+    safe_id = "".join(c for c in upload_id if c.isalnum() or c in "-_")
+    session_dir = TEMP_CHUNKS_DIR / f"stream_{safe_id}"
+    part_file = session_dir / "data.part"
+    meta_file = session_dir / "meta.json"
+    if not part_file.exists():
+        return {"exists": False, "received": 0, "total": None}
+    total = None
+    if meta_file.exists():
+        try:
+            total = json.loads(meta_file.read_text(encoding="utf-8")).get("total_size")
+        except Exception:
+            pass
+    return {"exists": True, "received": part_file.stat().st_size, "total": total}
+
+
+@app.post("/api/sync/stream")
+async def stream_upload_file(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_upload_id: str = Header(...),
+    x_filename: str = Header(...),
+    x_total_size: int = Header(...),
+    x_offset: int = Header(0),
+    x_client_device: Optional[str] = Header(None),
+    x_drive: Optional[str] = Header(None),
+    x_folder_name: Optional[str] = Header(None),
+    x_taken_at: Optional[str] = Header(None),
+    x_make_private: Optional[str] = Header(None),
+):
+    """Resumable streaming upload endpoint for iOS URLSession background upload tasks."""
+    _phone_presence["last_seen_epoch"] = time.time()
+    safe_id = "".join(c for c in _decode_header(x_upload_id) if c.isalnum() or c in "-_")
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload ID.")
+
+    orig_name = Path(_decode_header(x_filename)).name.strip()
+    orig_name = "".join(c for c in orig_name if c not in '<>:"/\\|?*').strip() or f"IMG_{int(time.time())}.bin"
+    default_drv = _pick_largest_drive()
+    chosen_drive = _decode_header(x_drive) or str(get_setting("default_upload_drive", default_drv) or default_drv)
+    chosen_folder = _clean_label(x_folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    device_name = _clean_label(x_client_device or chosen_folder, chosen_folder)
+    _phone_presence["device_name"] = device_name
+    make_private = (x_make_private or "").strip() == "1"
+
+    safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
+
+    session_dir = TEMP_CHUNKS_DIR / f"stream_{safe_id}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    part_file = session_dir / "data.part"
+    meta_file = session_dir / "meta.json"
+    meta_file.write_text(
+        json.dumps({"filename": orig_name, "total_size": int(x_total_size)}),
+        encoding="utf-8",
+    )
+
+    mode = "r+b" if (x_offset > 0 and part_file.exists()) else "wb"
+    if mode == "r+b" and part_file.stat().st_size < x_offset:
+        raise HTTPException(status_code=409, detail="Offset mismatch; re-check stream-status.")
+
+    _touch_sync_session(
+        stage="uploading",
+        message=f"Receiving {orig_name} ({_fmt_bytes(x_offset)} / {_fmt_bytes(x_total_size)})",
+        filename=orig_name,
+        file_size=x_total_size,
+        received_bytes=x_offset,
+    )
+
+    written_end = x_offset
+    last_ui_tick = time.time()
+    with open(part_file, mode) as f:
+        if mode == "r+b":
+            f.seek(x_offset)
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            f.write(chunk)
+            written_end += len(chunk)
+            now = time.time()
+            if now - last_ui_tick >= 0.45:
+                last_ui_tick = now
+                _phone_presence["last_seen_epoch"] = now
+                _touch_sync_session(
+                    stage="uploading",
+                    message=f"Receiving {orig_name} ({_fmt_bytes(written_end)} / {_fmt_bytes(x_total_size)})",
+                    filename=orig_name,
+                    file_size=x_total_size,
+                    received_bytes=written_end,
+                )
+
+    actual_size = part_file.stat().st_size
+    if actual_size < x_total_size:
+        _touch_sync_session(
+            stage="uploading",
+            message=f"Buffered {orig_name} ({_fmt_bytes(actual_size)} / {_fmt_bytes(x_total_size)})",
+            filename=orig_name,
+            file_size=x_total_size,
+            received_bytes=actual_size,
+        )
+        return {"received": actual_size, "complete": False, "synced": False, "filename": orig_name}
+
+    target_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+    target_dir.mkdir(parents=True, exist_ok=True)
+    fhash = scanner.compute_file_hash(part_file)
+
+    with db_session() as conn:
+        dup = conn.execute("SELECT id FROM media_items WHERE file_hash = ? LIMIT 1", (fhash,)).fetchone()
+        if not dup:
+            dup = conn.execute("SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1", (fhash,)).fetchone()
+        if not dup:
+            dup = conn.execute(
+                "SELECT id FROM media_items WHERE filename = ? AND file_size = ? LIMIT 1",
+                (orig_name, actual_size),
+            ).fetchone()
+        if dup:
+            conn.execute(
+                "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
+                (orig_name, Path(orig_name).stem, fhash),
+            )
+            shutil.rmtree(session_dir, ignore_errors=True)
+            _touch_sync_session(
+                stage="checking",
+                message=f"Already backed up (skipped {orig_name})",
+                filename=orig_name,
+                file_size=x_total_size,
+                received_bytes=x_total_size,
+                skipped_inc=1,
+            )
+            return {
+                "received": actual_size,
+                "complete": True,
+                "synced": True,
+                "duplicate": True,
+                "filename": orig_name,
+            }
+
+    dest_path = target_dir / orig_name
+    if dest_path.exists():
+        if dest_path.stat().st_size == actual_size:
+            shutil.rmtree(session_dir, ignore_errors=True)
+            return {
+                "received": actual_size,
+                "complete": True,
+                "synced": True,
+                "duplicate": True,
+                "filename": orig_name,
+            }
+        dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+
+    shutil.move(str(part_file), str(dest_path))
+    shutil.rmtree(session_dir, ignore_errors=True)
+
+    res = _finalize_uploaded_file(
+        dest_path, target_dir, safe_folder, device_name, x_taken_at, background_tasks, make_private=make_private
+    )
+    return {
+        "received": actual_size,
+        "complete": True,
+        "synced": True,
+        "duplicate": False,
+        "filename": dest_path.name,
+        "media_id": res.get("media_id"),
+    }
+
+
+@app.post("/api/sync/upload")
+async def upload_media_universal(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_client_device: Optional[str] = Header(None),
+    x_filename: Optional[str] = Header(None),
+    x_taken_at: Optional[str] = Header(None),
+    x_drive: Optional[str] = Header(None),
+    x_folder_name: Optional[str] = Header(None),
+):
+    """Accepts BOTH multipart/form-data and raw binary uploads with header metadata."""
+    try:
+        content_type = (request.headers.get("content-type") or "").lower()
+        default_drv = _pick_largest_drive()
+        drive = _decode_header(x_drive) or None
+        folder_name = _clean_label(x_folder_name, "") if x_folder_name else None
+        device_name = _clean_label(x_client_device or "iPhone 17 Pro Max")
+        taken_at = x_taken_at
+
+        raw_bytes: Optional[bytes] = None
+        orig_name = _decode_header(x_filename)
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            drive = form.get("drive") or drive
+            folder_name = _clean_label(str(form.get("folder_name")), "") if form.get("folder_name") else folder_name
+            if form.get("device_name"):
+                device_name = _clean_label(str(form.get("device_name")), device_name)
+            taken_at = form.get("taken_at") or taken_at
+
+            uploaded_obj = form.get("file")
+            if not uploaded_obj or not hasattr(uploaded_obj, "read"):
+                for _, val in form.items():
+                    if hasattr(val, "read"):
+                        uploaded_obj = val
+                        break
+
+            if not uploaded_obj or not hasattr(uploaded_obj, "read"):
+                raise HTTPException(status_code=400, detail="No file found in upload form.")
+
+            orig_name = orig_name or getattr(uploaded_obj, "filename", "") or ""
+            raw_bytes = await uploaded_obj.read()
+        else:
+            raw_bytes = await request.body()
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Empty upload body.")
+
+        if not orig_name:
+            cd = request.headers.get("content-disposition") or ""
+            m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cd, re.I)
+            if m:
+                orig_name = Path(unquote(m.group(1).strip())).name
+
+        clean_orig = Path(orig_name).name.strip() if orig_name else ""
+        clean_orig = "".join(c for c in clean_orig if c not in '<>:"/\\|?*').strip()
+
+        if not clean_orig:
+            ext = _guess_extension_from_bytes(raw_bytes[:32], content_type)
+            orig_name = f"IMG_{int(time.time())}_{uuid.uuid4().hex[:4]}{ext}"
+        elif "." not in clean_orig:
+            ext = _guess_extension_from_bytes(raw_bytes[:32], content_type)
+            orig_name = f"{clean_orig}{ext}"
+        else:
+            orig_name = clean_orig
+
+        chosen_drive = str(drive or get_setting("default_upload_drive", default_drv) or default_drv)
+        chosen_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+        safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
+
+        target_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        file_hash = _compute_bytes_hash(raw_bytes)
+        with db_session() as conn:
+            dup = conn.execute(
+                "SELECT id FROM media_items WHERE file_hash = ? LIMIT 1",
+                (file_hash,),
+            ).fetchone()
+            if not dup:
+                dup = conn.execute(
+                    "SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1",
+                    (file_hash,),
+                ).fetchone()
+            if not dup:
+                dup = conn.execute(
+                    "SELECT id FROM sync_history WHERE filename = ? AND file_size = ? LIMIT 1",
+                    (orig_name, len(raw_bytes)),
+                ).fetchone()
+            if not dup:
+                dup = conn.execute(
+                    "SELECT id FROM media_items WHERE filename = ? AND file_size = ? LIMIT 1",
+                    (orig_name, len(raw_bytes)),
+                ).fetchone()
+            if dup:
+                conn.execute(
+                    "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
+                    (orig_name, Path(orig_name).stem, file_hash),
+                )
+                _phone_presence["last_seen_epoch"] = time.time()
+                _phone_presence["device_name"] = device_name
+                _touch_sync_session(
+                    stage="checking",
+                    message=f"Already backed up (skipped {orig_name})",
+                    filename=orig_name,
+                    skipped_inc=1,
+                )
+                return {"synced": True, "duplicate": True, "filename": orig_name}
+
+        dest_path = target_dir / orig_name
+        if dest_path.exists():
+            if dest_path.stat().st_size == len(raw_bytes):
+                with db_session() as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
+                        (orig_name, Path(orig_name).stem, file_hash),
+                    )
+                _phone_presence["last_seen_epoch"] = time.time()
+                _phone_presence["device_name"] = device_name
+                _touch_sync_session(
+                    stage="checking",
+                    message=f"Already backed up (skipped {orig_name})",
+                    filename=orig_name,
+                    skipped_inc=1,
+                )
+                return {"synced": True, "duplicate": True, "filename": orig_name}
+            dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+
+        dest_path.write_bytes(raw_bytes)
+        return _finalize_uploaded_file(dest_path, target_dir, safe_folder, device_name, taken_at, background_tasks)
+    except HTTPException as exc:
+        _touch_sync_session(stage="checking", message="Upload error", error=str(exc.detail))
+        raise
+    except Exception as exc:
+        _touch_sync_session(stage="checking", message="Upload error", error=str(exc))
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/sync/chunk/init")
+def init_chunk_upload(
+    filename: str = Form(...),
+    total_chunks: int = Form(...),
+    file_size: int = Form(0),
+    drive: Optional[str] = Form(None),
+    folder_name: Optional[str] = Form(None),
+):
+    _phone_presence["last_seen_epoch"] = time.time()
+    upload_id = uuid.uuid4().hex
+    session_dir = TEMP_CHUNKS_DIR / upload_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    default_drv = _pick_largest_drive()
+    clean_name = Path(filename).name
+    clean_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+    meta = {
+        "filename": clean_name,
+        "total_chunks": total_chunks,
+        "file_size": int(file_size or 0),
+        "received_bytes": 0,
+        "drive": drive or get_setting("default_upload_drive", default_drv),
+        "folder_name": clean_folder,
+    }
+    (session_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    size_label = f" ({_fmt_bytes(file_size)})" if file_size > 0 else ""
+    _touch_sync_session(
+        stage="uploading",
+        message=f"Receiving {clean_name}{size_label}...",
+        filename=clean_name,
+        file_size=file_size,
+        received_bytes=0,
+    )
+    return {"upload_id": upload_id}
+
+
+@app.post("/api/sync/chunk/part")
+async def upload_chunk_part(
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    chunk: UploadFile = File(...),
+):
+    _phone_presence["last_seen_epoch"] = time.time()
+    session_dir = TEMP_CHUNKS_DIR / upload_id
+    if not session_dir.exists():
+        raise HTTPException(status_code=404, detail="Upload session expired.")
+    part_path = session_dir / f"part_{chunk_index:06d}"
+    with open(part_path, "wb") as f:
+        shutil.copyfileobj(chunk.file, f)
+
+    part_size = part_path.stat().st_size
+    meta_file = session_dir / "meta.json"
+    fname = _sync_session["last_filename"] or "video"
+    total_size = _sync_session["current_file_size"]
+    total_chunks = 0
+    received = _sync_session["received_bytes"] + part_size
+
+    if meta_file.exists():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            fname = meta.get("filename", fname)
+            total_size = int(meta.get("file_size") or 0)
+            total_chunks = int(meta.get("total_chunks") or 0)
+            received = int(meta.get("received_bytes") or 0) + part_size
+            meta["received_bytes"] = received
+            meta_file.write_text(json.dumps(meta), encoding="utf-8")
+        except Exception:
+            pass
+
+    size_info = f"{_fmt_bytes(received)} / {_fmt_bytes(total_size)}" if total_size > 0 else _fmt_bytes(received)
+    chunk_info = f"{chunk_index + 1}/{total_chunks}" if total_chunks > 0 else f"{chunk_index + 1}"
+    _touch_sync_session(
+        stage="uploading",
+        message=f"Receiving {fname} ({size_info}) • chunk {chunk_info}",
+        filename=fname,
+        file_size=total_size,
+        received_bytes=received,
+    )
+    return {"received": chunk_index}
+
+
+@app.post("/api/sync/chunk/complete")
+def complete_chunk_upload(
+    background_tasks: BackgroundTasks,
+    upload_id: str = Form(...),
+    device_name: str = Form("iPhone 17 Pro Max"),
+    taken_at: Optional[str] = Form(None),
+):
+    session_dir = TEMP_CHUNKS_DIR / upload_id
+    meta_file = session_dir / "meta.json"
+    if not meta_file.exists():
+        raise HTTPException(status_code=404, detail="Upload session not found.")
+
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    safe_folder = "".join(c for c in _clean_label(meta["folder_name"]) if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
+    target_dir = Path(meta["drive"]) / "LuminaVaultBackups" / safe_folder
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    dest_path = target_dir / meta["filename"]
+    if dest_path.exists():
+        dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+
+    try:
+        with open(dest_path, "wb") as out:
+            for idx in range(int(meta["total_chunks"])):
+                part = session_dir / f"part_{idx:06d}"
+                if not part.exists():
+                    raise HTTPException(status_code=400, detail=f"Missing chunk {idx}")
+                with open(part, "rb") as src:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        shutil.rmtree(session_dir, ignore_errors=True)
+        raise
+
+    shutil.rmtree(session_dir, ignore_errors=True)
+
+    fhash = scanner.compute_file_hash(dest_path)
+    clean_dev = _clean_label(device_name)
+    with db_session() as conn:
+        dup = conn.execute(
+            "SELECT id FROM media_items WHERE file_hash = ? LIMIT 1", (fhash,)
+        ).fetchone()
+        if not dup:
+            dup = conn.execute(
+                "SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1", (fhash,)
+            ).fetchone()
+        if dup:
+            conn.execute(
+                "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
+                (meta["filename"], Path(meta["filename"]).stem, fhash),
+            )
+            dest_path.unlink(missing_ok=True)
+            _phone_presence["last_seen_epoch"] = time.time()
+            _phone_presence["device_name"] = clean_dev
+            _touch_sync_session(
+                stage="checking",
+                message=f"Already backed up (skipped {meta['filename']})",
+                filename=meta["filename"],
+                skipped_inc=1,
+            )
+            return {"synced": True, "duplicate": True, "filename": meta["filename"]}
+
+    return _finalize_uploaded_file(dest_path, target_dir, safe_folder, clean_dev, taken_at, background_tasks)
+
+
+@app.get("/api/sync/stats")
+def sync_stats():
+    with db_session() as conn:
+        total_synced = conn.execute("SELECT COUNT(*) FROM sync_history").fetchone()[0]
+        by_device = conn.execute(
+            "SELECT device_name, COUNT(*) as count, MAX(synced_at) as last_sync FROM sync_history GROUP BY device_name"
+        ).fetchall()
+        recent = conn.execute("SELECT * FROM sync_history ORDER BY id DESC LIMIT 20").fetchall()
+    return {
+        "total_synced": total_synced,
+        "by_device": rows_to_dicts(by_device),
+        "recent": rows_to_dicts(recent),
+    }
+
+
+# ---------------- Web Push Notifications ----------------
+@app.get("/api/push/vapid-key")
+def get_vapid_public_key():
+    return {"public_key": push_service.ensure_vapid_keys()}
+
+
+@app.post("/api/push/subscribe")
+def subscribe_push(req: PushSubReq):
+    _phone_presence["last_seen_epoch"] = time.time()
+    _phone_presence["device_name"] = _clean_label(req.device_name)
+    push_service.save_subscription(req.endpoint, req.p256dh, req.auth, _phone_presence["device_name"])
+    return {"subscribed": True}
+
+
+@app.post("/api/push/test")
+def send_test_push():
+    return push_service.send_push_to_all(
+        title="LuminaVault Sync Ready",
+        body="Your Windows PC is connected over Tailscale and ready for backup.",
+        url="/",
+    )
+
+
+# ---------------- Serve Built PC Web UI ----------------
+if (STATIC_DIR / "index.html").exists():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="ui_assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        candidate = STATIC_DIR / full_path
+        if full_path and candidate.exists() and candidate.is_file():
+            return FileResponse(str(candidate))
+        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+

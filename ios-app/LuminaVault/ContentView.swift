@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var config = AppConfig.shared
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var selectedTab = 0
     @State private var pcOnline = false
@@ -13,78 +14,108 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var didAutoSyncThisSession = false
 
+    private var shouldShowPrivacyShield: Bool {
+        scenePhase != .active && (vaultToken != nil || selectedTab == 4)
+    }
+
     var body: some View {
-        TabView(selection: $selectedTab) {
-            SyncView(
-                pcOnline: pcOnline,
-                health: health,
-                onRefreshHealth: {
-                    Task { await pollHealth() }
-                },
-                onOpenQR: { showQRScanner = true },
-                onOpenSettings: { showSettings = true }
-            )
-            .tabItem {
-                Label("Sync", systemImage: "icloud.and.arrow.up.fill")
-            }
-            .tag(0)
-
-            LibraryView(
-                pcOnline: pcOnline,
-                externalSearchQuery: $externalSearchQuery
-            )
-            .tabItem {
-                Label("Library", systemImage: "photo.on.rectangle.angled")
-            }
-            .tag(1)
-
-            PeopleView(pcOnline: pcOnline) { smartQuery in
-                externalSearchQuery = smartQuery
-                selectedTab = 1
-            }
-            .tabItem {
-                Label("People", systemImage: "person.2.fill")
-            }
-            .tag(2)
-
-            WatchView(pcOnline: pcOnline)
+        ZStack {
+            TabView(selection: $selectedTab) {
+                SyncView(
+                    pcOnline: pcOnline,
+                    health: health,
+                    onRefreshHealth: {
+                        Task { await pollHealth() }
+                    },
+                    onOpenQR: { showQRScanner = true },
+                    onOpenSettings: { showSettings = true }
+                )
                 .tabItem {
-                    Label("Watch", systemImage: "film.stack.fill")
+                    Label("Sync", systemImage: "icloud.and.arrow.up.fill")
                 }
-                .tag(3)
+                .tag(0)
 
-            VaultView(pcOnline: pcOnline, vaultToken: $vaultToken)
+                LibraryView(
+                    pcOnline: pcOnline,
+                    externalSearchQuery: $externalSearchQuery
+                )
                 .tabItem {
-                    Label("Vault", systemImage: "lock.shield.fill")
+                    Label("Library", systemImage: "photo.on.rectangle.angled")
                 }
-                .tag(4)
-        }
-        .tint(Color.lvIndigo)
-        .preferredColorScheme(config.appearance.colorScheme)
-        .fullScreenCover(isPresented: $showQRScanner) {
-            QRScannerView {
-                Task {
-                    await pollHealth()
-                    if config.autoSyncOnOpen {
-                        await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
+                .tag(1)
+
+                PeopleView(pcOnline: pcOnline) { smartQuery in
+                    externalSearchQuery = smartQuery
+                    selectedTab = 1
+                }
+                .tabItem {
+                    Label("People", systemImage: "person.2.fill")
+                }
+                .tag(2)
+
+                WatchView(pcOnline: pcOnline)
+                    .tabItem {
+                        Label("Watch", systemImage: "film.stack.fill")
+                    }
+                    .tag(3)
+
+                VaultView(pcOnline: pcOnline, vaultToken: $vaultToken)
+                    .tabItem {
+                        Label("Vault", systemImage: "lock.shield.fill")
+                    }
+                    .tag(4)
+            }
+            .tint(Color.lvIndigo)
+            .preferredColorScheme(config.appearance.colorScheme)
+            .fullScreenCover(isPresented: $showQRScanner) {
+                QRScannerView {
+                    Task {
+                        await pollHealth()
+                        if config.autoSyncOnOpen {
+                            await PhotoSyncManager.shared.scanLibraryAndDiff(autoStartSync: true)
+                        }
                     }
                 }
             }
-        }
-        .sheet(isPresented: $showSettings) {
-            SettingsView(
-                onOpenQR: { showQRScanner = true },
-                onSaved: {
-                    Task { await pollHealth() }
+            .sheet(isPresented: $showSettings) {
+                SettingsView(
+                    onOpenQR: { showQRScanner = true },
+                    onSaved: {
+                        Task { await pollHealth() }
+                    }
+                )
+            }
+            .task {
+                while !Task.isCancelled {
+                    await pollHealth()
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
                 }
-            )
-        }
-        .task {
-            while !Task.isCancelled {
-                await pollHealth()
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
+            }
+
+            if shouldShowPrivacyShield {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                    Color.lvBg.opacity(0.65)
+                        .ignoresSafeArea()
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 52))
+                            .foregroundStyle(Color.lvIndigo)
+                        Text("LuminaVault")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(Color.lvText)
+                        Text("Private Vault Protected")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                }
+                .transition(.opacity)
+                .zIndex(999)
             }
         }
+        .animation(.easeInOut(duration: 0.18), value: shouldShowPrivacyShield)
     }
 
     private func pollHealth() async {
@@ -97,6 +128,12 @@ struct ContentView: View {
             let wasOffline = !pcOnline
             self.health = h
             self.pcOnline = true
+
+            if wasOffline {
+                Task {
+                    await OfflineManager.shared.syncPendingProgress()
+                }
+            }
 
             if (wasOffline || !didAutoSyncThisSession) && config.autoSyncOnOpen {
                 didAutoSyncThisSession = true

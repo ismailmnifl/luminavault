@@ -242,6 +242,11 @@ final class APIClient: @unchecked Sendable {
         return try await request("/api/sync/check", method: "POST", body: payload, timeout: 25)
     }
 
+    func verifyBackedUp(items: [SyncCheckItem]) async throws -> VerifyBackedUpResponse {
+        let payload = try JSONEncoder().encode(["items": items])
+        return try await request("/api/sync/verify-backed-up", method: "POST", body: payload, timeout: 45)
+    }
+
     /// How many bytes of an interrupted upload the PC already holds (for resuming).
     func streamStatus(uploadId: String) async throws -> StreamStatusResponse {
         let enc = HeaderCoding.encode(uploadId)
@@ -255,7 +260,8 @@ final class APIClient: @unchecked Sendable {
         filename: String,
         totalSize: Int64,
         offset: Int64,
-        takenAt: String?
+        takenAt: String?,
+        makePrivate: Bool = false
     ) throws -> URLRequest {
         let base = try baseURL()
         guard let url = URL(string: "\(base)/api/sync/stream") else {
@@ -282,10 +288,13 @@ final class APIClient: @unchecked Sendable {
         if let takenAt = takenAt, !takenAt.isEmpty {
             req.setValue(takenAt, forHTTPHeaderField: "X-Taken-At")
         }
+        if makePrivate {
+            req.setValue("1", forHTTPHeaderField: "X-Make-Private")
+        }
         return req
     }
 
-    // MARK: - Media Library
+    // MARK: - Media Library, Memories, Places & Duplicates
     func listSources() async throws -> SourcesResponse {
         let res: SourcesResponse = try await request("/api/sources")
         // Safety net: merge any "iPhone+17+Pro+Max" style duplicates
@@ -299,6 +308,18 @@ final class APIClient: @unchecked Sendable {
         let list = order.map { SourceFolder(sourceLabel: $0, count: merged[$0] ?? 0) }
             .sorted { $0.count > $1.count }
         return SourcesResponse(sources: list)
+    }
+
+    func listMemories(limit: Int = 30) async throws -> MemoriesResponse {
+        try await request("/api/memories?limit=\(limit)")
+    }
+
+    func listPlaces(limit: Int = 500) async throws -> PlacesResponse {
+        try await request("/api/places?limit=\(limit)")
+    }
+
+    func listDuplicates() async throws -> DuplicatesResponse {
+        try await request("/api/media/duplicates", timeout: 45)
     }
 
     func listMedia(
@@ -354,6 +375,11 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/people/\(id)", method: "PATCH", body: data)
     }
 
+    func mergePeople(sourceId: Int, targetId: Int) async throws {
+        let data = try JSONEncoder().encode(["source_id": sourceId, "target_id": targetId])
+        try await requestVoid("/api/people/merge", method: "POST", body: data)
+    }
+
     func deletePersonMedia(id: Int, deleteFromDisk: Bool) async throws {
         try await requestVoid(
             "/api/people/\(id)/delete-media?delete_from_disk=\(deleteFromDisk ? "true" : "false")",
@@ -390,6 +416,35 @@ final class APIClient: @unchecked Sendable {
     /// Asks the PC to convert a movie into iPhone-friendly HLS and returns the playlist URL.
     func startHLS(movieId: Int, startAt: Double) async throws -> HLSStartResponse {
         try await request("/api/movies/\(movieId)/hls?t=\(Int(max(0, startAt)))", method: "POST", timeout: 90)
+    }
+
+    /// Stops an active FFmpeg HLS transcode session on the PC immediately.
+    func stopHLS(playlistUrl: String) async {
+        let cleanPath = URL(string: playlistUrl)?.path ?? playlistUrl
+        let parts = cleanPath.split(separator: "/").map(String.init)
+        guard let hlsIdx = parts.firstIndex(of: "hls"), hlsIdx + 1 < parts.count else { return }
+        let sessionId = parts[hlsIdx + 1]
+        guard !sessionId.isEmpty else { return }
+        try? await requestVoid("/api/hls/\(sessionId)", method: "DELETE")
+    }
+
+    /// Fetches WebVTT subtitle text for a movie/episode.
+    func fetchSubtitles(pathOrURL: String) async -> String? {
+        guard let url = fullURL(for: pathOrURL) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15
+        for (k, v) in authHeaders(contentType: nil) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        do {
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+        } catch {
+            return nil
+        }
     }
 
     // MARK: - Private Vault
@@ -508,8 +563,6 @@ final class ImageMemoryCache {
 
 // MARK: - Layout-safe authenticated image
 /// Always fills exactly the frame it is given and clips anything that sticks out.
-/// (The old version could grow bigger than its cell, which made People / Vault
-/// pictures overlap each other.)
 struct AuthAsyncImage: View {
     let pathOrURL: String?
     var vaultToken: String? = nil

@@ -1,6 +1,16 @@
 import SwiftUI
 import AVKit
+import AVFoundation
 import Photos
+import UIKit
+import MapKit
+
+private struct DateMediaSection: Identifiable {
+    let id: String
+    let title: String
+    let shortLabel: String
+    let items: [MediaItem]
+}
 
 struct LibraryView: View {
     let pcOnline: Bool
@@ -10,6 +20,9 @@ struct LibraryView: View {
     @State private var items: [MediaItem] = []
     @State private var total = 0
     @State private var sources: [SourceFolder] = []
+    @State private var memories: [MediaItem] = []
+    @State private var memoriesDateLabel = ""
+
     @State private var selectedSource = "All"
     @State private var mediaType = "all"
     @State private var searchText = ""
@@ -25,7 +38,20 @@ struct LibraryView: View {
     @State private var showDeleteConfirm = false
 
     @State private var lightboxItem: MediaItem? = nil
+    @State private var memoriesLightboxItem: MediaItem? = nil
+    @State private var showPlacesMap = false
+    @State private var showDuplicatesCleaner = false
+    @State private var scrubbingSectionTitle: String? = nil
     @FocusState private var searchFocused: Bool
+
+    private var useTimelineGrouping: Bool {
+        (config.librarySort == .newest || config.librarySort == .oldest)
+            && !(semanticMode && !searchText.trimmingCharacters(in: .whitespaces).isEmpty)
+    }
+
+    private var groupedSections: [DateMediaSection] {
+        Self.buildDateSections(from: items)
+    }
 
     var body: some View {
         NavigationStack {
@@ -41,6 +67,28 @@ struct LibraryView: View {
             .navigationTitle("PC Library")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if pcOnline {
+                    ToolbarItem(placement: .topBarLeading) {
+                        HStack(spacing: 12) {
+                            Button {
+                                searchFocused = false
+                                showPlacesMap = true
+                            } label: {
+                                Image(systemName: "map.fill")
+                                    .foregroundStyle(Color.lvIndigo)
+                            }
+
+                            Button {
+                                searchFocused = false
+                                showDuplicatesCleaner = true
+                            } label: {
+                                Image(systemName: "square.on.square.dashed")
+                                    .foregroundStyle(Color.lvAmber)
+                            }
+                        }
+                    }
+                }
+
                 ToolbarItem(placement: .topBarTrailing) {
                     HStack(spacing: 12) {
                         Button {
@@ -89,6 +137,24 @@ struct LibraryView: View {
                     }
                 )
             }
+            .fullScreenCover(item: $memoriesLightboxItem) { item in
+                MediaLightboxView(
+                    items: memories,
+                    initialItem: item,
+                    onDeleted: { deletedId in
+                        memories.removeAll { $0.id == deletedId }
+                        items.removeAll { $0.id == deletedId }
+                    }
+                )
+            }
+            .sheet(isPresented: $showPlacesMap) {
+                PlacesMapSheet()
+            }
+            .sheet(isPresented: $showDuplicatesCleaner) {
+                DuplicatesCleanerSheet {
+                    Task { await loadPage(reset: true) }
+                }
+            }
             .task {
                 if !externalSearchQuery.isEmpty {
                     searchText = externalSearchQuery
@@ -96,6 +162,7 @@ struct LibraryView: View {
                     externalSearchQuery = ""
                 }
                 await loadSources()
+                await loadMemories()
                 await loadPage(reset: true)
             }
             .onChange(of: externalSearchQuery) { _, newVal in
@@ -289,49 +356,205 @@ struct LibraryView: View {
         .padding(.bottom, 8)
     }
 
-    private var mediaGrid: some View {
-        ScrollView {
-            if isLoading && items.isEmpty {
-                ProgressView("Loading library...")
-                    .padding(.top, 60)
-            } else if items.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.system(size: 36))
-                        .foregroundStyle(Color.lvMuted)
-                    Text("No photos or videos found")
-                        .font(.subheadline)
-                        .foregroundStyle(Color.lvMuted)
-                }
-                .padding(.top, 80)
-            } else {
-                let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
-                LazyVGrid(columns: cols, spacing: 3) {
-                    ForEach(items) { item in
-                        gridCell(item)
-                            .onAppear {
-                                if item.id == items.last?.id, hasMore, !isLoadingMore {
-                                    Task { await loadPage(reset: false) }
-                                }
+    private var memoriesCarousel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles.rectangle.stack.fill")
+                    .foregroundStyle(Color.lvIndigo)
+                Text("ON THIS DAY • \(memoriesDateLabel.uppercased())")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.lvIndigo)
+            }
+            .padding(.horizontal, 14)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(memories) { item in
+                        ZStack(alignment: .bottomLeading) {
+                            Rectangle()
+                                .fill(Color.lvSurface)
+                                .frame(width: 112, height: 140)
+                                .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                                .clipped()
+
+                            LinearGradient(
+                                colors: [.clear, .black.opacity(0.7)],
+                                startPoint: .center,
+                                endPoint: .bottom
+                            )
+
+                            if let taken = item.takenAt, taken.count >= 4 {
+                                Text(String(taken.prefix(4)))
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(8)
                             }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .onTapGesture {
+                            memoriesLightboxItem = item
+                        }
                     }
                 }
-                .padding(.horizontal, 2)
+                .padding(.horizontal, 14)
+            }
+        }
+        .padding(.bottom, 10)
+    }
 
-                if isLoadingMore {
-                    ProgressView()
-                        .padding(.vertical, 20)
+    private var mediaGrid: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .trailing) {
+                ScrollView {
+                    if !memories.isEmpty && searchText.isEmpty && selectedSource == "All" {
+                        memoriesCarousel
+                    }
+
+                    if isLoading && items.isEmpty {
+                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
+                        LazyVGrid(columns: cols, spacing: 3) {
+                            ForEach(0..<18, id: \.self) { _ in
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .opacity(0.75)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                    } else if items.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.system(size: 36))
+                                .foregroundStyle(Color.lvMuted)
+                            Text("No photos or videos found")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                        .padding(.top, 80)
+                    } else if useTimelineGrouping {
+                        let sections = groupedSections
+                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
+                        LazyVGrid(columns: cols, spacing: 3, pinnedViews: [.sectionHeaders]) {
+                            ForEach(sections) { section in
+                                Section {
+                                    ForEach(section.items) { item in
+                                        gridCell(item)
+                                            .onAppear {
+                                                if item.id == items.last?.id, hasMore, !isLoadingMore {
+                                                    Task { await loadPage(reset: false) }
+                                                }
+                                            }
+                                    }
+                                } header: {
+                                    HStack {
+                                        Text(section.title)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(Color.lvText)
+                                        Spacer()
+                                        Text("\(section.items.count)")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Color.lvMuted)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(.ultraThinMaterial)
+                                    .id(section.id)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 2)
+
+                        if isLoadingMore {
+                            ProgressView()
+                                .padding(.vertical, 20)
+                        }
+                    } else {
+                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
+                        LazyVGrid(columns: cols, spacing: 3) {
+                            ForEach(items) { item in
+                                gridCell(item)
+                                    .onAppear {
+                                        if item.id == items.last?.id, hasMore, !isLoadingMore {
+                                            Task { await loadPage(reset: false) }
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 2)
+
+                        if isLoadingMore {
+                            ProgressView()
+                                .padding(.vertical, 20)
+                        }
+                    }
+                }
+                .scrollDismissesKeyboard(.immediately)
+                .onTapGesture {
+                    if searchFocused { searchFocused = false }
+                }
+                .refreshable {
+                    await loadSources()
+                    await loadMemories()
+                    await loadPage(reset: true)
+                }
+
+                // Fast-Scroll Right-Edge Timeline Scrubber
+                if useTimelineGrouping && groupedSections.count >= 3 {
+                    timelineScrubber(sections: groupedSections, proxy: proxy)
+                }
+
+                if let activeTitle = scrubbingSectionTitle {
+                    Text(activeTitle)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.lvIndigo)
+                        .clipShape(Capsule())
+                        .shadow(radius: 6)
+                        .padding(.trailing, 34)
+                        .allowsHitTesting(false)
                 }
             }
         }
-        .scrollDismissesKeyboard(.immediately)
-        .onTapGesture {
-            if searchFocused { searchFocused = false }
+    }
+
+    private func timelineScrubber(sections: [DateMediaSection], proxy: ScrollViewProxy) -> some View {
+        GeometryReader { geo in
+            VStack(spacing: 3) {
+                ForEach(sections) { sec in
+                    Circle()
+                        .fill(scrubbingSectionTitle == sec.title ? Color.lvIndigo : Color.lvMuted.opacity(0.45))
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 6)
+            .background(.ultraThinMaterial)
+            .clipShape(Capsule())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
+            .padding(.trailing, 4)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let height = max(1, geo.size.height)
+                        let fraction = min(1, max(0, value.location.y / height))
+                        let idx = min(sections.count - 1, max(0, Int(fraction * CGFloat(sections.count))))
+                        let target = sections[idx]
+                        if scrubbingSectionTitle != target.title {
+                            scrubbingSectionTitle = target.title
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            proxy.scrollTo(target.id, anchor: .top)
+                        }
+                    }
+                    .onEnded { _ in
+                        scrubbingSectionTitle = nil
+                    }
+            )
         }
-        .refreshable {
-            await loadSources()
-            await loadPage(reset: true)
-        }
+        .frame(width: 28)
+        .padding(.vertical, 36)
     }
 
     private func gridCell(_ item: MediaItem) -> some View {
@@ -401,6 +624,13 @@ struct LibraryView: View {
         }
     }
 
+    private func loadMemories() async {
+        if let res = try? await APIClient.shared.listMemories(limit: 25) {
+            memories = res.items
+            memoriesDateLabel = res.dateLabel ?? "Today"
+        }
+    }
+
     private func loadPage(reset: Bool) async {
         if reset {
             isLoading = true
@@ -457,6 +687,309 @@ struct LibraryView: View {
         items.removeAll { selectedIds.contains($0.id) }
         selectedIds.removeAll()
         selectMode = false
+    }
+
+    // MARK: - Date Timeline Grouping
+    private static let monthYearFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MMMM yyyy"
+        return df
+    }()
+
+    private static let shortMonthFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "MMM yy"
+        return df
+    }()
+
+    private static let isoParsers: [DateFormatter] = {
+        let formats = [
+            "yyyy-MM-dd'T'HH:mm:ss.SSSSSS",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd"
+        ]
+        return formats.map { fmt in
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.dateFormat = fmt
+            return df
+        }
+    }()
+
+    private static func parseDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let trimmed = raw.replacingOccurrences(of: "Z", with: "")
+        for df in isoParsers {
+            if let d = df.date(from: String(trimmed.prefix(26))) {
+                return d
+            }
+        }
+        return ISO8601DateFormatter().date(from: raw)
+    }
+
+    private static func buildDateSections(from items: [MediaItem]) -> [DateMediaSection] {
+        let cal = Calendar.current
+        var sections: [DateMediaSection] = []
+        var sectionIndexByKey: [String: Int] = [:]
+
+        for item in items {
+            let key: String
+            let title: String
+            let shortLabel: String
+
+            if let date = parseDate(item.takenAt) {
+                if cal.isDateInToday(date) {
+                    key = "today"
+                    title = "Today"
+                    shortLabel = "Today"
+                } else if cal.isDateInYesterday(date) {
+                    key = "yesterday"
+                    title = "Yesterday"
+                    shortLabel = "Yest"
+                } else {
+                    let comps = cal.dateComponents([.year, .month], from: date)
+                    key = "\(comps.year ?? 0)-\(comps.month ?? 0)"
+                    title = monthYearFormatter.string(from: date)
+                    shortLabel = shortMonthFormatter.string(from: date)
+                }
+            } else {
+                key = "undated"
+                title = "Undated"
+                shortLabel = "—"
+            }
+
+            if let idx = sectionIndexByKey[key] {
+                let existing = sections[idx]
+                sections[idx] = DateMediaSection(
+                    id: existing.id,
+                    title: existing.title,
+                    shortLabel: existing.shortLabel,
+                    items: existing.items + [item]
+                )
+            } else {
+                sectionIndexByKey[key] = sections.count
+                sections.append(DateMediaSection(id: key, title: title, shortLabel: shortLabel, items: [item]))
+            }
+        }
+        return sections
+    }
+}
+
+// MARK: - Places Interactive Map Sheet
+struct PlacesMapSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var placeItems: [MediaItem] = []
+    @State private var isLoading = true
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var selectedItem: MediaItem? = nil
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                if isLoading {
+                    ProgressView("Loading GPS locations...")
+                } else if placeItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "map")
+                            .font(.system(size: 42))
+                            .foregroundStyle(Color.lvMuted)
+                        Text("No GPS-tagged photos found")
+                            .font(.headline)
+                            .foregroundStyle(Color.lvText)
+                        Text("Photos with location EXIF data will appear on this map.")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    .padding()
+                } else {
+                    Map(position: $cameraPosition) {
+                        ForEach(placeItems) { item in
+                            if let lat = item.latitude, let lon = item.longitude {
+                                Annotation(item.filename, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)) {
+                                    Button {
+                                        selectedItem = item
+                                    } label: {
+                                        AuthAsyncImage(pathOrURL: item.thumbUrl)
+                                            .frame(width: 44, height: 44)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.white, lineWidth: 2))
+                                            .shadow(radius: 4)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .mapStyle(.standard(elevation: .realistic))
+                }
+            }
+            .navigationTitle("Places (\(placeItems.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .fullScreenCover(item: $selectedItem) { item in
+                MediaLightboxView(items: placeItems, initialItem: item) { deletedId in
+                    placeItems.removeAll { $0.id == deletedId }
+                }
+            }
+            .task {
+                isLoading = true
+                if let res = try? await APIClient.shared.listPlaces(limit: 500) {
+                    placeItems = res.items
+                }
+                isLoading = false
+            }
+        }
+    }
+}
+
+// MARK: - iOS Duplicates Cleaner Sheet
+struct DuplicatesCleanerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onChanged: () -> Void
+
+    @State private var groups: [DuplicateGroup] = []
+    @State private var totalReclaimable: Int64 = 0
+    @State private var isLoading = true
+    @State private var isDeleting = false
+    @State private var showConfirmAll = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if isLoading {
+                    Spacer()
+                    ProgressView("Scanning for SHA-256 duplicates...")
+                    Spacer()
+                } else if groups.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 42))
+                            .foregroundStyle(Color.lvEmerald)
+                        Text("No exact duplicates found!")
+                            .font(.headline)
+                            .foregroundStyle(Color.lvText)
+                    }
+                    Spacer()
+                } else {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(groups.count) Duplicate Group(s)")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(Color.lvText)
+                            Text("\(ByteFormat.string(totalReclaimable)) reclaimable on PC disk")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvAmber)
+                        }
+                        Spacer()
+                        Button("Clean All") {
+                            showConfirmAll = true
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.lvRose)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                        .disabled(isDeleting)
+                    }
+                    .padding(.horizontal, 16)
+
+                    List {
+                        ForEach(groups) { grp in
+                            HStack(spacing: 12) {
+                                AuthAsyncImage(pathOrURL: grp.items.first?.thumbUrl)
+                                    .frame(width: 50, height: 50)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(grp.items.first?.filename ?? "File") (\(grp.count) copies)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                        .lineLimit(1)
+                                    Text("Save \(ByteFormat.string(grp.reclaimableBytes))")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvAmber)
+                                }
+
+                                Spacer()
+
+                                Button("Keep 1") {
+                                    Task { await deleteGroupCopies(grp) }
+                                }
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.lvRose.opacity(0.16))
+                                .foregroundStyle(Color.lvRose)
+                                .clipShape(Capsule())
+                                .disabled(isDeleting)
+                            }
+                            .listRowBackground(Color.lvCard)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Duplicates Cleaner")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .confirmationDialog(
+                "Delete all duplicate copies from PC disk (keeps 1 original of each)?",
+                isPresented: $showConfirmAll,
+                titleVisibility: .visible
+            ) {
+                Button("Delete All Duplicates (\(ByteFormat.string(totalReclaimable)))", role: .destructive) {
+                    Task { await deleteAllCopies() }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .task {
+                await loadDuplicates()
+            }
+        }
+    }
+
+    private func loadDuplicates() async {
+        isLoading = true
+        if let res = try? await APIClient.shared.listDuplicates() {
+            groups = res.groups
+            totalReclaimable = res.totalReclaimableBytes
+        }
+        isLoading = false
+    }
+
+    private func deleteGroupCopies(_ group: DuplicateGroup) async {
+        let ids = Array(group.items.dropFirst().map { $0.id })
+        guard !ids.isEmpty else { return }
+        isDeleting = true
+        try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: true)
+        isDeleting = false
+        onChanged()
+        await loadDuplicates()
+    }
+
+    private func deleteAllCopies() async {
+        let ids = groups.flatMap { $0.items.dropFirst().map { $0.id } }
+        guard !ids.isEmpty else { return }
+        isDeleting = true
+        try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: true)
+        isDeleting = false
+        onChanged()
+        await loadDuplicates()
     }
 }
 
@@ -670,32 +1203,36 @@ struct MediaLightboxView: View {
 
     @ViewBuilder
     private func lightboxPage(_ item: MediaItem) -> some View {
+        let isCurrent = item.id == currentId
         if item.mediaType == "video" {
             AuthenticatedVideoView(
                 pathOrURL: item.fileUrl ?? "",
                 hlsInitPath: vaultToken != nil ? "/api/vault/hls/\(item.id)" : "/api/media/\(item.id)/hls",
-                useHLS: item.id == currentItem.id && useHLS,
+                useHLS: isCurrent && useHLS,
+                isCurrent: isCurrent,
                 vaultToken: vaultToken
             )
             .padding(.vertical, 64)
-        } else if playingLive, item.id == currentItem.id, let livePath = item.liveVideoUrl {
+        } else if playingLive, isCurrent, let livePath = item.liveVideoUrl {
             AuthenticatedVideoView(
                 pathOrURL: livePath,
                 hlsInitPath: nil,
                 useHLS: false,
+                isCurrent: isCurrent,
                 vaultToken: vaultToken
             )
             .padding(.vertical, 64)
         } else {
             let sep = (item.fileUrl ?? "").contains("?") ? "&" : "?"
-            AuthAsyncImage(pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1", vaultToken: vaultToken, contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onLongPressGesture(minimumDuration: 0.25) {
-                    if item.hasLiveVideo == true {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        playingLive = true
-                    }
-                }
+            ZoomableAuthImage(
+                pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1",
+                vaultToken: vaultToken,
+                onLongPress: item.hasLiveVideo == true ? {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    playingLive = true
+                } : nil
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -750,14 +1287,174 @@ struct MediaLightboxView: View {
     }
 }
 
+// MARK: - Pinch-to-Zoom & Double-Tap Image Viewer (UIScrollView)
+struct ZoomableAuthImage: View {
+    let pathOrURL: String
+    var vaultToken: String? = nil
+    var onLongPress: (() -> Void)? = nil
+
+    @State private var image: UIImage? = nil
+    @State private var failed = false
+
+    init(pathOrURL: String, vaultToken: String? = nil, onLongPress: (() -> Void)? = nil) {
+        self.pathOrURL = pathOrURL
+        self.vaultToken = vaultToken
+        self.onLongPress = onLongPress
+        _image = State(initialValue: ImageMemoryCache.shared.get(forKey: pathOrURL, isPrivate: vaultToken != nil))
+    }
+
+    var body: some View {
+        ZStack {
+            if let image {
+                ZoomableUIImageView(image: image, onLongPress: onLongPress)
+            } else if failed {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.lvMuted)
+                    Text("Could not load photo")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                }
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
+        }
+        .task(id: pathOrURL) {
+            guard !pathOrURL.isEmpty else { return }
+            failed = false
+            if let loaded = await APIClient.shared.loadImage(pathOrURL: pathOrURL, vaultToken: vaultToken) {
+                image = loaded
+            } else if image == nil {
+                failed = true
+            }
+        }
+    }
+}
+
+private struct ZoomableUIImageView: UIViewRepresentable {
+    let image: UIImage
+    var onLongPress: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onLongPress: onLongPress)
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let scrollView = UIScrollView()
+        scrollView.delegate = context.coordinator
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 5.0
+        scrollView.bouncesZoom = true
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.backgroundColor = .clear
+
+        let imageView = UIImageView(image: image)
+        imageView.contentMode = .scaleAspectFit
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(imageView)
+
+        NSLayoutConstraint.activate([
+            imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
+            imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+        ])
+
+        context.coordinator.imageView = imageView
+        context.coordinator.scrollView = scrollView
+
+        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        if onLongPress != nil {
+            let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+            longPress.minimumPressDuration = 0.28
+            scrollView.addGestureRecognizer(longPress)
+        }
+
+        return scrollView
+    }
+
+    func updateUIView(_ uiView: UIScrollView, context: Context) {
+        if context.coordinator.imageView?.image !== image {
+            context.coordinator.imageView?.image = image
+            uiView.setZoomScale(1.0, animated: false)
+        }
+        context.coordinator.onLongPress = onLongPress
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        weak var imageView: UIImageView?
+        weak var scrollView: UIScrollView?
+        var onLongPress: (() -> Void)?
+
+        init(onLongPress: (() -> Void)?) {
+            self.onLongPress = onLongPress
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            imageView
+        }
+
+        @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+            guard let scrollView else { return }
+            if scrollView.zoomScale > 1.05 {
+                scrollView.setZoomScale(1.0, animated: true)
+            } else {
+                let point = gesture.location(in: imageView)
+                let size = scrollView.bounds.size
+                let scale: CGFloat = 2.6
+                let w = size.width / scale
+                let h = size.height / scale
+                let rect = CGRect(x: point.x - w / 2, y: point.y - h / 2, width: w, height: h)
+                scrollView.zoom(to: rect, animated: true)
+            }
+        }
+
+        @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+            if gesture.state == .began {
+                onLongPress?()
+            }
+        }
+    }
+}
+
+// MARK: - Native AVPlayerViewController Wrapper
+struct NativeAVPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.showsPlaybackControls = true
+        vc.allowsPictureInPicturePlayback = true
+        vc.canStartPictureInPictureAutomaticallyFromInline = true
+        return vc
+    }
+
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        if vc.player !== player {
+            vc.player = player
+        }
+    }
+}
+
 // MARK: - Authenticated AVPlayer Wrapper (Direct Range + HLS Transcode)
 struct AuthenticatedVideoView: View {
     let pathOrURL: String
     var hlsInitPath: String? = nil
     var useHLS: Bool = false
+    var isCurrent: Bool = true
     var vaultToken: String? = nil
 
     @State private var player: AVPlayer? = nil
+    @State private var activeHLSPlaylist: String? = nil
     @State private var errorMsg: String? = nil
 
     var body: some View {
@@ -774,48 +1471,85 @@ struct AuthenticatedVideoView: View {
                         .padding(.horizontal, 28)
                 }
             } else if let player {
-                VideoPlayer(player: player)
-                    .onDisappear {
-                        player.pause()
-                    }
+                NativeAVPlayerView(player: player)
             } else {
                 ProgressView("Loading video...")
                     .tint(.white)
                     .foregroundStyle(.white)
             }
         }
-        .task(id: "\(pathOrURL)|\(useHLS)") {
-            player?.pause()
-            player = nil
-            errorMsg = nil
+        .task(id: "\(pathOrURL)|\(useHLS)|\(isCurrent)") {
+            guard isCurrent else {
+                await cleanup()
+                return
+            }
+            await loadPlayer()
+        }
+        .onChange(of: isCurrent) { _, current in
+            if !current {
+                player?.pause()
+            }
+        }
+        .onDisappear {
+            Task { await cleanup() }
+        }
+    }
 
-            do {
-                let streamURL: URL?
-                if useHLS, let hlsPath = hlsInitPath {
-                    let res: HLSStartResponse = try await APIClient.shared.request(
-                        hlsPath,
-                        method: "POST",
-                        vaultToken: vaultToken,
-                        timeout: 90
-                    )
-                    streamURL = APIClient.shared.authenticatedURL(for: res.playlistUrl, vaultToken: vaultToken)
-                } else {
-                    streamURL = APIClient.shared.authenticatedURL(for: pathOrURL, vaultToken: vaultToken)
-                }
+    private func loadPlayer() async {
+        await cleanup()
+        errorMsg = nil
 
-                guard let url = streamURL else {
-                    errorMsg = "Invalid stream URL"
-                    return
-                }
-                let headers = APIClient.shared.authHeaders(vaultToken: vaultToken, contentType: nil)
-                let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-                let item = AVPlayerItem(asset: asset)
-                let avPlayer = AVPlayer(playerItem: item)
-                self.player = avPlayer
-                avPlayer.play()
-            } catch {
+        do {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+
+            let streamURL: URL?
+            if useHLS, let hlsPath = hlsInitPath {
+                let res: HLSStartResponse = try await APIClient.shared.request(
+                    hlsPath,
+                    method: "POST",
+                    vaultToken: vaultToken,
+                    timeout: 90
+                )
+                activeHLSPlaylist = res.playlistUrl
+                streamURL = APIClient.shared.authenticatedURL(for: res.playlistUrl, vaultToken: vaultToken)
+            } else {
+                streamURL = APIClient.shared.authenticatedURL(for: pathOrURL, vaultToken: vaultToken)
+            }
+
+            guard !Task.isCancelled, isCurrent else {
+                await stopActiveHLSIfNeeded()
+                return
+            }
+
+            guard let url = streamURL else {
+                errorMsg = "Invalid stream URL"
+                return
+            }
+            let headers = APIClient.shared.authHeaders(vaultToken: vaultToken, contentType: nil)
+            let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            let item = AVPlayerItem(asset: asset)
+            let avPlayer = AVPlayer(playerItem: item)
+            avPlayer.allowsExternalPlayback = true
+            self.player = avPlayer
+            avPlayer.play()
+        } catch {
+            if !Task.isCancelled {
                 errorMsg = error.localizedDescription
             }
         }
+    }
+
+    private func stopActiveHLSIfNeeded() async {
+        if let playlist = activeHLSPlaylist {
+            activeHLSPlaylist = nil
+            await APIClient.shared.stopHLS(playlistUrl: playlist)
+        }
+    }
+
+    private func cleanup() async {
+        player?.pause()
+        player = nil
+        await stopActiveHLSIfNeeded()
     }
 }

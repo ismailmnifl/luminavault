@@ -15,6 +15,7 @@ struct SyncView: View {
     @State private var recentSynced: [MediaItem] = []
     @State private var isEditingFolder = false
     @State private var showFullQueue = false
+    @State private var showSpaceCleanup = false
 
     private var totalCount: Int {
         if syncManager.totalOnPhone > 0 { return syncManager.totalOnPhone }
@@ -36,6 +37,15 @@ struct SyncView: View {
         return min(1.0, Double(syncedCount) / Double(totalCount))
     }
 
+    private var speedAndEtaText: String? {
+        guard syncManager.isSyncing, syncManager.uploadSpeedBytesPerSec > 1024 else { return nil }
+        let speedStr = "\(ByteFormat.string(Int64(syncManager.uploadSpeedBytesPerSec)))/s"
+        if let eta = syncManager.estimatedSecondsRemaining, eta > 0 {
+            return "\(speedStr) • \(formatETA(eta))"
+        }
+        return speedStr
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
@@ -45,6 +55,10 @@ struct SyncView: View {
 
                 heroSyncCard
                 destinationCard
+
+                if pcOnline {
+                    freeUpSpaceCard
+                }
 
                 if !syncManager.pendingAssets.isEmpty {
                     pendingQueueCard
@@ -75,6 +89,9 @@ struct SyncView: View {
         }
         .sheet(isPresented: $showFullQueue) {
             PendingQueueSheet()
+        }
+        .sheet(isPresented: $showSpaceCleanup) {
+            SpaceCleanupSheet()
         }
     }
 
@@ -190,6 +207,12 @@ struct SyncView: View {
                     }
                 }
 
+                if let speedEta = speedAndEtaText {
+                    Text(speedEta)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Color.lvIndigo)
+                }
+
                 if syncManager.isSyncing {
                     ProgressView(value: syncManager.currentProgress)
                         .tint(Color.lvCyan)
@@ -242,6 +265,26 @@ struct SyncView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
                 .disabled(!pcOnline || syncManager.isScanningLibrary)
+            }
+
+            if !syncManager.isSyncing && syncManager.failedAssetsCount > 0 {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    syncManager.retryFailed()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                        Text("Retry \(syncManager.failedAssetsCount) Failed Item(s)")
+                    }
+                    .font(.caption.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Color.lvRose.opacity(0.15))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvRose.opacity(0.4), lineWidth: 1))
+                    .foregroundStyle(Color.lvRose)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+                .disabled(!pcOnline)
             }
         }
         .padding(18)
@@ -326,10 +369,70 @@ struct SyncView: View {
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
             }
+
+            Toggle(isOn: $syncManager.syncDirectlyToVault) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .foregroundStyle(syncManager.syncDirectlyToVault ? Color.lvAmber : Color.lvMuted)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Upload Directly to Private Vault")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Text(syncManager.syncDirectlyToVault
+                             ? "New uploads bypass public gallery & hide on PC disk"
+                             : "Uploads go to your normal PC Library")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                }
+            }
+            .tint(Color.lvAmber)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.lvSurface)
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(syncManager.syncDirectlyToVault ? Color.lvAmber.opacity(0.45) : Color.lvBorder, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
         }
         .padding(16)
         .background(Color.lvCard)
         .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+    }
+
+    private var freeUpSpaceCard: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "internaldrive.fill")
+                .font(.system(size: 24))
+                .foregroundStyle(Color.lvEmerald)
+                .padding(12)
+                .background(Color.lvEmerald.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Free Up iPhone Space")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.lvText)
+                Text("Hash-verified cleanup of photos & 4K videos already safe on your PC.")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+            }
+
+            Spacer()
+
+            Button("Clean") {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                showSpaceCleanup = true
+            }
+            .font(.caption.weight(.bold))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color.lvEmerald)
+            .foregroundStyle(.white)
+            .clipShape(Capsule())
+        }
+        .padding(16)
+        .background(Color.lvCard)
+        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvEmerald.opacity(0.3), lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 22))
     }
 
@@ -354,6 +457,7 @@ struct SyncView: View {
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                 ForEach(Array(syncManager.pendingAssets.prefix(12).enumerated()), id: \.element.id) { idx, item in
+                    let isFailed = syncManager.failedIds.contains(item.id)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             AssetThumbView(asset: item.asset)
@@ -371,7 +475,15 @@ struct SyncView: View {
 
                             Spacer()
 
-                            if idx == 0 {
+                            if isFailed {
+                                Text("Failed")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.lvRose.opacity(0.2))
+                                    .foregroundStyle(Color.lvRose)
+                                    .clipShape(Capsule())
+                            } else if idx == 0 {
                                 Text("Next")
                                     .font(.system(size: 10, weight: .bold))
                                     .padding(.horizontal, 8)
@@ -420,7 +532,7 @@ struct SyncView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.lvSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(isFailed ? Color.lvRose.opacity(0.45) : Color.lvBorder, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
                 }
             }
@@ -490,9 +602,193 @@ struct SyncView: View {
             self.recentSynced = mediaRes.items
         }
     }
+
+    private func formatETA(_ sec: TimeInterval) -> String {
+        let total = Int(sec.rounded())
+        if total < 60 { return "~\(total)s left" }
+        let m = total / 60
+        if m < 60 { return "~\(m)m left" }
+        let h = m / 60
+        let remM = m % 60
+        return "~\(h)h \(remM)m left"
+    }
 }
 
-// MARK: - Full Pending Queue Sheet (Thumbnails + Priority)
+// MARK: - Hash-Verified Space Cleanup Sheet
+struct SpaceCleanupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var syncManager = PhotoSyncManager.shared
+
+    @State private var selectedIds: Set<String> = []
+    @State private var showConfirmDelete = false
+
+    private var selectedBytes: Int64 {
+        syncManager.verifiedCleanupAssets
+            .filter { selectedIds.contains($0.id) }
+            .reduce(0) { $0 + $1.fileSize }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(syncManager.cleanupStatusText.isEmpty ? "Checking backed-up items..." : syncManager.cleanupStatusText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Text("Every selected file is SHA-256 hash-verified on your PC disk before deletion.")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+
+                if !syncManager.verifiedCleanupAssets.isEmpty {
+                    HStack(spacing: 8) {
+                        Button(selectedIds.count == syncManager.verifiedCleanupAssets.count ? "Deselect All" : "Select All") {
+                            if selectedIds.count == syncManager.verifiedCleanupAssets.count {
+                                selectedIds.removeAll()
+                            } else {
+                                selectedIds = Set(syncManager.verifiedCleanupAssets.map { $0.id })
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.lvSurface)
+                        .clipShape(Capsule())
+
+                        Button("Select 4K Videos") {
+                            selectedIds = Set(syncManager.verifiedCleanupAssets.filter { $0.isVideo }.map { $0.id })
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.lvSurface)
+                        .clipShape(Capsule())
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if syncManager.isScanningCleanup {
+                    Spacer()
+                    ProgressView("Verifying backups...")
+                    Spacer()
+                } else if syncManager.verifiedCleanupAssets.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 40))
+                            .foregroundStyle(Color.lvEmerald)
+                        Text("Nothing to clean up")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                    }
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(syncManager.verifiedCleanupAssets) { item in
+                            let checked = selectedIds.contains(item.id)
+                            HStack(spacing: 12) {
+                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(checked ? Color.lvEmerald : Color.lvMuted)
+
+                                AssetThumbView(asset: item.asset)
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.filename)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                        .lineLimit(1)
+                                    Text("\(item.isVideo ? "Video" : "Photo") • \(ByteFormat.string(item.fileSize))")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvMuted)
+                                }
+
+                                Spacer()
+
+                                Text("Verified")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.lvEmerald.opacity(0.15))
+                                    .foregroundStyle(Color.lvEmerald)
+                                    .clipShape(Capsule())
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                            }
+                            .listRowBackground(Color.lvCard)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+
+                if !selectedIds.isEmpty {
+                    Button(role: .destructive) {
+                        showConfirmDelete = true
+                    } label: {
+                        HStack {
+                            if syncManager.isDeletingCleanup {
+                                ProgressView().tint(.white)
+                            } else {
+                                Image(systemName: "trash.fill")
+                            }
+                            Text(syncManager.isDeletingCleanup
+                                 ? "Verifying & Deleting..."
+                                 : "Delete \(selectedIds.count) from iPhone (\(ByteFormat.string(selectedBytes)))")
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Color.lvRose)
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                    }
+                    .disabled(syncManager.isDeletingCleanup)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Free Up iPhone Space")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .confirmationDialog(
+                "Remove \(selectedIds.count) verified item(s) from iPhone Photos?",
+                isPresented: $showConfirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete from iPhone (Keep on PC)", role: .destructive) {
+                    Task {
+                        _ = await syncManager.deleteVerifiedAssetsFromiPhone(ids: selectedIds)
+                        selectedIds.removeAll()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .task {
+                await syncManager.scanForVerifiedSpaceCleanup()
+            }
+        }
+    }
+}
+
+// MARK: - Full Pending Queue Sheet (Thumbnails + Swipe-to-Prioritize)
 struct PendingQueueSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var syncManager = PhotoSyncManager.shared
@@ -540,7 +836,9 @@ struct PendingQueueSheet: View {
                 .padding(.horizontal, 16)
 
                 List {
-                    ForEach(Array(filteredAssets.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(filteredAssets) { item in
+                        let isFirst = syncManager.pendingAssets.first?.id == item.id
+                        let isFailed = syncManager.failedIds.contains(item.id)
                         HStack(spacing: 12) {
                             AssetThumbView(asset: item.asset)
                                 .frame(width: 52, height: 52)
@@ -558,12 +856,17 @@ struct PendingQueueSheet: View {
                                     Text("• \(ByteFormat.string(item.fileSize))")
                                         .font(.caption2)
                                         .foregroundStyle(Color.lvMuted)
+                                    if isFailed {
+                                        Text("• Failed")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(Color.lvRose)
+                                    }
                                 }
                             }
 
                             Spacer()
 
-                            if syncManager.pendingAssets.first?.id == item.id {
+                            if isFirst {
                                 Text("Next")
                                     .font(.caption2.weight(.bold))
                                     .padding(.horizontal, 10)
@@ -590,6 +893,19 @@ struct PendingQueueSheet: View {
                             }
                         }
                         .listRowBackground(Color.lvCard)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            if !isFirst {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    withAnimation {
+                                        syncManager.prioritizeAsset(id: item.id)
+                                    }
+                                } label: {
+                                    Label("First", systemImage: "arrow.up.to.line")
+                                }
+                                .tint(Color.lvIndigo)
+                            }
+                        }
                     }
                 }
                 .listStyle(.plain)

@@ -16,14 +16,14 @@ import {
   CheckCircle2,
   AlertCircle,
   X,
-  Wifi,
-  WifiOff,
   Users,
   Square,
   CloudUpload,
   ChevronDown,
   ChevronUp,
   Play,
+  Link2,
+  ScanLine,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "./api";
@@ -35,7 +35,7 @@ import SyncDrivesView from "./components/SyncDrivesView";
 
 function formatCompact(n) {
   if (!n) return "0";
-  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  if (n >= 1000) return n.toLocaleString();
   return String(n);
 }
 
@@ -51,8 +51,13 @@ function formatBytes(bytes) {
 export default function App() {
   const [activeTab, setActiveTab] = useState("photos");
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem("lv_theme") !== "light");
+  const [showTimelineGrouping, setShowTimelineGrouping] = useState(
+    () => localStorage.getItem("lv_timeline_grouping") !== "0"
+  );
+  const [showMemories, setShowMemories] = useState(
+    () => localStorage.getItem("lv_show_memories") !== "0"
+  );
 
-  const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [semanticMode, setSemanticMode] = useState(true);
@@ -91,15 +96,23 @@ export default function App() {
   }, [darkMode]);
 
   useEffect(() => {
-    const t = setTimeout(() => setDebouncedQuery(searchQuery), 300);
+    const t = setTimeout(() => setDebouncedQuery(searchQuery), 280);
     return () => clearTimeout(t);
   }, [searchQuery]);
 
-  useEffect(() => {
-    if (searchOpen) {
-      setTimeout(() => searchInputRef.current?.focus(), 40);
+  const loadDisplaySettings = useCallback(async () => {
+    try {
+      const s = await api.getSettings();
+      const tl = s.show_timeline_grouping !== undefined ? Boolean(s.show_timeline_grouping) : true;
+      const mem = s.show_memories !== undefined ? Boolean(s.show_memories) : true;
+      setShowTimelineGrouping(tl);
+      setShowMemories(mem);
+      localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
+      localStorage.setItem("lv_show_memories", mem ? "1" : "0");
+    } catch {
+      // ignore offline
     }
-  }, [searchOpen]);
+  }, []);
 
   const loadHealth = useCallback(async () => {
     try {
@@ -110,7 +123,6 @@ export default function App() {
       const uploadedNow = Number(h?.sync_session?.session_uploaded || 0);
       const syncActiveNow = Boolean(h?.sync_session?.active);
 
-      // Refresh silently only when a batch finishes or every 5 new uploads (prevents UI flickering)
       if (
         (wasSyncActiveRef.current && !syncActiveNow && uploadedNow > 0) ||
         (uploadedNow > prevSessionUploadedRef.current && uploadedNow - prevSessionUploadedRef.current >= 5)
@@ -151,10 +163,11 @@ export default function App() {
   }, [showToast]);
 
   useEffect(() => {
+    loadDisplaySettings();
     loadHealth();
     const timer = setInterval(loadHealth, 2500);
     return () => clearInterval(timer);
-  }, [loadHealth]);
+  }, [loadDisplaySettings, loadHealth]);
 
   const handleScanAll = async () => {
     try {
@@ -196,36 +209,29 @@ export default function App() {
     setSemanticMode(true);
     setSearchQuery(query);
     setDebouncedQuery(query);
-    setSearchOpen(true);
     setActiveTab("photos");
   };
 
-  const closeSearch = () => {
+  const clearSearch = () => {
     setSearchQuery("");
     setDebouncedQuery("");
-    setSearchOpen(false);
   };
+
+  // Dynamic phone name (pulled from connected device / folder instead of hardcoded)
+  const dynamicPhoneName =
+    health?.phone?.name || health?.current_phone_folder || "My iPhone";
 
   const phoneSync = health?.phone_sync || {};
   const totalBackedUp = phoneSync.total_backed_up ?? phoneSync.synced_count ?? 0;
   const phoneRemaining = phoneSync.remaining;
   const phoneAiDone = health?.counts?.current_phone_ai_done || 0;
-  const phoneBadge =
-    phoneSync.phone_total != null
-      ? `${totalBackedUp}/${phoneSync.phone_total}`
-      : health?.counts?.current_phone;
 
   const navItems = [
     { id: "photos", label: "Photos & Videos", icon: ImageIcon, count: health?.counts?.media },
-    {
-      id: "phone",
-      label: health?.current_phone_folder || "Current Phone",
-      icon: Smartphone,
-      count: phoneBadge,
-    },
-    { id: "people", label: "People", icon: Users, count: health?.counts?.people },
-    { id: "movies", label: "Watch", icon: Film, count: health?.counts?.movies },
-    { id: "private", label: "Private Vault", icon: Lock, count: health?.counts?.private },
+    { id: "phone", label: dynamicPhoneName, icon: Smartphone },
+    { id: "people", label: "People", icon: Users },
+    { id: "movies", label: "Watch", icon: Film },
+    { id: "private", label: "Private Vault", icon: Lock },
     { id: "sync", label: "Drives & Sync", icon: HardDrive },
   ];
 
@@ -244,46 +250,47 @@ export default function App() {
   const activeUploadPct =
     activeFileSize > 0 ? Math.min(100, Math.round((activeReceivedBytes / activeFileSize) * 100)) : 0;
 
-  const formatAgo = (sec) => {
-    if (sec == null) return "";
-    if (sec < 5) return "just now";
-    if (sec < 60) return `${sec}s ago`;
-    if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
-    return `${Math.floor(sec / 3600)}h ago`;
-  };
-
   const allSafe = phoneSync.phone_total != null && phoneRemaining === 0 && phoneSync.phone_total > 0;
 
-  const phoneSummaryText = syncSessionError
-    ? syncSessionError
+  const statusPillLabel = syncSessionError
+    ? "Sync Error"
     : syncSessionActive && syncSession.stage === "uploading" && activeFileSize > 0
-    ? `${syncSession.last_filename || "Uploading"} • ${formatBytes(activeReceivedBytes)} / ${formatBytes(activeFileSize)} (${activeUploadPct}%)`
+    ? `${activeUploadPct}% Uploading`
     : syncSessionActive
-    ? syncSession.message
+    ? "Syncing..."
     : uploadActive
-    ? `Uploading #${health.upload_activity.session_count}: ${health.upload_activity.filename}`
+    ? `Uploading #${health.upload_activity.session_count}`
+    : isAiRunning
+    ? `AI ${health.ai.processed}/${health.ai.total}`
     : allSafe
-    ? "100% Backed Up • Safe"
-    : `${syncSession.message || "Ready"}${
-        syncSession.seconds_ago != null ? ` (${formatAgo(syncSession.seconds_ago)})` : ""
-      }`;
+    ? "100% Backed Up"
+    : phoneRemaining != null && phoneRemaining > 0
+    ? `${phoneRemaining.toLocaleString()} Remaining`
+    : "Ready to Sync";
 
   return (
-    <div className="h-screen overflow-hidden flex bg-slate-50 dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
+    <div className="h-screen overflow-hidden flex bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100">
       {/* FIXED Left Sidebar */}
-      <aside className="w-20 lg:w-64 h-screen shrink-0 border-r border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-[#0c1220]/90 backdrop-blur-xl flex flex-col justify-between p-3 lg:p-5 overflow-y-auto">
+      <aside className="w-20 lg:w-60 h-screen shrink-0 border-r border-slate-200/80 dark:border-slate-800/70 bg-white dark:bg-[#0d111a] flex flex-col justify-between p-3 lg:p-4 overflow-y-auto">
         <div className="space-y-6">
-          <div className="flex items-center gap-3 px-2">
-            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-cyan-500 flex items-center justify-center text-white shadow-glow shrink-0">
-              <ShieldCheck className="w-5 h-5" />
+          <div className="flex items-center justify-between px-2 pt-1">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-cyan-500 flex items-center justify-center text-white shadow-glow shrink-0">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <span className="hidden lg:inline text-sm font-bold tracking-tight truncate">
+                LuminaVault
+              </span>
             </div>
-            <div className="hidden lg:block">
-              <h1 className="text-base font-bold tracking-tight">LuminaVault</h1>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">Personal Media Cloud</p>
-            </div>
+            {phoneLive && (
+              <span
+                title={`${dynamicPhoneName} Connected`}
+                className="hidden lg:inline-block w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+              />
+            )}
           </div>
 
-          <nav className="space-y-1.5">
+          <nav className="space-y-1">
             {navItems.map(({ id, label, icon: Icon, count }) => {
               const active = activeTab === id;
               return (
@@ -292,21 +299,25 @@ export default function App() {
                   onClick={() => setActiveTab(id)}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all ${
                     active
-                      ? "bg-indigo-600 text-white shadow-glow"
-                      : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white"
+                      ? "bg-indigo-50 text-indigo-700 dark:bg-slate-800/90 dark:text-white shadow-sm"
+                      : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/45 hover:text-slate-900 dark:hover:text-slate-200"
                   }`}
                 >
                   <span className="flex items-center gap-3 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        active ? "text-indigo-600 dark:text-indigo-400" : ""
+                      }`}
+                    />
                     <span className="hidden lg:inline truncate">{label}</span>
                   </span>
                   {count !== undefined && (
                     <span
-                      className={`hidden lg:inline px-2 py-0.5 rounded-full text-[10px] shrink-0 ${
-                        active ? "bg-white/20 text-white" : "bg-slate-200/80 dark:bg-slate-800 text-slate-500"
+                      className={`hidden lg:inline text-[11px] font-normal shrink-0 ${
+                        active ? "text-indigo-600/80 dark:text-slate-400" : "text-slate-400 dark:text-slate-500"
                       }`}
                     >
-                      {count}
+                      ({formatCompact(count)})
                     </span>
                   )}
                 </button>
@@ -315,73 +326,37 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Fixed Bottom Status Cards */}
-        <div className="hidden lg:block space-y-2.5 pt-4">
-          <div className="p-3 rounded-2xl bg-slate-100 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
-            <span className="flex items-center gap-2 truncate font-medium">
-              {phoneLive ? (
-                <Wifi className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-              ) : (
-                <WifiOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              )}
-              <span className="truncate">{health?.phone?.name || "iPhone"}</span>
-            </span>
-            <span
-              className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                phoneLive ? "bg-emerald-500/15 text-emerald-500" : "bg-slate-200 dark:bg-slate-800 text-slate-500"
-              }`}
-            >
-              {phoneLive ? "Live" : "Offline"}
-            </span>
-          </div>
-
-          <div className="p-3.5 rounded-2xl bg-slate-100 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium truncate">{health?.hostname || "Windows PC"}</span>
+        {/* Clean Bottom Host Status Pill */}
+        <div className="hidden lg:block pt-4">
+          <div className="p-3 rounded-2xl bg-slate-100 dark:bg-[#131926] border border-slate-200/80 dark:border-slate-800/80 space-y-1.5">
+            <div className="flex items-center gap-2.5">
               <span
-                className={`flex items-center gap-1.5 text-[10px] font-semibold ${
-                  serverOnline ? "text-emerald-500" : "text-rose-500"
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  serverOnline ? "bg-emerald-500" : "bg-rose-500"
                 }`}
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    serverOnline ? "bg-emerald-500 animate-pulse" : "bg-rose-500"
-                  }`}
-                />
-                {serverOnline ? "Online" : "Offline"}
-              </span>
-            </div>
-
-            {!serverOnline ? (
-              <button
-                onClick={handleStartServer}
-                className="w-full py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5"
-              >
-                <Power className="w-3 h-3" /> Start tray.py
-              </button>
-            ) : (
-              <>
-                <p className="text-[11px] text-slate-500 truncate" title={syncSession.message || ""}>
-                  {syncSessionError
-                    ? syncSessionError
-                    : syncSessionActive
-                    ? syncSession.message
-                    : uploadActive
-                    ? `Uploading: ${health.upload_activity.filename}`
-                    : isScanning
-                    ? `Scanning: ${health.scanner.scanned_files} files`
-                    : isAiRunning
-                    ? `AI: ${health.ai.stage}`
-                    : health?.tailscale?.serve_enabled
-                    ? "Tailscale & Server Active"
-                    : "Local Server Active"}
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium truncate">
+                  {health?.hostname || "Windows PC"}{" "}
+                  <span className={serverOnline ? "text-emerald-500" : "text-rose-500"}>
+                    • {serverOnline ? "Online" : "Offline"}
+                  </span>
                 </p>
                 {health?.data_dir && (
                   <p className="text-[10px] text-slate-400 font-mono truncate" title={health.data_dir}>
-                    DB: {health.data_dir}
+                    {health.data_dir}
                   </p>
                 )}
-              </>
+              </div>
+            </div>
+
+            {!serverOnline && (
+              <button
+                onClick={handleStartServer}
+                className="w-full mt-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5"
+              >
+                <Power className="w-3 h-3" /> Start tray.py
+              </button>
             )}
           </div>
         </div>
@@ -390,7 +365,7 @@ export default function App() {
       {/* Scrollable Right Content Column */}
       <div className="flex-1 flex flex-col min-w-0 h-screen overflow-y-auto">
         {!serverOnline && (
-          <div className="bg-rose-600 text-white px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+          <div className="bg-rose-600 text-white px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
             <span className="flex items-center gap-2 font-medium">
               <AlertCircle className="w-4 h-4" />
               LuminaVault PC Backend (`tray.py`) is currently offline.
@@ -398,13 +373,13 @@ export default function App() {
             <div className="flex items-center gap-2">
               <button
                 onClick={handleStartServer}
-                className="px-3.5 py-1.5 rounded-lg bg-white text-rose-700 font-semibold flex items-center gap-1.5 hover:bg-rose-50"
+                className="px-3.5 py-1 rounded-lg bg-white text-rose-700 font-semibold flex items-center gap-1.5 hover:bg-rose-50"
               >
-                <Power className="w-3.5 h-3.5" /> Start PC App (`tray.py`)
+                <Power className="w-3.5 h-3.5" /> Start PC App
               </button>
               <button
                 onClick={loadHealth}
-                className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-medium"
+                className="px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-medium"
               >
                 Retry
               </button>
@@ -413,244 +388,168 @@ export default function App() {
         )}
 
         {/* Top Header */}
-        <header className="sticky top-0 z-30 glass-panel border-t-0 border-x-0">
-          <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-2.5">
-            {/* Left: Compact Search / AI Search Buttons */}
-            <div className="flex items-center gap-2">
+        <header className="sticky top-0 z-30 bg-slate-50/90 dark:bg-[#0b0f17]/90 backdrop-blur-xl border-b border-slate-200/70 dark:border-slate-800/70">
+          <div className="px-5 lg:px-7 py-3 flex flex-wrap items-center justify-between gap-3">
+            {/* Left: Integrated Sleek Search Bar */}
+            <div className="flex-1 min-w-[220px] max-w-xl">
               {activeTab === "photos" || activeTab === "phone" ? (
-                <>
-                  <button
-                    onClick={() => {
-                      if (searchOpen) closeSearch();
-                      else setSearchOpen(true);
+                <div className="relative flex items-center">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                  <input
+                    ref={searchInputRef}
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") clearSearch();
                     }}
-                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition-all ${
-                      searchOpen || searchQuery
-                        ? "border-indigo-500 bg-indigo-500/15 text-indigo-400"
-                        : "border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-600 dark:text-slate-300"
-                    }`}
-                  >
-                    <Search className="w-3.5 h-3.5" />
-                    <span>Search</span>
-                  </button>
-
-                  <button
-                    onClick={() => {
-                      setSemanticMode(true);
-                      setSearchOpen(true);
-                    }}
-                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition-all ${
-                      semanticMode && (searchOpen || searchQuery)
-                        ? "border-indigo-500 bg-indigo-600 text-white shadow-glow"
-                        : "border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-indigo-400"
-                    }`}
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>AI Search</span>
-                  </button>
-                </>
-              ) : (
-                <div className="text-sm font-semibold capitalize px-1">
-                  {navItems.find((n) => n.id === activeTab)?.label}
+                    placeholder={
+                      semanticMode
+                        ? "Search photos, places, or describe a memory..."
+                        : "Search by filename, folder, or camera..."
+                    }
+                    className="w-full pl-10 pr-24 py-2 rounded-xl text-xs bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800/90 outline-none focus:border-indigo-500 transition-colors"
+                  />
+                  <div className="absolute right-2 flex items-center gap-1">
+                    {searchQuery && (
+                      <button
+                        onClick={clearSearch}
+                        className="p-1 rounded-md text-slate-400 hover:text-slate-200"
+                        title="Clear search"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setSemanticMode((m) => !m)}
+                      title="Toggle AI Semantic Search"
+                      className={`px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition-colors ${
+                        semanticMode
+                          ? "bg-indigo-500/15 text-indigo-400"
+                          : "bg-slate-200 dark:bg-slate-800 text-slate-400"
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      {semanticMode ? "AI" : "Text"}
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <h2 className="text-sm font-semibold tracking-tight">
+                  {navItems.find((n) => n.id === activeTab)?.label}
+                </h2>
               )}
             </div>
 
-            {/* Right: Clean Phone Sync Pill + Compact AI Pill + Actions */}
-            <div className="flex flex-wrap items-center gap-2">
+            {/* Right: Cohesive Status Pill + Pair + Scan + Theme */}
+            <div className="flex items-center gap-2">
               {serverOnline && (
                 <button
                   onClick={() => setSyncPanelExpanded((v) => !v)}
-                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-[11px] font-medium border transition-colors ${
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
                     syncSessionError
-                      ? "border-rose-500/40 bg-rose-500/10 text-rose-400"
+                      ? "border-rose-500/35 bg-rose-500/10 text-rose-400"
                       : syncSessionActive || uploadActive
-                      ? "border-cyan-500/40 bg-cyan-500/10 text-cyan-400"
+                      ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-400"
                       : allSafe
-                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-400"
-                      : "border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/70 text-slate-600 dark:text-slate-200 hover:border-indigo-500"
+                      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-500 dark:text-emerald-400"
+                      : "border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131926] text-slate-600 dark:text-slate-300"
                   }`}
                 >
-                  {syncSessionError ? (
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                  ) : syncSession.stage === "uploading" || uploadActive ? (
-                    <CloudUpload className="w-3.5 h-3.5 animate-bounce shrink-0" />
-                  ) : syncSessionActive ? (
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : allSafe ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                  ) : (
-                    <Smartphone className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  )}
-                  <span className="whitespace-nowrap max-w-[260px] truncate">{phoneSummaryText}</span>
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      syncSessionError
+                        ? "bg-rose-500"
+                        : syncSessionActive || uploadActive
+                        ? "bg-cyan-400 animate-pulse"
+                        : allSafe
+                        ? "bg-emerald-500"
+                        : "bg-amber-400"
+                    }`}
+                  />
+                  <span>{statusPillLabel}</span>
                   {syncPanelExpanded ? (
-                    <ChevronUp className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                    <ChevronUp className="w-3.5 h-3.5 opacity-60" />
                   ) : (
-                    <ChevronDown className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                    <ChevronDown className="w-3.5 h-3.5 opacity-60" />
                   )}
                 </button>
               )}
 
-              {serverOnline && (
-                <div
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11px] font-medium border ${
-                    isScanning || isAiRunning
-                      ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-400"
-                      : aiPending > 0
-                      ? "border-amber-500/40 bg-amber-500/10 text-amber-500"
-                      : "border-emerald-500/40 bg-emerald-500/10 text-emerald-500"
-                  }`}
-                >
-                  {isScanning ? (
-                    <>
-                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                      <span>
-                        {isStopping
-                          ? "Stopping..."
-                          : `Scanning ${formatCompact(health.scanner.scanned_files)}`}
-                      </span>
-                      {!isStopping && (
-                        <button
-                          onClick={handleStopScan}
-                          className="ml-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-semibold flex items-center gap-1"
-                        >
-                          <Square className="w-2.5 h-2.5 fill-current" /> Stop
-                        </button>
-                      )}
-                    </>
-                  ) : isAiRunning ? (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5 animate-pulse" />
-                      AI: {health.ai.processed}/{health.ai.total}
-                    </>
-                  ) : aiPending > 0 ? (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>{formatCompact(aiPending)} AI</span>
-                      <button
-                        onClick={async () => {
-                          await api.runAi(100, true);
-                          showToast("Continuous AI indexing started in background", "info");
-                        }}
-                        className="ml-1 underline font-semibold"
-                      >
-                        Run AI
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{formatCompact(health?.counts?.media || 0)} Ready</span>
-                    </>
-                  )}
-                </div>
-              )}
-
               <button
                 onClick={handleOpenQr}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-indigo-600/15 hover:bg-indigo-600/25 text-indigo-400 border border-indigo-500/30 transition-colors"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-700 dark:text-slate-200 transition-colors"
                 title="Pair iPhone via QR Code"
               >
-                <QrCode className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">Pair</span>
+                <Link2 className="w-3.5 h-3.5 text-slate-400" />
+                <span className="hidden sm:inline">Pair</span>
               </button>
 
               {isScanning ? (
                 <button
                   onClick={handleStopScan}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+                  disabled={isStopping}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors"
                 >
                   <Square className="w-3 h-3 fill-current" />
-                  <span className="hidden sm:inline">Stop</span>
+                  <span>{isStopping ? "Stopping..." : `Stop (${formatCompact(health.scanner.scanned_files)})`}</span>
                 </button>
               ) : (
                 <button
                   onClick={handleScanAll}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 hover:border-indigo-500 transition-colors"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-700 dark:text-slate-200 transition-colors"
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
+                  <ScanLine className="w-3.5 h-3.5 text-slate-400" />
                   <span className="hidden sm:inline">Scan</span>
                 </button>
               )}
 
               <button
                 onClick={() => setDarkMode((d) => !d)}
-                className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-indigo-500 transition-colors"
+                className="p-2 rounded-xl bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 transition-colors"
                 title="Toggle Dark / Light Mode"
               >
-                {darkMode ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4 text-slate-700" />}
+                {darkMode ? (
+                  <Sun className="w-4 h-4 text-slate-300" />
+                ) : (
+                  <Moon className="w-4 h-4 text-slate-700" />
+                )}
               </button>
             </div>
           </div>
 
-          {/* Pop-up Search Row */}
-          {searchOpen && (activeTab === "photos" || activeTab === "phone") && (
-            <div className="px-5 pb-3 pt-1 border-t border-slate-200/60 dark:border-slate-800/60 flex items-center gap-2">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                <input
-                  ref={searchInputRef}
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") closeSearch();
-                  }}
-                  placeholder={
-                    semanticMode
-                      ? 'AI Search: "sunset on beach", "dog", "receipt"...'
-                      : "Search by filename, folder, or camera..."
-                  }
-                  className="w-full pl-10 pr-4 py-2 rounded-xl text-xs bg-slate-100 dark:bg-slate-900 border border-indigo-500/40 outline-none focus:border-indigo-500"
-                />
-              </div>
-              <button
-                onClick={() => setSemanticMode((m) => !m)}
-                className={`px-3 py-2 rounded-xl text-xs font-medium border flex items-center gap-1.5 ${
-                  semanticMode
-                    ? "border-indigo-500 bg-indigo-500/15 text-indigo-400"
-                    : "border-slate-200 dark:border-slate-800 text-slate-400"
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                {semanticMode ? "AI Mode" : "Exact"}
-              </button>
-              <button
-                onClick={closeSearch}
-                title="Close & clear search"
-                className="px-3 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 text-xs font-semibold flex items-center gap-1"
-              >
-                <X className="w-3.5 h-3.5" /> Close
-              </button>
-            </div>
-          )}
-
-          {/* Expandable Phone Sync Row with Active Size, Progress & Video Preview */}
+          {/* Expandable Sync Drawer */}
           {serverOnline && syncPanelExpanded && (
-            <div className="px-5 py-3 border-t border-slate-200/60 dark:border-slate-800/60 bg-slate-100/70 dark:bg-slate-900/75 space-y-3 text-xs">
+            <div className="px-5 lg:px-7 py-3 border-t border-slate-200/60 dark:border-slate-800/60 bg-slate-100/70 dark:bg-[#101622] space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="px-3 py-1 rounded-lg bg-emerald-500/15 text-emerald-400 font-semibold">
-                    {totalBackedUp.toLocaleString()} synced
+                  <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 font-semibold">
+                    {totalBackedUp.toLocaleString()} backed up
                   </span>
                   {phoneRemaining != null && (
                     <span
-                      className={`px-3 py-1 rounded-lg font-semibold ${
+                      className={`px-2.5 py-1 rounded-lg font-semibold ${
                         phoneRemaining > 0
                           ? "bg-amber-500/15 text-amber-400"
-                          : "bg-emerald-500/15 text-emerald-400"
+                          : "bg-emerald-500/15 text-emerald-500"
                       }`}
                     >
                       {phoneRemaining.toLocaleString()} remaining
                     </span>
                   )}
-                  <span className="px-3 py-1 rounded-lg bg-indigo-500/15 text-indigo-400 font-semibold">
+                  <span className="px-2.5 py-1 rounded-lg bg-indigo-500/15 text-indigo-400 font-semibold">
                     {phoneAiDone.toLocaleString()} AI indexed
                   </span>
-                  <span className="text-slate-500 dark:text-slate-400 text-[11px] pl-1">
-                    {allSafe
-                      ? "Everything is backed up — 100% safe on PC"
-                      : syncSessionError || syncSession.message}
-                  </span>
+                  {aiPending > 0 && !isAiRunning && (
+                    <button
+                      onClick={async () => {
+                        await api.runAi(100, true);
+                        showToast("AI indexing started in background", "info");
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold"
+                    >
+                      Run AI ({formatCompact(aiPending)})
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -659,15 +558,15 @@ export default function App() {
                       setActiveTab("phone");
                       setSyncPanelExpanded(false);
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
+                    className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
                   >
-                    Open Phone Tab
+                    Open {dynamicPhoneName}
                   </button>
                   <button
                     onClick={() => setSyncPanelExpanded(false)}
-                    className="px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-[11px]"
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px]"
                   >
-                    Collapse
+                    Close
                   </button>
                 </div>
               </div>
@@ -676,13 +575,13 @@ export default function App() {
                 <div className="space-y-1.5 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-cyan-500 dark:text-cyan-400 font-semibold">
                     <span className="truncate">
-                      {syncSession.last_filename || "Uploading..."} — Total Size: {formatBytes(activeFileSize)}
+                      {syncSession.last_filename || "Uploading..."} — {formatBytes(activeFileSize)}
                     </span>
                     <span className="font-mono">
                       {formatBytes(activeReceivedBytes)} / {formatBytes(activeFileSize)} ({activeUploadPct}%)
                     </span>
                   </div>
-                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-900 overflow-hidden">
+                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-900 overflow-hidden">
                     <div
                       className="h-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 transition-all duration-300"
                       style={{ width: `${activeUploadPct}%` }}
@@ -722,7 +621,7 @@ export default function App() {
           )}
         </header>
 
-        <main className="flex-1 p-5 lg:p-7 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 p-5 lg:p-7 max-w-[1650px] w-full mx-auto">
           {(activeTab === "photos" || activeTab === "phone") && (
             <PhotosView
               key={activeTab === "phone" ? "phone" : "photos"}
@@ -732,6 +631,8 @@ export default function App() {
               onToast={showToast}
               currentPhoneOnly={activeTab === "phone"}
               health={health}
+              showTimelineGrouping={showTimelineGrouping}
+              showMemories={showMemories}
               onMediaChanged={() => {
                 loadHealth();
                 setRefreshTick((t) => t + 1);
@@ -764,7 +665,14 @@ export default function App() {
               onToast={showToast}
               onRefreshAll={() => {
                 loadHealth();
+                loadDisplaySettings();
                 setRefreshTick((t) => t + 1);
+              }}
+              onDisplaySettingsChanged={(tl, mem) => {
+                setShowTimelineGrouping(tl);
+                setShowMemories(mem);
+                localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
+                localStorage.setItem("lv_show_memories", mem ? "1" : "0");
               }}
             />
           )}

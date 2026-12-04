@@ -15,7 +15,7 @@ struct SyncView: View {
     @State private var recentSynced: [MediaItem] = []
     @State private var isEditingFolder = false
     @State private var showFullQueue = false
-    @State private var showSpaceCleanup = false
+    @State private var showStats = false
 
     private var totalCount: Int {
         if syncManager.totalOnPhone > 0 { return syncManager.totalOnPhone }
@@ -47,39 +47,42 @@ struct SyncView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                if !config.isConfigured {
-                    pairingBanner
-                }
+        VStack(spacing: 0) {
+            topHeaderBar
 
-                heroSyncCard
-                destinationCard
+            ScrollView {
+                VStack(spacing: 16) {
+                    if !config.isConfigured {
+                        pairingBanner
+                    }
 
-                if pcOnline {
-                    freeUpSpaceCard
-                }
+                    quickActionPills
+                    heroSyncCard
+                    destinationCard
 
-                if !syncManager.pendingAssets.isEmpty {
-                    pendingQueueCard
-                }
+                    if !syncManager.pendingAssets.isEmpty {
+                        pendingQueueCard
+                    }
 
-                if !recentSynced.isEmpty {
-                    recentSyncedCard
+                    if !recentSynced.isEmpty {
+                        recentSyncedCard
+                    }
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 30)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 30)
+            .scrollDismissesKeyboard(.immediately)
+            .refreshable {
+                onRefreshHealth()
+                await loadDrivesAndRecent()
+                await syncManager.refreshPhoneStatsOnly()
+            }
         }
-        .scrollDismissesKeyboard(.immediately)
         .background(Color.lvBg.ignoresSafeArea())
-        .refreshable {
-            onRefreshHealth()
-            await loadDrivesAndRecent()
-        }
         .task {
             await loadDrivesAndRecent()
+            await syncManager.refreshPhoneStatsOnly()
         }
         .onChange(of: syncManager.isSyncing) { _, syncing in
             if !syncing {
@@ -90,15 +93,130 @@ struct SyncView: View {
         .sheet(isPresented: $showFullQueue) {
             PendingQueueSheet()
         }
-        .sheet(isPresented: $showSpaceCleanup) {
-            SpaceCleanupSheet()
+        .sheet(isPresented: $showStats) {
+            StatsView(pcOnline: pcOnline)
+        }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("LuminaVault")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(Color.lvIndigo)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(pcOnline ? Color.lvEmerald : Color.lvRose)
+                        .frame(width: 7, height: 7)
+                    Text(pcOnline ? (health?.hostname ?? "PC Online") : "PC Offline")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(pcOnline ? Color.lvEmerald : Color.lvRose)
+                }
+            }
+
+            Spacer()
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onOpenQR()
+            } label: {
+                Image(systemName: "qrcode.viewfinder")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Color.lvText)
+                    .padding(6)
+            }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showStats = true
+            } label: {
+                Image(systemName: "chart.bar")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(Color.lvText)
+                    .padding(6)
+            }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onOpenSettings()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Color.lvText)
+                    .padding(6)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var quickActionPills: some View {
+        HStack(spacing: 12) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showStats = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "internaldrive")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.lvCyan)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Storage Stats")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        if syncManager.phoneTotalBytes > 0 {
+                            Text("\(ByteFormat.string(syncManager.phoneTotalBytes)) • \(ByteFormat.string(syncManager.deviceFreeBytes)) free")
+                                .font(.system(size: 10))
+                                .foregroundStyle(Color.lvMuted)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity)
+                .background(Color.lvCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onOpenSettings()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.lvIndigo)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Preferences")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Text("Cleanup & Display")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.lvMuted)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .frame(maxWidth: .infinity)
+                .background(Color.lvCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
         }
     }
 
     private var pairingBanner: some View {
         HStack(spacing: 14) {
             Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 26, weight: .semibold))
+                .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(Color.lvIndigo)
             VStack(alignment: .leading, spacing: 3) {
                 Text("Pair with Windows PC")
@@ -122,47 +240,18 @@ struct SyncView: View {
         .padding(16)
         .background(Color.lvIndigo.opacity(0.14))
         .overlay(
-            RoundedRectangle(cornerRadius: 22)
+            RoundedRectangle(cornerRadius: 18)
                 .stroke(Color.lvIndigo.opacity(0.4), lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 
     private var heroSyncCard: some View {
         VStack(spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(pcOnline ? Color.lvEmerald : Color.lvRose)
-                            .frame(width: 8, height: 8)
-                        Text(pcOnline ? (health?.hostname ?? "PC Online") : "PC Offline")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(pcOnline ? Color.lvEmerald : Color.lvRose)
-                    }
-                    Text("iPhone Photo & Video Sync")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(Color.lvText)
-                }
-                Spacer()
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onOpenSettings()
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(Color.lvText)
-                        .padding(10)
-                        .background(Color.lvSurface)
-                        .overlay(Circle().stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(Circle())
-                }
-            }
-
             HStack(spacing: 20) {
                 ZStack {
                     Circle()
-                        .stroke(Color.lvSurface, lineWidth: 10)
+                        .stroke(Color.lvSurface, lineWidth: 9)
                     Circle()
                         .trim(from: 0, to: progressFraction)
                         .stroke(
@@ -170,7 +259,7 @@ struct SyncView: View {
                                 colors: [Color.lvIndigo, Color.lvCyan, Color.lvEmerald, Color.lvIndigo],
                                 center: .center
                             ),
-                            style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                            style: StrokeStyle(lineWidth: 9, lineCap: .round)
                         )
                         .rotationEffect(.degrees(-90))
                         .animation(.spring(response: 0.5), value: progressFraction)
@@ -184,7 +273,7 @@ struct SyncView: View {
                             .foregroundStyle(Color.lvMuted)
                     }
                 }
-                .frame(width: 106, height: 106)
+                .frame(width: 104, height: 104)
 
                 VStack(spacing: 8) {
                     statRow(label: "On iPhone", value: totalCount > 0 ? "\(totalCount)" : "--", color: Color.lvText)
@@ -235,11 +324,11 @@ struct SyncView: View {
                     }
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                     .background(Color.lvSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                     .foregroundStyle(Color.lvText)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .disabled(syncManager.isScanningLibrary || syncManager.isSyncing || !pcOnline)
 
@@ -259,10 +348,10 @@ struct SyncView: View {
                     }
                     .font(.subheadline.weight(.bold))
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
+                    .padding(.vertical, 12)
                     .background(syncManager.isSyncing ? Color.lvAmber : Color.lvIndigo)
                     .foregroundStyle(syncManager.isSyncing ? .black : .white)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
                 .disabled(!pcOnline || syncManager.isScanningLibrary)
             }
@@ -280,20 +369,20 @@ struct SyncView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 10)
                     .background(Color.lvRose.opacity(0.15))
-                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvRose.opacity(0.4), lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvRose.opacity(0.4), lineWidth: 1))
                     .foregroundStyle(Color.lvRose)
-                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .disabled(!pcOnline)
             }
         }
-        .padding(18)
+        .padding(16)
         .background(Color.lvCard)
         .overlay(
-            RoundedRectangle(cornerRadius: 24)
+            RoundedRectangle(cornerRadius: 20)
                 .stroke(Color.lvBorder, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 24))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private func statRow(label: String, value: String, color: Color) -> some View {
@@ -315,7 +404,7 @@ struct SyncView: View {
 
     private var destinationCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("PC BACKUP DESTINATION")
+            Text("BACKUP DESTINATION")
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(Color.lvIndigo)
 
@@ -343,7 +432,7 @@ struct SyncView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 70, maxHeight: 70, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .leading)
                 .background(Color.lvSurface)
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -364,7 +453,7 @@ struct SyncView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 70, maxHeight: 70, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .leading)
                 .background(Color.lvSurface)
                 .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -395,45 +484,8 @@ struct SyncView: View {
         }
         .padding(16)
         .background(Color.lvCard)
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
-    }
-
-    private var freeUpSpaceCard: some View {
-        HStack(spacing: 14) {
-            Image(systemName: "internaldrive.fill")
-                .font(.system(size: 24))
-                .foregroundStyle(Color.lvEmerald)
-                .padding(12)
-                .background(Color.lvEmerald.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Free Up iPhone Space")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color.lvText)
-                Text("Hash-verified cleanup of photos & 4K videos already safe on your PC.")
-                    .font(.caption2)
-                    .foregroundStyle(Color.lvMuted)
-            }
-
-            Spacer()
-
-            Button("Clean") {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                showSpaceCleanup = true
-            }
-            .font(.caption.weight(.bold))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(Color.lvEmerald)
-            .foregroundStyle(.white)
-            .clipShape(Capsule())
-        }
-        .padding(16)
-        .background(Color.lvCard)
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvEmerald.opacity(0.3), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private var pendingQueueCard: some View {
@@ -532,8 +584,8 @@ struct SyncView: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.lvSurface)
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(isFailed ? Color.lvRose.opacity(0.45) : Color.lvBorder, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(isFailed ? Color.lvRose.opacity(0.45) : Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
                 }
             }
 
@@ -553,8 +605,8 @@ struct SyncView: View {
         }
         .padding(16)
         .background(Color.lvCard)
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private var recentSyncedCard: some View {
@@ -563,7 +615,7 @@ struct SyncView: View {
                 .font(.caption2.weight(.bold))
                 .foregroundStyle(Color.lvEmerald)
 
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
                 ForEach(recentSynced) { item in
                     Rectangle()
                         .fill(Color.lvSurface)
@@ -585,8 +637,8 @@ struct SyncView: View {
         }
         .padding(16)
         .background(Color.lvCard)
-        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private func loadDrivesAndRecent() async {
@@ -614,186 +666,12 @@ struct SyncView: View {
     }
 }
 
-// MARK: - Hash-Verified Space Cleanup Sheet
-struct SpaceCleanupSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject var syncManager = PhotoSyncManager.shared
-
-    @State private var selectedIds: Set<String> = []
-    @State private var showConfirmDelete = false
-
-    private var selectedBytes: Int64 {
-        syncManager.verifiedCleanupAssets
-            .filter { selectedIds.contains($0.id) }
-            .reduce(0) { $0 + $1.fileSize }
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(syncManager.cleanupStatusText.isEmpty ? "Checking backed-up items..." : syncManager.cleanupStatusText)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvText)
-                        Text("Every selected file is SHA-256 hash-verified on your PC disk before deletion.")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-
-                if !syncManager.verifiedCleanupAssets.isEmpty {
-                    HStack(spacing: 8) {
-                        Button(selectedIds.count == syncManager.verifiedCleanupAssets.count ? "Deselect All" : "Select All") {
-                            if selectedIds.count == syncManager.verifiedCleanupAssets.count {
-                                selectedIds.removeAll()
-                            } else {
-                                selectedIds = Set(syncManager.verifiedCleanupAssets.map { $0.id })
-                            }
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.lvSurface)
-                        .clipShape(Capsule())
-
-                        Button("Select 4K Videos") {
-                            selectedIds = Set(syncManager.verifiedCleanupAssets.filter { $0.isVideo }.map { $0.id })
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.lvSurface)
-                        .clipShape(Capsule())
-
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                }
-
-                if syncManager.isScanningCleanup {
-                    Spacer()
-                    ProgressView("Verifying backups...")
-                    Spacer()
-                } else if syncManager.verifiedCleanupAssets.isEmpty {
-                    Spacer()
-                    VStack(spacing: 10) {
-                        Image(systemName: "checkmark.shield.fill")
-                            .font(.system(size: 40))
-                            .foregroundStyle(Color.lvEmerald)
-                        Text("Nothing to clean up")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color.lvText)
-                    }
-                    Spacer()
-                } else {
-                    List {
-                        ForEach(syncManager.verifiedCleanupAssets) { item in
-                            let checked = selectedIds.contains(item.id)
-                            HStack(spacing: 12) {
-                                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3)
-                                    .foregroundStyle(checked ? Color.lvEmerald : Color.lvMuted)
-
-                                AssetThumbView(asset: item.asset)
-                                    .frame(width: 48, height: 48)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.filename)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.lvText)
-                                        .lineLimit(1)
-                                    Text("\(item.isVideo ? "Video" : "Photo") • \(ByteFormat.string(item.fileSize))")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.lvMuted)
-                                }
-
-                                Spacer()
-
-                                Text("Verified")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.lvEmerald.opacity(0.15))
-                                    .foregroundStyle(Color.lvEmerald)
-                                    .clipShape(Capsule())
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
-                            }
-                            .listRowBackground(Color.lvCard)
-                        }
-                    }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                }
-
-                if !selectedIds.isEmpty {
-                    Button(role: .destructive) {
-                        showConfirmDelete = true
-                    } label: {
-                        HStack {
-                            if syncManager.isDeletingCleanup {
-                                ProgressView().tint(.white)
-                            } else {
-                                Image(systemName: "trash.fill")
-                            }
-                            Text(syncManager.isDeletingCleanup
-                                 ? "Verifying & Deleting..."
-                                 : "Delete \(selectedIds.count) from iPhone (\(ByteFormat.string(selectedBytes)))")
-                        }
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.lvRose)
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
-                    }
-                    .disabled(syncManager.isDeletingCleanup)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 10)
-                }
-            }
-            .padding(.top, 8)
-            .background(Color.lvBg.ignoresSafeArea())
-            .navigationTitle("Free Up iPhone Space")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.bold)
-                }
-            }
-            .confirmationDialog(
-                "Remove \(selectedIds.count) verified item(s) from iPhone Photos?",
-                isPresented: $showConfirmDelete,
-                titleVisibility: .visible
-            ) {
-                Button("Delete from iPhone (Keep on PC)", role: .destructive) {
-                    Task {
-                        _ = await syncManager.deleteVerifiedAssetsFromiPhone(ids: selectedIds)
-                        selectedIds.removeAll()
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            }
-            .task {
-                await syncManager.scanForVerifiedSpaceCleanup()
-            }
-        }
-    }
-}
-
-// MARK: - Full Pending Queue Sheet (Thumbnails + Swipe-to-Prioritize)
+// MARK: - Full Pending Queue Sheet
 struct PendingQueueSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var syncManager = PhotoSyncManager.shared
     @State private var searchText = ""
-    @State private var filterKind = "all" // "all" | "video" | "photo"
+    @State private var filterKind = "all"
 
     private var filteredAssets: [PendingSyncAsset] {
         syncManager.pendingAssets.filter { item in

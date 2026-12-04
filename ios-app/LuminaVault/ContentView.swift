@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @ObservedObject var config = AppConfig.shared
@@ -13,6 +14,23 @@ struct ContentView: View {
     @State private var showQRScanner = false
     @State private var showSettings = false
     @State private var didAutoSyncThisSession = false
+
+    init() {
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        appearance.backgroundColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor(red: 12 / 255, green: 18 / 255, blue: 32 / 255, alpha: 0.94)
+                : UIColor(red: 255 / 255, green: 255 / 255, blue: 255 / 255, alpha: 0.94)
+        }
+        appearance.shadowColor = UIColor { traits in
+            traits.userInterfaceStyle == .dark
+                ? UIColor.white.withAlphaComponent(0.07)
+                : UIColor.black.withAlphaComponent(0.06)
+        }
+        UITabBar.appearance().standardAppearance = appearance
+        UITabBar.appearance().scrollEdgeAppearance = appearance
+    }
 
     private var shouldShowPrivacyShield: Bool {
         scenePhase != .active && (vaultToken != nil || selectedTab == 4)
@@ -40,7 +58,7 @@ struct ContentView: View {
                     externalSearchQuery: $externalSearchQuery
                 )
                 .tabItem {
-                    Label("Library", systemImage: "photo.on.rectangle.angled")
+                    Label("Photos", systemImage: "photo.on.rectangle.angled")
                 }
                 .tag(1)
 
@@ -49,7 +67,7 @@ struct ContentView: View {
                     selectedTab = 1
                 }
                 .tabItem {
-                    Label("People", systemImage: "person.2.fill")
+                    Label("People", systemImage: "rectangle.stack.person.crop")
                 }
                 .tag(2)
 

@@ -25,6 +25,7 @@ struct WatchView: View {
     @State private var continueWatching: [ContinueWatchingItem] = []
 
     @State private var query = ""
+    @State private var searchOpen = false
     @State private var isLoading = false
 
     @State private var selectedMovie: MovieItem? = nil
@@ -36,6 +37,8 @@ struct WatchView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                topHeaderBar
+
                 if !pcOnline {
                     offlineModeView
                 } else {
@@ -44,23 +47,8 @@ struct WatchView: View {
                 }
             }
             .background(Color.lvBg.ignoresSafeArea())
-            .navigationTitle("Watch")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
-                if !offlineManager.items.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            showOfflineSheet = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "airplane.circle.fill")
-                                Text("\(offlineManager.items.count)")
-                                    .font(.caption.weight(.bold))
-                            }
-                            .foregroundStyle(Color.lvCyan)
-                        }
-                    }
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") {
@@ -152,6 +140,58 @@ struct WatchView: View {
                 await loadMovies()
             }
         }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 14) {
+            Text("Watch")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(Color.lvIndigo)
+
+            Spacer()
+
+            if !offlineManager.items.isEmpty {
+                Button {
+                    showOfflineSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "airplane.circle.fill")
+                        Text("\(offlineManager.items.count)")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(Color.lvCyan)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.lvCyan.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+            }
+
+            if pcOnline {
+                Button {
+                    withAnimation(.spring(response: 0.28)) {
+                        searchOpen.toggle()
+                        if searchOpen {
+                            searchFocused = true
+                        } else {
+                            searchFocused = false
+                            if !query.isEmpty {
+                                query = ""
+                                Task { await loadMovies() }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .padding(6)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -246,45 +286,66 @@ struct WatchView: View {
 
     private var controlsHeader: some View {
         VStack(spacing: 10) {
-            Picker("Category", selection: $subTab) {
-                Text("Movies (\(movies.count))").tag("movies")
-                Text("Series (\(seriesList.count))").tag("series")
-                Text("Anime (\(animeList.count))").tag("anime")
+            if searchOpen {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color.lvMuted)
+                    TextField("Search \(subTab)...", text: $query)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.lvText)
+                        .focused($searchFocused)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            searchFocused = false
+                            Task { await loadMovies() }
+                        }
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            searchFocused = false
+                            Task { await loadMovies() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.lvCard)
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 14)
 
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Color.lvMuted)
-                TextField("Search \(subTab)...", text: $query)
-                    .font(.subheadline)
-                    .foregroundStyle(Color.lvText)
-                    .focused($searchFocused)
-                    .submitLabel(.search)
-                    .onSubmit {
-                        searchFocused = false
-                        Task { await loadMovies() }
-                    }
-                if !query.isEmpty {
+                ForEach([
+                    ("movies", "Movies", movies.count),
+                    ("series", "Series", seriesList.count),
+                    ("anime", "Anime", animeList.count)
+                ], id: \.0) { val, title, count in
                     Button {
-                        query = ""
                         searchFocused = false
-                        Task { await loadMovies() }
+                        subTab = val
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Color.lvMuted)
+                        Text("\(title) (\(count))")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(subTab == val ? Color.lvIndigo : Color.lvCard.opacity(0.65))
+                            .foregroundStyle(subTab == val ? .white : Color.lvText)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12)
+                                    .stroke(subTab == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(Color.lvCard)
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
         }
-        .padding(.vertical, 8)
+        .padding(.bottom, 8)
     }
 
     private var contentScroll: some View {
@@ -295,10 +356,10 @@ struct WatchView: View {
                 }
 
                 if isLoading && movies.isEmpty && seriesList.isEmpty && animeList.isEmpty {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 16) {
                         ForEach(0..<6, id: \.self) { _ in
                             VStack(alignment: .leading, spacing: 8) {
-                                RoundedRectangle(cornerRadius: 16)
+                                RoundedRectangle(cornerRadius: 18)
                                     .fill(Color.lvSurface)
                                     .aspectRatio(2 / 3, contentMode: .fit)
                                 RoundedRectangle(cornerRadius: 5)
@@ -313,7 +374,7 @@ struct WatchView: View {
                     if movies.isEmpty {
                         emptyState("No movies found. Run Scour PC on Windows first.")
                     } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
                             ForEach(movies) { mv in
                                 posterCard(
                                     title: mv.title ?? mv.cleanTitle ?? mv.filename,
@@ -334,7 +395,7 @@ struct WatchView: View {
                     if list.isEmpty {
                         emptyState("No \(subTab == "anime" ? "Anime" : "TV Series") found yet.")
                     } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
                             ForEach(list) { show in
                                 posterCard(
                                     title: show.seriesTitle,
@@ -352,7 +413,9 @@ struct WatchView: View {
                     }
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 28)
         }
         .scrollDismissesKeyboard(.immediately)
         .refreshable {
@@ -446,7 +509,11 @@ struct WatchView: View {
                     }
                 }
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18)
+                        .stroke(Color.lvBorder.opacity(0.6), lineWidth: 1)
+                )
                 .overlay(alignment: .topTrailing) {
                     if let r = rating, r > 0 {
                         HStack(spacing: 3) {
@@ -460,7 +527,7 @@ struct WatchView: View {
                         .padding(.vertical, 4)
                         .background(.ultraThinMaterial)
                         .clipShape(Capsule())
-                        .padding(7)
+                        .padding(8)
                     }
                 }
                 .overlay(alignment: .bottomLeading) {
@@ -472,18 +539,21 @@ struct WatchView: View {
                             .padding(.vertical, 4)
                             .background(.ultraThinMaterial)
                             .clipShape(Capsule())
-                            .padding(7)
+                            .padding(8)
                     }
                 }
 
-            Text(title)
-                .font(.caption.weight(.bold))
-                .foregroundStyle(Color.lvText)
-                .lineLimit(1)
-            Text(subtitle)
-                .font(.caption2)
-                .foregroundStyle(Color.lvMuted)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.lvText)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 2)
         }
     }
 
@@ -494,8 +564,8 @@ struct WatchView: View {
             .frame(maxWidth: .infinity)
             .padding(40)
             .background(Color.lvCard)
-            .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.lvBorder, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 18))
     }
 
     @MainActor
@@ -621,7 +691,6 @@ struct MovieDetailSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // Cinematic Hero Backdrop
                 ZStack(alignment: .bottomLeading) {
                     Rectangle()
                         .fill(Color.lvSurface)
@@ -861,7 +930,6 @@ struct SeriesDetailSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                // Cinematic Hero Backdrop
                 ZStack(alignment: .bottomLeading) {
                     Rectangle()
                         .fill(Color.lvSurface)
@@ -961,7 +1029,6 @@ struct SeriesDetailSheet: View {
                         }
                     }
 
-                    // Season Tabs
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(sortedSeasons, id: \.self) { sKey in
@@ -978,7 +1045,6 @@ struct SeriesDetailSheet: View {
                         }
                     }
 
-                    // Episodes
                     VStack(spacing: 8) {
                         ForEach(series.seasons[activeSeason] ?? []) { ep in
                             let dur = ep.duration ?? 0
@@ -1233,28 +1299,40 @@ struct WatchPlayerView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
                     if !isPlayingOffline {
-                        Button("Retry with HLS Transcode") {
-                            transcode = true
-                            Task { await setupPlayer(startAt: currentSec) }
+                        HStack(spacing: 10) {
+                            Button("Retry HLS") {
+                                transcode = true
+                                Task { await setupPlayer(startAt: currentSec) }
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.lvIndigo)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+
+                            Button("Try Direct") {
+                                transcode = false
+                                Task { await setupPlayer(startAt: currentSec) }
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.18))
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
                         }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(Color.lvIndigo)
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
                     }
                 }
             } else if let player = player {
                 NativeAVPlayerView(player: player)
                     .padding(.top, 54)
             } else {
-                ProgressView(transcode ? "Starting HLS stream..." : "Loading video...")
+                ProgressView(transcode ? "Preparing video stream..." : "Loading video...")
                     .tint(.white)
                     .foregroundStyle(.white)
             }
 
-            // Subtitle Overlay
             if let subText = activeSubtitleText {
                 VStack {
                     Spacer()
@@ -1281,7 +1359,7 @@ struct WatchPlayerView: View {
                             onDismissed()
                         }
                     } label: {
-                        Image(systemName: "xmark")
+                        Image(systemName: "arrow.left")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(10)

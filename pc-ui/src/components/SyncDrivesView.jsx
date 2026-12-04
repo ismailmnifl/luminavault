@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import {
   HardDrive,
@@ -26,12 +26,16 @@ import {
   CopyCheck,
   KeyRound,
   Power,
+  BarChart3,
+  Calendar,
+  Sparkles,
+  AlertTriangle,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "../api";
 
 function formatBytes(bytes) {
-  if (!bytes) return "0 B";
+  if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
   let val = bytes;
@@ -39,34 +43,111 @@ function formatBytes(bytes) {
     val /= 1024;
     i++;
   }
-  return `${val.toFixed(1)} ${units[i]}`;
+  return `${val.toFixed(i >= 3 ? 2 : 1)} ${units[i]}`;
 }
 
-export default function SyncDrivesView({ onToast, onRefreshAll }) {
+const RESERVED_WIN_NAMES = new Set([
+  "CON", "PRN", "AUX", "NUL",
+  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+  "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+]);
+
+function validateFolderName(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "Folder name cannot be empty.";
+  if (trimmed.length > 64) return "Folder name must be 64 characters or less.";
+  if (/[<>:"/\\|?*\x00-\x1f]/.test(trimmed)) {
+    return 'Cannot contain < > : " / \\ | ? * characters.';
+  }
+  if (trimmed.endsWith(".")) return "Folder name cannot end with a period.";
+  if (RESERVED_WIN_NAMES.has(trimmed.toUpperCase())) {
+    return `"${trimmed}" is a reserved Windows folder name.`;
+  }
+  return null;
+}
+
+function DonutChart({ segments, centerValue, centerLabel, size = 116 }) {
+  const strokeWidth = 13;
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const total = segments.reduce((acc, s) => acc + Math.max(0, s.value || 0), 0);
+
+  let cumulativeOffset = 0;
+
+  return (
+    <div className="relative shrink-0 flex items-center justify-center" style={{ width: size, height: size }}>
+      <svg width={size} height={size} className="-rotate-90">
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={strokeWidth}
+          className="text-slate-200 dark:text-slate-800/80"
+        />
+        {total > 0 &&
+          segments.map((seg, idx) => {
+            const val = Math.max(0, seg.value || 0);
+            if (val <= 0) return null;
+            const segLen = (val / total) * circumference;
+            const dashArray = `${segLen} ${circumference - segLen}`;
+            const dashOffset = -cumulativeOffset;
+            cumulativeOffset += segLen;
+            return (
+              <circle
+                key={idx}
+                cx={size / 2}
+                cy={size / 2}
+                r={radius}
+                fill="none"
+                stroke={seg.color}
+                strokeWidth={strokeWidth}
+                strokeDasharray={dashArray}
+                strokeDashoffset={dashOffset}
+                strokeLinecap="butt"
+                className="transition-all duration-500"
+              />
+            );
+          })}
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none px-2">
+        <span className="text-xs font-bold leading-tight truncate max-w-full">{centerValue}</span>
+        <span className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">{centerLabel}</span>
+      </div>
+    </div>
+  );
+}
+
+export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySettingsChanged }) {
   const [drives, setDrives] = useState([]);
   const [folders, setFolders] = useState([]);
   const [excludedFolders, setExcludedFolders] = useState([]);
   const [aiStatus, setAiStatus] = useState({});
   const [syncStats, setSyncStats] = useState({ total_synced: 0, by_device: [], recent: [] });
+  const [libraryStats, setLibraryStats] = useState(null);
   const [qrInfo, setQrInfo] = useState(null);
   const [health, setHealth] = useState(null);
 
   const [tmdbKey, setTmdbKey] = useState("");
   const [uploadDrive, setUploadDrive] = useState("D:\\");
-  const [uploadFolder, setUploadFolder] = useState("iPhone 17 Pro Max");
+  const [uploadFolder, setUploadFolder] = useState("");
+  const [savedUploadFolder, setSavedUploadFolder] = useState("");
   const [autostart, setAutostart] = useState(false);
   const [requireApiKey, setRequireApiKey] = useState(false);
+  const [showTimelineGrouping, setShowTimelineGrouping] = useState(true);
+  const [showMemories, setShowMemories] = useState(true);
 
   // Duplicate Finder state
   const [dupGroups, setDupGroups] = useState([]);
   const [dupReclaimable, setDupReclaimable] = useState(0);
   const [dupLoading, setDupLoading] = useState(false);
   const [dupScanned, setDupScanned] = useState(false);
-  const [dupConfirm, setDupConfirm] = useState(null); // { ids, bytesLabel, count }
+  const [dupConfirm, setDupConfirm] = useState(null);
 
   // Visual Folder Picker Modal
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [pickerMode, setPickerMode] = useState("watched"); // 'watched' | 'excluded'
+  const [pickerMode, setPickerMode] = useState("watched");
   const [browsePath, setBrowsePath] = useState("D:\\");
   const [browseParent, setBrowseParent] = useState(null);
   const [browseDirs, setBrowseDirs] = useState([]);
@@ -78,26 +159,35 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [drv, fld, excl, ai, setRes, stats, qr, hlth] = await Promise.all([
+      const [drv, fld, excl, ai, setRes, stats, libStats, qr, hlth] = await Promise.all([
         api.drives(),
         api.listFolders(),
         api.listExcludedFolders(),
         api.aiStatus(),
         api.getSettings(),
         api.syncStats(),
+        api.stats(),
         api.qrInfo(),
         api.health(),
       ]);
+      const detectedPhone = hlth?.phone?.name || "iPhone";
+      const resolvedFolder = setRes.default_upload_folder || detectedPhone;
       setDrives(drv.drives || []);
       setFolders(fld.folders || []);
       setExcludedFolders(excl.folders || []);
       setAiStatus(ai || {});
       setTmdbKey(setRes.tmdb_api_key || "");
       setUploadDrive(setRes.default_upload_drive || drv.drives?.[0]?.mountpoint || "D:\\");
-      setUploadFolder(setRes.default_upload_folder || "iPhone 17 Pro Max");
+      setUploadFolder(resolvedFolder);
+      setSavedUploadFolder(resolvedFolder);
       setAutostart(Boolean(setRes.autostart));
       setRequireApiKey(Boolean(setRes.require_api_key));
+      setShowTimelineGrouping(
+        setRes.show_timeline_grouping !== undefined ? Boolean(setRes.show_timeline_grouping) : true
+      );
+      setShowMemories(setRes.show_memories !== undefined ? Boolean(setRes.show_memories) : true);
       setSyncStats(stats || { total_synced: 0, by_device: [], recent: [] });
+      setLibraryStats(libStats || null);
       setQrInfo(qr || null);
       setHealth(hlth || null);
     } catch (err) {
@@ -209,20 +299,55 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
     }
   };
 
+  const handleToggleDisplayPref = async (key, value) => {
+    const nextTl = key === "show_timeline_grouping" ? value : showTimelineGrouping;
+    const nextMem = key === "show_memories" ? value : showMemories;
+    if (key === "show_timeline_grouping") setShowTimelineGrouping(value);
+    if (key === "show_memories") setShowMemories(value);
+    onDisplaySettingsChanged?.(nextTl, nextMem);
+    try {
+      await api.updateSettings({ [key]: value });
+      onToast?.(
+        key === "show_timeline_grouping"
+          ? `Date grouping & timeline scrubber ${value ? "enabled" : "disabled"}`
+          : `"On This Day" Memories banner ${value ? "enabled" : "hidden"}`,
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
+  const folderError = useMemo(() => validateFolderName(uploadFolder), [uploadFolder]);
+  const folderChanged =
+    savedUploadFolder && uploadFolder.trim() && uploadFolder.trim() !== savedUploadFolder;
+
   const handleSaveSettings = async (e) => {
     e.preventDefault();
+    const err = validateFolderName(uploadFolder);
+    if (err) {
+      onToast?.(err, "error");
+      return;
+    }
+    const cleanFolder = uploadFolder.trim();
     try {
       await api.updateSettings({
         tmdb_api_key: tmdbKey,
         default_upload_drive: uploadDrive,
-        default_upload_folder: uploadFolder,
+        default_upload_folder: cleanFolder,
         autostart,
         require_api_key: requireApiKey,
+        show_timeline_grouping: showTimelineGrouping,
+        show_memories: showMemories,
       });
+      setUploadFolder(cleanFolder);
+      setSavedUploadFolder(cleanFolder);
+      onDisplaySettingsChanged?.(showTimelineGrouping, showMemories);
       setQrInfo(await api.qrInfo());
-      onToast?.("Settings, Autostart & QR Security saved", "success");
-    } catch (err) {
-      onToast?.(err.message, "error");
+      onRefreshAll?.();
+      onToast?.("Settings, Sync Target & QR Code updated", "success");
+    } catch (err2) {
+      onToast?.(err2.message, "error");
     }
   };
 
@@ -274,6 +399,37 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
   };
 
   const ts = health?.tailscale || {};
+  const detectedPhoneName = health?.phone?.name || qrInfo?.folder || "My iPhone";
+  const pcStats = libraryStats?.pc;
+  const phoneStats = libraryStats?.phone;
+
+  // Chart segments for iPhone & PC
+  const phoneOtherBytes = phoneStats?.device_total_bytes
+    ? Math.max(
+        0,
+        phoneStats.device_total_bytes -
+          (phoneStats.device_free_bytes || 0) -
+          (phoneStats.total_bytes || 0)
+      )
+    : 0;
+
+  const phoneSegments = phoneStats
+    ? [
+        { label: "Photos", value: phoneStats.photos_bytes || 0, color: "#6366f1" },
+        { label: "Videos", value: phoneStats.videos_bytes || 0, color: "#06b6d4" },
+        { label: "Apps & iOS", value: phoneOtherBytes, color: "#64748b" },
+        { label: "Free", value: phoneStats.device_free_bytes || 0, color: "#10b981" },
+      ]
+    : [];
+
+  const pcSegments = pcStats
+    ? [
+        { label: "Photos", value: pcStats.photos_bytes || 0, color: "#6366f1" },
+        { label: "Videos", value: pcStats.videos_bytes || 0, color: "#06b6d4" },
+        { label: "Vault", value: pcStats.private_bytes || 0, color: "#f43f5e" },
+        { label: "Watch", value: pcStats.watch_bytes || 0, color: "#f59e0b" },
+      ]
+    : [];
 
   return (
     <div className="space-y-6">
@@ -281,15 +437,15 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
       {qrInfo && (
         <div className="glass-card p-5 flex flex-col sm:flex-row items-center gap-6 border-indigo-500/30">
           <div className="p-3.5 rounded-2xl bg-white shadow-md shrink-0">
-            <QRCodeSVG value={qrInfo.qr_url} size={148} level="M" />
+            <QRCodeSVG value={qrInfo.qr_url} size={140} level="M" />
           </div>
           <div className="flex-1 space-y-2 text-center sm:text-left">
             <div className="flex items-center justify-center sm:justify-start gap-2">
               <QrCode className="w-4 h-4 text-indigo-500" />
-              <h3 className="text-sm font-bold">Scan QR Code to Pair Your iPhone Automatically</h3>
+              <h3 className="text-sm font-bold">Pair Your Phone via QR Code</h3>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Point your iPhone Camera (or tap <strong>Scan QR</strong> inside the LuminaVault iOS app) at this code. It automatically saves your Tailscale URL, Drive (<strong>{qrInfo.drive}</strong>), Phone Folder (<strong>{qrInfo.folder}</strong>), and Pairing Security Key—no typing required.
+              Scan with the LuminaVault iOS app to auto-configure your Tailscale URL, Drive (<strong>{qrInfo.drive}</strong>), Backup Folder (<strong>{qrInfo.folder}</strong>), and Security Key.
             </p>
             <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1 text-[11px]">
               <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 font-mono">
@@ -313,6 +469,195 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
           </div>
         </div>
       )}
+
+      {/* Tasteful Storage & Media Stats with Donut Charts */}
+      {pcStats && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* iPhone Chart Card */}
+          <div className="glass-card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center">
+                  <Smartphone className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold">
+                    {phoneStats?.device_name || detectedPhoneName}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {phoneStats
+                      ? `${phoneStats.phone_total.toLocaleString()} items • ${formatBytes(phoneStats.total_bytes || 0)}`
+                      : "Waiting for iPhone scan"}
+                  </p>
+                </div>
+              </div>
+              {phoneStats && (
+                <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-[11px] font-semibold">
+                  {phoneStats.synced_count ?? 0} Synced
+                </span>
+              )}
+            </div>
+
+            {phoneStats ? (
+              <div className="flex items-center gap-6">
+                <DonutChart
+                  segments={phoneSegments}
+                  centerValue={formatBytes(phoneStats.device_free_bytes || phoneStats.total_bytes || 0)}
+                  centerLabel={phoneStats.device_free_bytes ? "Free" : "Media"}
+                />
+                <div className="flex-1 space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#6366f1]" />
+                      Photos ({(phoneStats.photos_count ?? 0).toLocaleString()})
+                    </span>
+                    <span className="font-mono font-semibold">{formatBytes(phoneStats.photos_bytes || 0)}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                      <span className="w-2.5 h-2.5 rounded-full bg-[#06b6d4]" />
+                      Videos ({(phoneStats.videos_count ?? 0).toLocaleString()})
+                    </span>
+                    <span className="font-mono font-semibold">{formatBytes(phoneStats.videos_bytes || 0)}</span>
+                  </div>
+                  {phoneOtherBytes > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-2 text-slate-500">
+                        <span className="w-2.5 h-2.5 rounded-full bg-[#64748b]" />
+                        Apps &amp; iOS
+                      </span>
+                      <span className="font-mono text-slate-400">{formatBytes(phoneOtherBytes)}</span>
+                    </div>
+                  )}
+                  {phoneStats.device_free_bytes > 0 && (
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-2 text-emerald-500">
+                        <span className="w-2.5 h-2.5 rounded-full bg-[#10b981]" />
+                        Available
+                      </span>
+                      <span className="font-mono text-emerald-400 font-semibold">
+                        {formatBytes(phoneStats.device_free_bytes)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 py-4">
+                Open the LuminaVault iPhone app and tap Scan Library to populate live device storage charts.
+              </p>
+            )}
+          </div>
+
+          {/* PC Library Chart Card */}
+          <div className="glass-card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-cyan-500/15 text-cyan-400 flex items-center justify-center">
+                  <BarChart3 className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-semibold">PC Library Breakdown</h3>
+                  <p className="text-[11px] text-slate-500">
+                    {(pcStats.photos_count + pcStats.videos_count + pcStats.private_count).toLocaleString()} media •{" "}
+                    {(pcStats.movies_count + pcStats.series_episodes_count + pcStats.anime_episodes_count).toLocaleString()} watch
+                  </p>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-indigo-500/15 text-indigo-400 text-[11px] font-semibold">
+                {formatBytes(pcStats.grand_total_bytes)}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-6">
+              <DonutChart
+                segments={pcSegments}
+                centerValue={formatBytes(pcStats.grand_total_bytes)}
+                centerLabel="Total"
+              />
+              <div className="flex-1 space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#6366f1]" />
+                    Photos ({pcStats.photos_count.toLocaleString()})
+                  </span>
+                  <span className="font-mono font-semibold">{formatBytes(pcStats.photos_bytes)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#06b6d4]" />
+                    Videos ({pcStats.videos_count.toLocaleString()})
+                  </span>
+                  <span className="font-mono font-semibold">{formatBytes(pcStats.videos_bytes)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#f43f5e]" />
+                    Private Vault ({pcStats.private_count.toLocaleString()})
+                  </span>
+                  <span className="font-mono font-semibold">{formatBytes(pcStats.private_bytes)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#f59e0b]" />
+                    Watch ({(pcStats.movies_count + pcStats.series_episodes_count + pcStats.anime_episodes_count).toLocaleString()})
+                  </span>
+                  <span className="font-mono font-semibold">{formatBytes(pcStats.watch_bytes)}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Library Display Preferences */}
+      <div className="glass-card p-5 space-y-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-indigo-500/15 text-indigo-500 flex items-center justify-center">
+            <Calendar className="w-4 h-4" />
+          </div>
+          <div>
+            <h3 className="text-sm font-semibold">Library Display Preferences</h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Control date timeline grouping and Memories visibility.
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          <label className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold">Group by Date &amp; Timeline Scrubber</p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Month headers + right-side year scrubber
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={showTimelineGrouping}
+              onChange={(e) => handleToggleDisplayPref("show_timeline_grouping", e.target.checked)}
+              className="w-4 h-4 accent-indigo-600 rounded shrink-0"
+            />
+          </label>
+
+          <label className="p-3.5 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 cursor-pointer">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-400" /> Show "On This Day" Memories
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Top carousel of memories from previous years
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={showMemories}
+              onChange={(e) => handleToggleDisplayPref("show_memories", e.target.checked)}
+              className="w-4 h-4 accent-indigo-600 rounded shrink-0"
+            />
+          </label>
+        </div>
+      </div>
 
       {/* PC Drives + Tailscale Mesh Card */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -596,7 +941,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
         )}
       </div>
 
-      {/* AI Hardware Queue + Sync & TMDB Settings */}
+      {/* AI Hardware Queue + Sync Destination & Security Settings */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="glass-card p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -668,6 +1013,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
           </div>
         </div>
 
+        {/* Sync Target (with Checks & Balances) + Security & TMDB */}
         <form onSubmit={handleSaveSettings} className="glass-card p-5 space-y-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">
@@ -675,7 +1021,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
                 <Smartphone className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="text-sm font-semibold">iPhone Sync Target, Security &amp; TMDB</h3>
+                <h3 className="text-sm font-semibold">Sync Destination, Security &amp; TMDB</h3>
                 <p className="text-[11px] text-slate-500">
                   {syncStats.total_synced} files synced • Tailscale: {ts.tailscale_url || "Pending"}
                 </p>
@@ -689,13 +1035,13 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
               }}
               className="flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-xs"
             >
-              <Bell className="w-3.5 h-3.5 text-indigo-500" /> Ping iPhone
+              <Bell className="w-3.5 h-3.5 text-indigo-500" /> Ping Phone
             </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="text-[11px] text-slate-500 block">Destination Drive</label>
+              <label className="text-[11px] text-slate-500 block">Sync Destination Drive</label>
               <select
                 value={uploadDrive}
                 onChange={(e) => setUploadDrive(e.target.value)}
@@ -709,19 +1055,54 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
               </select>
             </div>
             <div>
-              <label className="text-[11px] text-slate-500 block">Phone Folder Name</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] text-slate-500 block">Target Phone Folder Name</label>
+                {health?.phone?.name && health.phone.name !== uploadFolder && (
+                  <button
+                    type="button"
+                    onClick={() => setUploadFolder(health.phone.name)}
+                    className="text-[10px] text-indigo-400 hover:underline font-medium"
+                  >
+                    Use "{health.phone.name}"
+                  </button>
+                )}
+              </div>
               <input
                 value={uploadFolder}
                 onChange={(e) => setUploadFolder(e.target.value)}
-                placeholder="iPhone 17 Pro Max"
-                className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs outline-none focus:border-indigo-500"
+                maxLength={64}
+                placeholder={detectedPhoneName}
+                className={`mt-1 w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border text-xs outline-none ${
+                  folderError
+                    ? "border-rose-500 focus:border-rose-500"
+                    : "border-slate-200 dark:border-slate-800 focus:border-indigo-500"
+                }`}
               />
             </div>
           </div>
 
+          {folderError ? (
+            <p className="text-[11px] text-rose-400 flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              {folderError}
+            </p>
+          ) : (
+            <div className="space-y-1">
+              <p className="text-[11px] text-slate-500 font-mono truncate">
+                Path: <span className="text-indigo-400">{uploadDrive}LuminaVaultBackups\{uploadFolder.trim()}</span>
+              </p>
+              {folderChanged && (
+                <p className="text-[11px] text-amber-400 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  Existing backups remain in "{savedUploadFolder}"; new uploads will go to "{uploadFolder.trim()}".
+                </p>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="text-[11px] text-slate-500 block">
-              TMDB API Key / v4 Token (Optional — Movies, Series &amp; Anime already fetch free posters!)
+              TMDB API Key / v4 Token (Optional — free posters already enabled)
             </label>
             <input
               type="password"
@@ -732,7 +1113,6 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
             />
           </div>
 
-          {/* Windows Autostart + QR Security Key Toggles */}
           <div className="space-y-2.5 pt-1 border-t border-slate-200 dark:border-slate-800">
             <label className="flex items-center justify-between text-xs cursor-pointer">
               <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
@@ -763,14 +1143,15 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
 
           <button
             type="submit"
-            className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+            disabled={Boolean(folderError)}
+            className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-45 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
           >
             <Check className="w-4 h-4" /> Save Settings &amp; Update QR
           </button>
         </form>
       </div>
 
-      {/* Duplicate Permanent Delete Confirmation Modal (Portal covers full viewport) */}
+      {/* Duplicate Permanent Delete Confirmation Modal */}
       {dupConfirm &&
         createPortal(
           <div
@@ -894,7 +1275,6 @@ export default function SyncDrivesView({ onToast, onRefreshAll }) {
                 <span className="truncate font-mono text-[11px]">{browsePath}</span>
               </div>
 
-              {/* Create New Folder Right Here */}
               <div className="flex gap-2">
                 <input
                   value={newFolderName}

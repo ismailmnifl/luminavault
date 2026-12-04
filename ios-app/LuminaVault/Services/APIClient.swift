@@ -49,7 +49,6 @@ final class APIClient: @unchecked Sendable {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 300
-        // Fail fast when the PC is unreachable so the app can show "PC Offline"
         cfg.waitsForConnectivity = false
         cfg.urlCache = URLCache(
             memoryCapacity: 40 * 1024 * 1024,
@@ -112,7 +111,6 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// URL that also carries the pairing key (and vault token) in the query string.
-    /// Needed by AVPlayer / HLS, which cannot always send custom headers.
     func authenticatedURL(for pathOrURL: String, vaultToken: String? = nil) -> URL? {
         guard let url = fullURL(for: pathOrURL),
               var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -148,7 +146,6 @@ final class APIClient: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = timeout
-        // API answers must always be fresh
         req.cachePolicy = .reloadIgnoringLocalCacheData
         let headers = authHeaders(vaultToken: vaultToken, contentType: body != nil ? "application/json" : nil)
         for (k, v) in headers {
@@ -196,9 +193,13 @@ final class APIClient: @unchecked Sendable {
         try await send(path, method: method, body: body, vaultToken: vaultToken, timeout: 30)
     }
 
-    // MARK: - Health & Config
+    // MARK: - Health, Stats & Config
     func health() async throws -> HealthResponse {
         try await request("/api/health", timeout: 8)
+    }
+
+    func getStats() async throws -> LibraryStatsResponse {
+        try await request("/api/stats", timeout: 20)
     }
 
     func drives() async throws -> DrivesResponse {
@@ -215,8 +216,18 @@ final class APIClient: @unchecked Sendable {
     }
 
     // MARK: - Sync endpoints
-    /// Tells the PC the exact numbers measured on the iPhone so both screens agree.
-    func reportPhone(total: Int, synced: Int?, pending: Int?) async throws {
+    func reportPhone(
+        total: Int,
+        synced: Int?,
+        pending: Int?,
+        photosCount: Int? = nil,
+        videosCount: Int? = nil,
+        photosBytes: Int64? = nil,
+        videosBytes: Int64? = nil,
+        totalBytes: Int64? = nil,
+        deviceTotalBytes: Int64? = nil,
+        deviceFreeBytes: Int64? = nil
+    ) async throws {
         let snap = ConfigMirror.shared.snapshot
         var dict: [String: Any] = [
             "device_name": snap.deviceName,
@@ -225,6 +236,13 @@ final class APIClient: @unchecked Sendable {
         ]
         if let synced = synced { dict["synced_count"] = synced }
         if let pending = pending { dict["pending_count"] = pending }
+        if let photosCount = photosCount { dict["phone_photos_count"] = photosCount }
+        if let videosCount = videosCount { dict["phone_videos_count"] = videosCount }
+        if let photosBytes = photosBytes { dict["phone_photos_bytes"] = photosBytes }
+        if let videosBytes = videosBytes { dict["phone_videos_bytes"] = videosBytes }
+        if let totalBytes = totalBytes { dict["phone_total_bytes"] = totalBytes }
+        if let deviceTotalBytes = deviceTotalBytes { dict["device_total_bytes"] = deviceTotalBytes }
+        if let deviceFreeBytes = deviceFreeBytes { dict["device_free_bytes"] = deviceFreeBytes }
         let data = try JSONSerialization.data(withJSONObject: dict)
         try await requestVoid("/api/sync/phone-report", method: "POST", body: data)
     }
@@ -247,14 +265,11 @@ final class APIClient: @unchecked Sendable {
         return try await request("/api/sync/verify-backed-up", method: "POST", body: payload, timeout: 45)
     }
 
-    /// How many bytes of an interrupted upload the PC already holds (for resuming).
     func streamStatus(uploadId: String) async throws -> StreamStatusResponse {
         let enc = HeaderCoding.encode(uploadId)
         return try await request("/api/sync/stream-status?upload_id=\(enc)", timeout: 15)
     }
 
-    /// Builds the request used by the background uploader (see BackgroundUploader.swift).
-    /// The body is NOT included here: the background session streams it from a file.
     func makeStreamUploadRequest(
         uploadId: String,
         filename: String,
@@ -297,7 +312,6 @@ final class APIClient: @unchecked Sendable {
     // MARK: - Media Library, Memories, Places & Duplicates
     func listSources() async throws -> SourcesResponse {
         let res: SourcesResponse = try await request("/api/sources")
-        // Safety net: merge any "iPhone+17+Pro+Max" style duplicates
         var merged: [String: Int] = [:]
         var order: [String] = []
         for src in res.sources {
@@ -350,7 +364,6 @@ final class APIClient: @unchecked Sendable {
             items.append(URLQueryItem(name: "semantic", value: semantic ? "true" : "false"))
         }
         comps.queryItems = items
-        // "+" must be sent as %2B or the server reads it as a space
         let qs = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
         return try await request("/api/media?\(qs)")
     }
@@ -413,12 +426,10 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/movies/\(movieId)/progress", method: "POST", body: data)
     }
 
-    /// Asks the PC to convert a movie into iPhone-friendly HLS and returns the playlist URL.
     func startHLS(movieId: Int, startAt: Double) async throws -> HLSStartResponse {
         try await request("/api/movies/\(movieId)/hls?t=\(Int(max(0, startAt)))", method: "POST", timeout: 90)
     }
 
-    /// Stops an active FFmpeg HLS transcode session on the PC immediately.
     func stopHLS(playlistUrl: String) async {
         let cleanPath = URL(string: playlistUrl)?.path ?? playlistUrl
         let parts = cleanPath.split(separator: "/").map(String.init)
@@ -428,7 +439,6 @@ final class APIClient: @unchecked Sendable {
         try? await requestVoid("/api/hls/\(sessionId)", method: "DELETE")
     }
 
-    /// Fetches WebVTT subtitle text for a movie/episode.
     func fetchSubtitles(pathOrURL: String) async -> String? {
         guard let url = fullURL(for: pathOrURL) else { return nil }
         var req = URLRequest(url: url)
@@ -479,7 +489,6 @@ final class APIClient: @unchecked Sendable {
     }
 
     // MARK: - Downloads (save to iPhone Photos)
-    /// Downloads a file from the PC into a temporary file with the given extension.
     func downloadToTemp(pathOrURL: String, vaultToken: String? = nil, fileExtension: String) async throws -> URL {
         guard let url = authenticatedURL(for: pathOrURL, vaultToken: vaultToken) else {
             throw APIError.invalidURL
@@ -532,7 +541,6 @@ final class ImageMemoryCache {
     static let shared = ImageMemoryCache()
 
     private let publicCache = NSCache<NSString, UIImage>()
-    /// Private Vault pictures live in their own cache so they can be wiped on lock.
     private let vaultCache = NSCache<NSString, UIImage>()
 
     private init() {
@@ -562,7 +570,6 @@ final class ImageMemoryCache {
 }
 
 // MARK: - Layout-safe authenticated image
-/// Always fills exactly the frame it is given and clips anything that sticks out.
 struct AuthAsyncImage: View {
     let pathOrURL: String?
     var vaultToken: String? = nil

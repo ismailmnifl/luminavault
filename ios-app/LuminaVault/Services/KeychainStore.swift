@@ -57,18 +57,12 @@ enum KeychainHelper {
 }
 
 // MARK: - Label cleanup
-/// Old QR codes / Shortcuts encoded spaces as "+", which created a second
-/// "iPhone+17+Pro+Max" folder on the PC. Every folder / device name goes
-/// through this so only "iPhone 17 Pro Max" is ever used.
 func lvCleanLabel(_ raw: String) -> String {
     raw.replacingOccurrences(of: "+", with: " ")
         .trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 // MARK: - Thread-safe config copy (for background upload callbacks)
-/// Background URLSession callbacks arrive on a background queue, possibly before
-/// the UI exists. This lock-protected copy lets them read the PC address and key
-/// without touching the main actor.
 struct ConfigSnapshot: Sendable {
     var pcUrl: String
     var apiKey: String
@@ -148,7 +142,6 @@ final class AppConfig: ObservableObject {
 
     @Published var targetFolder: String {
         didSet {
-            // Never allow a "+" in the folder name (see lvCleanLabel)
             if targetFolder.contains("+") {
                 targetFolder = targetFolder.replacingOccurrences(of: "+", with: " ")
             }
@@ -178,8 +171,6 @@ final class AppConfig: ObservableObject {
         }
     }
 
-    /// Plays an inaudible sound while a sync is running so iOS keeps the app
-    /// alive when the screen is locked.
     @Published var keepAliveWhileSyncing: Bool {
         didSet {
             UserDefaults.standard.set(keepAliveWhileSyncing, forKey: "lv_keep_alive")
@@ -197,6 +188,28 @@ final class AppConfig: ObservableObject {
 
     @Published var peopleSort: PeopleSort {
         didSet { UserDefaults.standard.set(peopleSort.rawValue, forKey: "lv_people_sort") }
+    }
+
+    @Published var showTimelineGrouping: Bool {
+        didSet { UserDefaults.standard.set(showTimelineGrouping, forKey: "lv_show_timeline_grouping") }
+    }
+
+    @Published var showMemories: Bool {
+        didSet { UserDefaults.standard.set(showMemories, forKey: "lv_show_memories") }
+    }
+
+    @Published var protectFavorites: Bool {
+        didSet { UserDefaults.standard.set(protectFavorites, forKey: "lv_protect_favorites") }
+    }
+
+    @Published var protectedAlbumId: String {
+        didSet { UserDefaults.standard.set(protectedAlbumId, forKey: "lv_protected_album_id") }
+    }
+
+    @Published var protectedAssetIds: Set<String> {
+        didSet {
+            UserDefaults.standard.set(Array(protectedAssetIds), forKey: "lv_protected_asset_ids")
+        }
     }
 
     var isConfigured: Bool {
@@ -224,8 +237,12 @@ final class AppConfig: ObservableObject {
         self.librarySort = MediaSort(rawValue: d.string(forKey: "lv_library_sort") ?? "") ?? .newest
         self.peopleSort = PeopleSort(rawValue: d.string(forKey: "lv_people_sort") ?? "") ?? .mostPhotos
 
-        // Save cleaned values so the "+" never comes back and the background
-        // uploader sees the same device name as the UI.
+        self.showTimelineGrouping = d.object(forKey: "lv_show_timeline_grouping") as? Bool ?? false
+        self.showMemories = d.object(forKey: "lv_show_memories") as? Bool ?? true
+        self.protectFavorites = d.object(forKey: "lv_protect_favorites") as? Bool ?? true
+        self.protectedAlbumId = d.string(forKey: "lv_protected_album_id") ?? ""
+        self.protectedAssetIds = Set(d.stringArray(forKey: "lv_protected_asset_ids") ?? [])
+
         d.set(self.deviceName, forKey: "lv_device_name")
         d.set(self.targetFolder, forKey: "lv_target_folder")
         syncMirror()

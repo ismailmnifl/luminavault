@@ -23,8 +23,9 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  // System, QR & Drives
+  // System, QR, Stats & Drives
   health: () => request("/api/health"),
+  stats: () => request("/api/stats"),
   qrInfo: () => request("/api/qr-info"),
   drives: () => request("/api/drives"),
   browseFs: (path) => request(`/api/fs/browse?path=${encodeURIComponent(path)}`),

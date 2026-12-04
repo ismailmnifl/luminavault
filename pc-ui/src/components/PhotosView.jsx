@@ -2,24 +2,22 @@ import React, { useEffect, useState, useCallback, useRef, useMemo } from "react"
 import { createPortal } from "react-dom";
 import {
   Image as ImageIcon,
-  Video,
   Sparkles,
   Lock,
   Play,
   X,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   Check,
   FolderOpen,
   Calendar,
   Camera,
   HardDrive,
   CheckSquare,
-  Square,
   Trash2,
   Smartphone,
   CheckCircle2,
-  Clock,
   Loader2,
   CloudUpload,
   CircleDot,
@@ -27,7 +25,6 @@ import {
   ExternalLink,
   AlertTriangle,
   Film,
-  ArrowUpDown,
   MapPin,
 } from "lucide-react";
 import { api } from "../api";
@@ -66,30 +63,28 @@ function buildDateSections(items) {
   items.forEach((item, globalIdx) => {
     let key = "undated";
     let title = "Undated";
-    let shortLabel = "—";
+    let year = "";
 
     if (item.taken_at) {
       const d = new Date(item.taken_at);
       if (!isNaN(d.getTime())) {
         const ds = d.toDateString();
+        year = String(d.getFullYear());
         if (ds === todayStr) {
           key = "today";
           title = "Today";
-          shortLabel = "Today";
         } else if (ds === yestStr) {
           key = "yesterday";
           title = "Yesterday";
-          shortLabel = "Yest";
         } else {
-          key = `${d.getFullYear()}-${d.getMonth()}`;
+          key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
           title = d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-          shortLabel = d.toLocaleDateString(undefined, { month: "short", year: "2-digit" });
         }
       }
     }
 
     if (!map.has(key)) {
-      const sec = { key, title, shortLabel, entries: [] };
+      const sec = { key, title, year, entries: [] };
       map.set(key, sec);
       sections.push(sec);
     }
@@ -106,6 +101,8 @@ export default function PhotosView({
   onToast,
   currentPhoneOnly = false,
   health = null,
+  showTimelineGrouping = true,
+  showMemories = true,
   onMediaChanged,
 }) {
   const [mediaType, setMediaType] = useState("all");
@@ -135,18 +132,19 @@ export default function PhotosView({
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
-  // Sync destination picker & large videos list right inside Current Phone tab
-  const [drives, setDrives] = useState([]);
-  const [syncDrive, setSyncDrive] = useState("D:\\");
-  const [syncFolder, setSyncFolder] = useState("iPhone 17 Pro Max");
-  const [savingSyncTarget, setSavingSyncTarget] = useState(false);
   const [largeVideos, setLargeVideos] = useState([]);
+  const [activeYear, setActiveYear] = useState(null);
 
   const sentinelRef = useRef(null);
   const lastFilterKeyRef = useRef("");
-  const currentPhoneLabel = health?.current_phone_folder || "iPhone 17 Pro Max";
+
+  const dynamicPhoneName =
+    health?.phone?.name || health?.current_phone_folder || "My iPhone";
+  const currentPhoneFolder =
+    health?.current_phone_folder || health?.phone?.name || "iPhone";
 
   const useTimeline =
+    showTimelineGrouping &&
     (sortOrder === "newest" || sortOrder === "oldest") &&
     !(semanticMode && Boolean(searchQuery?.trim()));
 
@@ -154,6 +152,25 @@ export default function PhotosView({
     () => (useTimeline ? buildDateSections(items) : []),
     [useTimeline, items]
   );
+
+  // Build unique year markers for the right-side timeline rail
+  const yearMarkers = useMemo(() => {
+    const seen = new Set();
+    const list = [];
+    for (const sec of dateSections) {
+      if (sec.year && !seen.has(sec.year)) {
+        seen.add(sec.year);
+        list.push({ year: sec.year, sectionKey: sec.key, title: sec.title });
+      }
+    }
+    return list;
+  }, [dateSections]);
+
+  useEffect(() => {
+    if (yearMarkers.length > 0 && !activeYear) {
+      setActiveYear(yearMarkers[0].year);
+    }
+  }, [yearMarkers, activeYear]);
 
   const loadSources = useCallback(async () => {
     try {
@@ -165,7 +182,7 @@ export default function PhotosView({
   }, []);
 
   const loadMemories = useCallback(async () => {
-    if (currentPhoneOnly) return;
+    if (currentPhoneOnly || !showMemories) return;
     try {
       const res = await api.listMemories(25);
       setMemories(res.items || []);
@@ -173,7 +190,7 @@ export default function PhotosView({
     } catch {
       // ignore
     }
-  }, [currentPhoneOnly]);
+  }, [currentPhoneOnly, showMemories]);
 
   const openPlacesModal = async () => {
     setPlacesOpen(true);
@@ -204,33 +221,8 @@ export default function PhotosView({
   }, [currentPhoneOnly]);
 
   useEffect(() => {
-    if (!currentPhoneOnly) return;
-    Promise.all([api.drives(), api.getSyncConfig()])
-      .then(([drv, cfg]) => {
-        setDrives(drv.drives || []);
-        setSyncDrive(cfg.drive || drv.drives?.[0]?.mountpoint || "D:\\");
-        setSyncFolder(cfg.folder_name || "iPhone 17 Pro Max");
-      })
-      .catch(() => {});
     loadLargeVideos();
   }, [currentPhoneOnly, refreshTick, loadLargeVideos]);
-
-  const handleSavePhoneTarget = async (e) => {
-    e.preventDefault();
-    setSavingSyncTarget(true);
-    try {
-      await api.saveSyncConfig(syncDrive, syncFolder.trim() || "iPhone 17 Pro Max");
-      onToast?.(
-        `Sync destination updated to ${syncDrive}LuminaVaultBackups\\${syncFolder.trim()}`,
-        "success"
-      );
-      onMediaChanged?.();
-    } catch (err) {
-      onToast?.(err.message, "error");
-    } finally {
-      setSavingSyncTarget(false);
-    }
-  };
 
   const fetchPage = useCallback(
     async (offsetVal, append = false, silent = false) => {
@@ -239,7 +231,7 @@ export default function PhotosView({
 
       try {
         const effectiveSource = currentPhoneOnly
-          ? currentPhoneLabel
+          ? currentPhoneFolder
           : activeSource !== "All"
           ? activeSource
           : undefined;
@@ -292,7 +284,7 @@ export default function PhotosView({
       sortOrder,
       activeSource,
       currentPhoneOnly,
-      currentPhoneLabel,
+      currentPhoneFolder,
       searchQuery,
       semanticMode,
       onToast,
@@ -305,11 +297,21 @@ export default function PhotosView({
   }, [loadSources, loadMemories, refreshTick]);
 
   useEffect(() => {
-    const filterKey = `${mediaType}|${sortOrder}|${activeSource}|${currentPhoneOnly}|${currentPhoneLabel}|${searchQuery}|${semanticMode}`;
+    const filterKey = `${mediaType}|${sortOrder}|${activeSource}|${currentPhoneOnly}|${currentPhoneFolder}|${searchQuery}|${semanticMode}`;
     const isFilterChange = lastFilterKeyRef.current !== filterKey;
     lastFilterKeyRef.current = filterKey;
     fetchPage(0, false, !isFilterChange);
-  }, [fetchPage, refreshTick, mediaType, sortOrder, activeSource, currentPhoneOnly, currentPhoneLabel, searchQuery, semanticMode]);
+  }, [
+    fetchPage,
+    refreshTick,
+    mediaType,
+    sortOrder,
+    activeSource,
+    currentPhoneOnly,
+    currentPhoneFolder,
+    searchQuery,
+    semanticMode,
+  ]);
 
   useEffect(() => {
     const el = sentinelRef.current;
@@ -454,6 +456,13 @@ export default function PhotosView({
     }
   };
 
+  const scrollToSection = (sectionKey, year) => {
+    setActiveYear(year);
+    document
+      .getElementById(`lv-sec-${sectionKey}`)
+      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
   const selectedItem = selectedIndex !== null ? items[selectedIndex] : null;
 
   useEffect(() => {
@@ -469,9 +478,7 @@ export default function PhotosView({
   }, [selectedIndex, items.length]);
 
   const phoneSync = health?.phone_sync || {};
-  const phoneFolderSyncedCount = phoneSync.synced_count ?? health?.counts?.current_phone ?? 0;
-  const totalBackedUp = phoneSync.total_backed_up ?? phoneFolderSyncedCount;
-  const duplicatesBackedUp = phoneSync.duplicates_backed_up || 0;
+  const totalBackedUp = phoneSync.total_backed_up ?? phoneSync.synced_count ?? 0;
   const phoneReportedTotal = phoneSync.phone_total;
   const phoneRemaining = phoneSync.remaining;
   const phoneAiDone = health?.counts?.current_phone_ai_done || 0;
@@ -482,14 +489,15 @@ export default function PhotosView({
 
   const renderMediaCard = (item, idx) => {
     const isChecked = selectedIds.has(item.id);
+    const isRaw = item.filename?.toLowerCase().endsWith(".dng");
     return (
       <div
         key={item.id}
         onClick={() => (selectMode ? toggleSelectId(item.id) : setSelectedIndex(idx))}
-        className={`group relative aspect-square rounded-2xl overflow-hidden bg-slate-200 dark:bg-slate-900 cursor-pointer border transition-all ${
+        className={`group relative aspect-square rounded-xl overflow-hidden bg-slate-200 dark:bg-[#131926] cursor-pointer border transition-all ${
           isChecked
-            ? "border-indigo-500 ring-4 ring-indigo-500/30 scale-[0.97]"
-            : "border-slate-200/60 dark:border-slate-800/70 hover:border-indigo-500/60"
+            ? "border-indigo-500 ring-2 ring-indigo-500 scale-[0.98]"
+            : "border-transparent hover:border-indigo-500/60"
         }`}
       >
         {item.thumb_url ? (
@@ -506,73 +514,54 @@ export default function PhotosView({
         )}
 
         {selectMode && (
-          <div className="absolute top-2.5 left-2.5 z-10">
+          <div className="absolute top-2.5 right-2.5 z-10">
             {isChecked ? (
-              <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-lg">
-                <Check className="w-4 h-4" />
+              <div className="w-5 h-5 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow-lg">
+                <Check className="w-3.5 h-3.5" />
               </div>
             ) : (
-              <div className="w-6 h-6 rounded-lg bg-black/50 border border-white/60 text-white flex items-center justify-center">
-                <Square className="w-3.5 h-3.5 opacity-60" />
-              </div>
-            )}
-          </div>
-        )}
-
-        {currentPhoneOnly && !selectMode && (
-          <div
-            className={`absolute top-2.5 left-2.5 px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 backdrop-blur-md ${
-              item.ai_processed
-                ? "bg-emerald-500/80 text-white"
-                : "bg-black/65 text-amber-300"
-            }`}
-          >
-            {item.ai_processed ? (
-              <>
-                <CheckCircle2 className="w-2.5 h-2.5" /> Synced
-              </>
-            ) : (
-              <>
-                <Clock className="w-2.5 h-2.5" /> Indexed
-              </>
+              <div className="w-5 h-5 rounded-full bg-black/45 border border-white/70" />
             )}
           </div>
         )}
 
         {(sortOrder === "largest" || sortOrder === "smallest") && (
-          <div className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded-full bg-black/75 text-cyan-300 text-[10px] font-semibold">
+          <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-black/75 text-cyan-300 text-[10px] font-semibold">
             {formatBytes(item.file_size)}
           </div>
         )}
 
-        {item.has_live_video && (
-          <div className="absolute top-2.5 right-2.5 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-amber-300 text-[10px] font-semibold">
-            <CircleDot className="w-2.5 h-2.5" />
-            LIVE
-          </div>
-        )}
-
-        {item.media_type === "video" && (
-          <div className="absolute top-2.5 right-2.5 flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-md text-white text-[10px] font-medium">
+        {!selectMode && item.media_type === "video" && (
+          <div className="absolute top-2 left-2 flex items-center gap-1 px-2 py-0.5 rounded-md bg-black/65 backdrop-blur-md text-white text-[10px] font-medium">
             <Play className="w-2.5 h-2.5 fill-current" />
             {formatDuration(item.duration)}
           </div>
         )}
 
+        {!selectMode && item.has_live_video && (
+          <div className="absolute top-2 right-2 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-md text-amber-300 text-[10px] font-semibold">
+            <CircleDot className="w-2.5 h-2.5" />
+            LIVE
+          </div>
+        )}
+
+        {!selectMode && isRaw && !item.has_live_video && (
+          <div className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-md text-slate-200 text-[10px] font-semibold">
+            RAW
+          </div>
+        )}
+
         {!selectMode && (
-          <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/80 via-black/30 to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between">
+          <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/75 via-black/25 to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between">
             <div className="min-w-0">
               <p className="text-[11px] font-medium text-white truncate">{item.source_label}</p>
-              <p className="text-[10px] text-slate-300 truncate">
-                {item.taken_at ? new Date(item.taken_at).toLocaleDateString() : ""}
-              </p>
             </div>
             <button
               onClick={(e) => {
                 e.stopPropagation();
                 handleHideToVault(item);
               }}
-              title="Move to PIN-locked Private Vault"
+              title="Move to Private Vault"
               className="p-1.5 rounded-lg bg-white/15 hover:bg-rose-500/80 text-white backdrop-blur-md transition-colors"
             >
               <Lock className="w-3 h-3" />
@@ -584,261 +573,192 @@ export default function PhotosView({
   };
 
   return (
-    <div className="space-y-6 relative">
-      {/* "On This Day" Memories Carousel */}
-      {!currentPhoneOnly && !searchQuery && memories.length > 0 && (
-        <div className="glass-card p-4 space-y-3 border-indigo-500/25">
-          <div className="flex items-center gap-2">
-            <Sparkles className="w-4 h-4 text-indigo-500" />
-            <h3 className="text-xs font-bold uppercase tracking-wider text-indigo-400">
-              On This Day • {memoriesDateLabel}
-            </h3>
-          </div>
-          <div className="flex gap-3 overflow-x-auto pb-1">
-            {memories.map((m) => (
-              <div
-                key={m.id}
-                onClick={() => setMemoryPreview(m)}
-                className="relative shrink-0 w-28 h-36 rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 hover:border-indigo-500 cursor-pointer group"
-              >
-                {m.thumb_url && (
-                  <img
-                    src={m.thumb_url}
-                    alt={m.filename}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                  />
-                )}
-                <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent">
-                  <span className="text-[11px] font-bold text-white">
-                    {m.taken_at ? new Date(m.taken_at).getFullYear() : ""}
-                  </span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Current Phone Sync Summary + Drive/Folder Destination Selector */}
+    <div className="space-y-5 relative">
+      {/* Clean Minimal Phone Overview Header (Destination Settings moved to Drives & Sync) */}
       {currentPhoneOnly && (
-        <div className="glass-card p-5 space-y-4 border-indigo-500/30">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-600/15 border border-indigo-500/30 text-indigo-500 flex items-center justify-center">
-                <Smartphone className="w-6 h-6" />
-              </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-bold">{currentPhoneLabel}</h2>
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium flex items-center gap-1.5 ${
-                      phoneLive
-                        ? "bg-emerald-500/15 text-emerald-500"
-                        : "bg-slate-200 dark:bg-slate-800 text-slate-500"
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        phoneLive ? "bg-emerald-500 animate-pulse" : "bg-slate-400"
-                      }`}
-                    />
-                    {phoneLive ? "Phone Connected Live" : "Phone Standby"}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 mt-1 text-xs">
-                  <span className="font-semibold text-emerald-400">
-                    {totalBackedUp.toLocaleString()} synced
-                  </span>
-                  {phoneRemaining != null && (
-                    <>
-                      <span className="text-slate-500">•</span>
-                      <span
-                        className={`font-semibold ${
-                          phoneRemaining > 0 ? "text-amber-400" : "text-emerald-400"
-                        }`}
-                      >
-                        {phoneRemaining.toLocaleString()} remaining
-                      </span>
-                    </>
-                  )}
-                  <span className="text-slate-500">•</span>
-                  <span className="text-indigo-400 font-medium">
-                    {phoneAiDone.toLocaleString()} AI indexed
-                  </span>
-                  {duplicatesBackedUp > 0 && (
-                    <span className="text-[11px] text-slate-400">
-                      ({phoneFolderSyncedCount.toLocaleString()} in folder + {duplicatesBackedUp.toLocaleString()} already on PC)
-                    </span>
-                  )}
-                </div>
-              </div>
+        <div className="glass-card px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3.5">
+            <div className="w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-400 flex items-center justify-center">
+              <Smartphone className="w-5 h-5" />
             </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {uploadActive && (
-                <span className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cyan-500/15 text-cyan-400 text-xs font-semibold">
-                  <CloudUpload className="w-4 h-4 animate-bounce" />
-                  Uploading #{health.upload_activity.session_count}: {health.upload_activity.filename}
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-base font-semibold">{dynamicPhoneName}</h2>
+                <span className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      phoneLive ? "bg-emerald-500" : "bg-slate-400"
+                    }`}
+                  />
+                  {phoneLive ? "Connected" : "Standby"}
                 </span>
-              )}
-              {allSafe ? (
-                <span className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 text-xs font-semibold">
-                  <CheckCircle2 className="w-4 h-4" /> All Good • 100% Backed Up &amp; Safe
+              </div>
+              <div className="flex flex-wrap items-center gap-3 mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                <span>
+                  <strong className="text-slate-800 dark:text-slate-200">
+                    {totalBackedUp.toLocaleString()}
+                  </strong>{" "}
+                  backed up
                 </span>
-              ) : phoneRemaining != null && phoneRemaining > 0 ? (
-                <span className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 text-xs font-semibold">
-                  <AlertTriangle className="w-4 h-4" /> Not All Synced Yet • {phoneRemaining.toLocaleString()} Remaining
+                {phoneRemaining != null && (
+                  <span>
+                    •{" "}
+                    <strong className={phoneRemaining > 0 ? "text-amber-400" : "text-emerald-400"}>
+                      {phoneRemaining.toLocaleString()}
+                    </strong>{" "}
+                    remaining
+                  </span>
+                )}
+                <span>
+                  •{" "}
+                  <strong className="text-indigo-400">{phoneAiDone.toLocaleString()}</strong> AI ready
                 </span>
-              ) : (
-                <span className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-500/15 text-emerald-500 text-xs font-semibold">
-                  <CheckCircle2 className="w-4 h-4" /> Backed Up
-                </span>
-              )}
+              </div>
             </div>
           </div>
 
-          {/* Drive & Destination Folder Picker */}
-          <form
-            onSubmit={handleSavePhoneTarget}
-            className="pt-3 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-end gap-3"
-          >
-            <div className="min-w-[180px]">
-              <label className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
-                <HardDrive className="w-3 h-3 text-indigo-500" /> Sync Destination Drive
-              </label>
-              <select
-                value={syncDrive}
-                onChange={(e) => setSyncDrive(e.target.value)}
-                className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-medium outline-none"
-              >
-                {drives.map((d) => (
-                  <option key={d.mountpoint} value={d.mountpoint}>
-                    Drive {d.mountpoint} ({d.free_gb} GB free)
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex-1 min-w-[200px]">
-              <label className="text-[11px] font-medium text-slate-500 flex items-center gap-1">
-                <FolderOpen className="w-3 h-3 text-indigo-500" /> Target Phone Folder Name
-              </label>
-              <input
-                value={syncFolder}
-                onChange={(e) => setSyncFolder(e.target.value)}
-                placeholder="iPhone 17 Pro Max"
-                className="mt-1 w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-medium outline-none focus:border-indigo-500"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingSyncTarget}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Check className="w-3.5 h-3.5" />
-              {savingSyncTarget ? "Saving..." : "Save Sync Folder"}
-            </button>
-
-            <div className="w-full text-[11px] text-slate-500 font-mono">
-              Uploads from your LuminaVault iPhone app save to:{" "}
-              <span className="text-indigo-400">
-                {syncDrive}LuminaVaultBackups\{syncFolder || "iPhone 17 Pro Max"}
+          <div className="flex items-center gap-2">
+            {uploadActive && (
+              <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-cyan-500/15 text-cyan-400 text-xs font-medium">
+                <CloudUpload className="w-3.5 h-3.5 animate-bounce" />
+                {health.upload_activity.filename}
               </span>
-            </div>
-          </form>
+            )}
+            {allSafe ? (
+              <span className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-xs font-medium">
+                <CheckCircle2 className="w-3.5 h-3.5" /> 100% Backed Up
+              </span>
+            ) : phoneRemaining != null && phoneRemaining > 0 ? (
+              <span className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-amber-500/10 border border-amber-500/25 text-amber-400 text-xs font-medium">
+                <AlertTriangle className="w-3.5 h-3.5" /> {phoneRemaining.toLocaleString()} Pending
+              </span>
+            ) : null}
+          </div>
         </div>
       )}
 
-      {/* Large 4K Videos on iPhone (>= 100 MB) View */}
-      {currentPhoneOnly && largeVideos.length > 0 && (
-        <div className="glass-card p-4 space-y-3 border-amber-500/30">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Film className="w-4 h-4 text-amber-500" />
-              <h3 className="text-xs font-bold uppercase tracking-wider text-amber-500">
-                Large 4K Videos on iPhone ({pendingLargeVideos.length} pending • {largeVideos.length} total)
-              </h3>
-            </div>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              Streamed &amp; resumed automatically in the background by your iPhone app
+      {/* Pending Large 4K Videos Strip (only shown if any are pending) */}
+      {currentPhoneOnly && pendingLargeVideos.length > 0 && (
+        <div className="glass-card p-3.5 flex items-center justify-between gap-3 border-amber-500/25">
+          <div className="flex items-center gap-2.5 text-xs">
+            <Film className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="font-medium text-amber-400">
+              {pendingLargeVideos.length} large 4K video(s) queued on iPhone
+            </span>
+            <span className="text-slate-500 hidden sm:inline">
+              — streamed automatically in background when syncing
             </span>
           </div>
+        </div>
+      )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-52 overflow-y-auto pr-1">
-            {largeVideos.map((vid) => (
-              <div
-                key={vid.id}
-                className="px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <p className="text-xs font-semibold truncate">{vid.filename}</p>
-                  <p className="text-[10px] text-slate-500">
-                    {vid.file_size > 0 ? formatBytes(vid.file_size) : "≥ 100 MB"}
-                  </p>
-                </div>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
-                    vid.synced
-                      ? "bg-emerald-500/15 text-emerald-500"
-                      : "bg-amber-500/15 text-amber-400"
-                  }`}
+      {/* "On This Day" Memories Carousel */}
+      {showMemories && !currentPhoneOnly && !searchQuery && memories.length > 0 && (
+        <div className="space-y-2.5">
+          <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            On This Day • {memoriesDateLabel}
+          </h3>
+          <div className="flex gap-3 overflow-x-auto pb-1">
+            {memories.map((m) => {
+              const yr = m.taken_at ? new Date(m.taken_at).getFullYear() : "";
+              return (
+                <div
+                  key={m.id}
+                  onClick={() => setMemoryPreview(m)}
+                  className="relative shrink-0 w-44 h-28 rounded-xl overflow-hidden bg-slate-900 border border-slate-200/50 dark:border-slate-800/80 hover:border-indigo-500 cursor-pointer group"
                 >
-                  {vid.synced ? "Synced" : "Pending"}
-                </span>
-              </div>
-            ))}
+                  {m.thumb_url && (
+                    <img
+                      src={m.thumb_url}
+                      alt={m.filename}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                  )}
+                  <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/85 via-black/35 to-transparent flex items-end justify-between gap-2">
+                    <span className="text-[11px] font-medium text-white truncate">
+                      {yr} • {m.source_label}
+                    </span>
+                    <span className="text-[10px] text-slate-300 shrink-0">{yr}</span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* Filter, Sort, Places & Multi-Select Controls Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2 bg-slate-200/70 dark:bg-slate-800/70 p-1 rounded-xl">
+      {/* Underlined Filter Tabs + Right-Aligned Sleek Dropdown Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 dark:border-slate-800/80 pb-2.5">
+        <div className="flex items-center gap-6">
           {[
-            { id: "all", label: "All Media", icon: Sparkles },
-            { id: "photo", label: "Photos", icon: ImageIcon },
-            { id: "video", label: "Videos", icon: Video },
-          ].map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => setMediaType(id)}
-              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all ${
-                mediaType === id
-                  ? "bg-white dark:bg-indigo-600 text-slate-900 dark:text-white shadow-sm"
-                  : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              {label}
-            </button>
-          ))}
+            { id: "all", label: "All" },
+            { id: "photo", label: "Photos" },
+            { id: "video", label: "Videos" },
+          ].map(({ id, label }) => {
+            const active = mediaType === id;
+            return (
+              <button
+                key={id}
+                onClick={() => setMediaType(id)}
+                className={`relative pb-2 -mb-[11px] text-xs font-semibold transition-colors ${
+                  active
+                    ? "text-slate-900 dark:text-white border-b-2 border-indigo-500"
+                    : "text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {!currentPhoneOnly && sources.length > 0 && (
+            <div className="relative flex items-center bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500/60 rounded-xl px-3 py-1.5 text-xs">
+              <select
+                value={activeSource}
+                onChange={(e) => setActiveSource(e.target.value)}
+                className="bg-transparent outline-none font-medium text-xs cursor-pointer pr-4 appearance-none"
+              >
+                <option value="All" className="dark:bg-[#131926]">
+                  All Folders
+                </option>
+                {sources.map((src) => (
+                  <option
+                    key={src.source_label}
+                    value={src.source_label}
+                    className="dark:bg-[#131926]"
+                  >
+                    {src.source_label} ({src.count.toLocaleString()})
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 pointer-events-none -ml-3" />
+            </div>
+          )}
+
           {!currentPhoneOnly && (
             <button
               onClick={openPlacesModal}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 hover:border-indigo-500 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 transition-all"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500/60 text-slate-700 dark:text-slate-200 transition-colors"
             >
-              <MapPin className="w-3.5 h-3.5 text-indigo-400" />
+              <MapPin className="w-3.5 h-3.5 text-slate-400" />
               Places
             </button>
           )}
 
-          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs">
-            <ArrowUpDown className="w-3.5 h-3.5 text-indigo-400" />
+          <div className="relative flex items-center bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500/60 rounded-xl px-3 py-1.5 text-xs">
             <select
               value={sortOrder}
               onChange={(e) => setSortOrder(e.target.value)}
-              className="bg-transparent outline-none font-medium text-xs cursor-pointer"
+              className="bg-transparent outline-none font-medium text-xs cursor-pointer pr-4 appearance-none"
             >
-              <option value="newest" className="dark:bg-slate-900">Newest First</option>
-              <option value="oldest" className="dark:bg-slate-900">Oldest First</option>
-              <option value="largest" className="dark:bg-slate-900">Biggest First</option>
-              <option value="smallest" className="dark:bg-slate-900">Smallest First</option>
+              <option value="newest" className="dark:bg-[#131926]">Newest</option>
+              <option value="oldest" className="dark:bg-[#131926]">Oldest</option>
+              <option value="largest" className="dark:bg-[#131926]">Largest</option>
+              <option value="smallest" className="dark:bg-[#131926]">Smallest</option>
             </select>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 pointer-events-none -ml-3" />
           </div>
 
           <button
@@ -846,31 +766,28 @@ export default function PhotosView({
               setSelectMode((m) => !m);
               setSelectedIds(new Set());
             }}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-all ${
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
               selectMode
                 ? "border-indigo-500 bg-indigo-600 text-white"
-                : "border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-600 dark:text-slate-300"
+                : "bg-white dark:bg-[#131926] border-slate-200 dark:border-slate-800 hover:border-indigo-500/60 text-slate-700 dark:text-slate-200"
             }`}
           >
             <CheckSquare className="w-3.5 h-3.5" />
-            {selectMode ? "Done Selecting" : "Select"}
+            {selectMode ? "Done" : "Select"}
           </button>
-
-          <span className="text-xs text-slate-500 dark:text-slate-400 px-2">
-            Showing {items.length.toLocaleString()} of {total.toLocaleString()}
-          </span>
         </div>
       </div>
 
+      {/* Multi-select Action Bar */}
       {selectMode && (
-        <div className="glass-card p-3.5 flex flex-wrap items-center justify-between gap-3 border-indigo-500/40 bg-indigo-500/5">
+        <div className="glass-card p-3 flex flex-wrap items-center justify-between gap-3 border-indigo-500/40 bg-indigo-500/5">
           <div className="flex items-center gap-3">
-            <span className="text-xs font-semibold text-indigo-500">
+            <span className="text-xs font-semibold text-indigo-400">
               {selectedIds.size} selected
             </span>
             <button
               onClick={handleSelectAll}
-              className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 hover:bg-indigo-500/15"
+              className="text-xs font-medium px-3 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 hover:bg-indigo-500/15"
             >
               {selectedIds.size === items.length ? "Deselect All" : "Select All Loaded"}
             </button>
@@ -882,158 +799,149 @@ export default function PhotosView({
               onClick={handleHideSelectedToVault}
               className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border border-slate-300 dark:border-slate-700 disabled:opacity-40 hover:border-indigo-500"
             >
-              <Lock className="w-3.5 h-3.5" /> Move to Private
+              <Lock className="w-3.5 h-3.5" /> Move to Vault
             </button>
             <button
               disabled={selectedIds.size === 0}
               onClick={() => setDeleteModalOpen(true)}
               className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
             >
-              <Trash2 className="w-3.5 h-3.5" /> Delete Selected
+              <Trash2 className="w-3.5 h-3.5" /> Delete
             </button>
           </div>
         </div>
       )}
 
-      {!currentPhoneOnly && sources.length > 0 && (
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          <button
-            onClick={() => setActiveSource("All")}
-            className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-medium border transition-all ${
-              activeSource === "All"
-                ? "bg-indigo-600 text-white border-indigo-600 shadow-glow"
-                : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-indigo-400"
-            }`}
-          >
-            All Folders
-          </button>
-          {sources.map((src) => (
-            <button
-              key={src.source_label}
-              onClick={() => setActiveSource(src.source_label)}
-              className={`shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition-all ${
-                activeSource === src.source_label
-                  ? "bg-indigo-600 text-white border-indigo-600 shadow-glow"
-                  : "border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 text-slate-600 dark:text-slate-300 hover:border-indigo-400"
-              }`}
-            >
-              <FolderOpen className="w-3 h-3 opacity-75" />
-              {src.source_label}
-              <span className="opacity-60 text-[11px]">({src.count.toLocaleString()})</span>
-            </button>
-          ))}
-        </div>
-      )}
-
-      {/* Fast-Jump Timeline Scrubber Pill Bar */}
-      {useTimeline && dateSections.length >= 3 && (
-        <div className="hidden xl:flex fixed right-3 top-1/2 -translate-y-1/2 z-20 flex-col gap-1 p-1.5 rounded-2xl glass-panel shadow-lg max-h-[65vh] overflow-y-auto">
-          {dateSections.slice(0, 18).map((sec) => (
-            <button
-              key={sec.key}
-              onClick={() =>
-                document.getElementById(`lv-sec-${sec.key}`)?.scrollIntoView({ behavior: "smooth", block: "start" })
-              }
-              className="px-2 py-1 rounded-lg text-[10px] font-semibold text-slate-500 dark:text-slate-400 hover:bg-indigo-600 hover:text-white transition-colors whitespace-nowrap"
-            >
-              {sec.shortLabel}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {loading && items.length === 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-          {Array.from({ length: 18 }).map((_, i) => (
-            <div
-              key={i}
-              className="aspect-square rounded-2xl bg-slate-200 dark:bg-slate-800/60 animate-pulse"
-            />
-          ))}
-        </div>
-      ) : items.length === 0 ? (
-        <div className="glass-card p-12 text-center">
-          <ImageIcon className="w-10 h-10 text-slate-400 mx-auto mb-3" />
-          <h3 className="text-base font-semibold">
-            {currentPhoneOnly ? `No photos synced from ${currentPhoneLabel} yet` : "No media indexed yet"}
-          </h3>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
-            {currentPhoneOnly
-              ? "Choose your target drive above, then tap Sync Now in your LuminaVault iPhone app."
-              : "Add your old phone folders inside Drives & Sync or upload from your iPhone to see everything unified here."}
-          </p>
-        </div>
-      ) : useTimeline ? (
-        <>
-          <div className="space-y-6">
-            {dateSections.map((sec) => (
-              <section key={sec.key} id={`lv-sec-${sec.key}`} className="space-y-2.5 scroll-mt-20">
-                <div className="sticky top-[57px] z-20 flex items-center justify-between px-3.5 py-2 rounded-xl bg-slate-100/85 dark:bg-[#090d16]/85 backdrop-blur-md border border-slate-200/70 dark:border-slate-800/70">
-                  <span className="text-xs font-bold tracking-tight text-slate-800 dark:text-slate-100">
-                    {sec.title}
-                  </span>
-                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                    {sec.entries.length} {sec.entries.length === 1 ? "item" : "items"}
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
-                  {sec.entries.map(({ item, globalIdx }) => renderMediaCard(item, globalIdx))}
-                </div>
-              </section>
-            ))}
-          </div>
-
-          <div ref={sentinelRef} className="py-8 flex flex-col items-center justify-center gap-2">
-            {loadingMore && (
-              <div className="flex items-center gap-2 text-xs text-indigo-400">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Loading more photos &amp; videos...
-              </div>
-            )}
-            {hasMore && !loadingMore && (
-              <button
-                onClick={() => fetchPage(items.length, true)}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-indigo-500"
-              >
-                Load More ({(total - items.length).toLocaleString()} remaining)
-              </button>
-            )}
-            {!hasMore && items.length > 0 && (
-              <p className="text-[11px] text-slate-500">
-                All {items.length.toLocaleString()} items loaded
+      {/* Main Content Area + Right-Side Vertical Year Timeline Scrubber */}
+      <div className="relative flex gap-3">
+        <div className="flex-1 min-w-0">
+          {loading && items.length === 0 ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5">
+              {Array.from({ length: 18 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="aspect-square rounded-xl bg-slate-200 dark:bg-slate-800/60 animate-pulse"
+                />
+              ))}
+            </div>
+          ) : items.length === 0 ? (
+            <div className="glass-card p-12 text-center">
+              <ImageIcon className="w-10 h-10 text-slate-400 mx-auto mb-3" />
+              <h3 className="text-base font-semibold">
+                {currentPhoneOnly
+                  ? `No photos synced from ${dynamicPhoneName} yet`
+                  : "No media indexed yet"}
+              </h3>
+              <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 max-w-md mx-auto">
+                {currentPhoneOnly
+                  ? "Tap Sync Now in your LuminaVault iPhone app to back up your library."
+                  : "Add your folders inside Drives & Sync or upload from your iPhone to see everything here."}
               </p>
-            )}
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
-            {items.map((item, idx) => renderMediaCard(item, idx))}
-          </div>
-
-          <div ref={sentinelRef} className="py-8 flex flex-col items-center justify-center gap-2">
-            {loadingMore && (
-              <div className="flex items-center gap-2 text-xs text-indigo-400">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                Loading more photos &amp; videos...
+            </div>
+          ) : useTimeline ? (
+            <>
+              <div className="space-y-6">
+                {dateSections.map((sec) => (
+                  <section key={sec.key} id={`lv-sec-${sec.key}`} className="space-y-2.5 scroll-mt-20">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                        {sec.title}
+                      </h4>
+                      <span className="text-[11px] text-slate-400">
+                        {sec.entries.length}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
+                      {sec.entries.map(({ item, globalIdx }) => renderMediaCard(item, globalIdx))}
+                    </div>
+                  </section>
+                ))}
               </div>
-            )}
-            {hasMore && !loadingMore && (
-              <button
-                onClick={() => fetchPage(items.length, true)}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-indigo-500"
-              >
-                Load More ({(total - items.length).toLocaleString()} remaining)
-              </button>
-            )}
-            {!hasMore && items.length > 0 && (
-              <p className="text-[11px] text-slate-500">
-                All {items.length.toLocaleString()} items loaded
-              </p>
-            )}
-          </div>
-        </>
-      )}
+
+              <div ref={sentinelRef} className="py-8 flex flex-col items-center justify-center gap-2">
+                {loadingMore && (
+                  <div className="flex items-center gap-2 text-xs text-indigo-400">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Loading more photos &amp; videos...
+                  </div>
+                )}
+                {hasMore && !loadingMore && (
+                  <button
+                    onClick={() => fetchPage(items.length, true)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-indigo-500"
+                  >
+                    Load More ({(total - items.length).toLocaleString()} remaining)
+                  </button>
+                )}
+                {!hasMore && items.length > 0 && (
+                  <p className="text-[11px] text-slate-500">
+                    All {items.length.toLocaleString()} items loaded
+                  </p>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
+                {items.map((item, idx) => renderMediaCard(item, idx))}
+              </div>
+
+              <div ref={sentinelRef} className="py-8 flex flex-col items-center justify-center gap-2">
+                {loadingMore && (
+                  <div className="flex items-center gap-2 text-xs text-indigo-400">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Loading more photos &amp; videos...
+                  </div>
+                )}
+                {hasMore && !loadingMore && (
+                  <button
+                    onClick={() => fetchPage(items.length, true)}
+                    className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-medium hover:border-indigo-500"
+                  >
+                    Load More ({(total - items.length).toLocaleString()} remaining)
+                  </button>
+                )}
+                {!hasMore && items.length > 0 && (
+                  <p className="text-[11px] text-slate-500">
+                    All {items.length.toLocaleString()} items loaded
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Sleek Vertical Year Timeline Scrubber (Inspired by reference) */}
+        {useTimeline && yearMarkers.length >= 2 && (
+          <aside className="hidden lg:flex flex-col items-center sticky top-24 self-start py-2 px-1 select-none shrink-0">
+            <div className="flex flex-col items-center gap-1.5 relative">
+              <div className="absolute top-2 bottom-2 w-px bg-slate-300 dark:bg-slate-800" />
+              {yearMarkers.map((m) => {
+                const isActive = activeYear === m.year;
+                return (
+                  <button
+                    key={m.year}
+                    onClick={() => scrollToSection(m.sectionKey, m.year)}
+                    title={`Jump to ${m.title}`}
+                    className="group relative z-10 flex flex-col items-center gap-1 py-1"
+                  >
+                    <span
+                      className={`text-[10px] font-mono px-1.5 py-0.5 rounded-md transition-all ${
+                        isActive
+                          ? "bg-indigo-600 text-white font-semibold shadow-sm"
+                          : "bg-slate-50 dark:bg-[#0b0f17] text-slate-400 group-hover:text-slate-900 dark:group-hover:text-white"
+                      }`}
+                    >
+                      {m.year}
+                    </span>
+                    <span className="w-1 h-1 rounded-full bg-slate-300 dark:bg-slate-700" />
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+      </div>
 
       {/* Places Interactive Map Modal */}
       {placesOpen &&

@@ -75,7 +75,6 @@ enum MediaSort: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    /// Value sent to the PC server (?sort=...)
     var apiValue: String { rawValue }
 
     var label: String {
@@ -149,13 +148,15 @@ enum PeopleSort: String, CaseIterable, Identifiable {
     }
 }
 
-// MARK: - Byte formatting (shared by Sync, Library, queue sheets)
+// MARK: - Byte formatting
 enum ByteFormat {
     static func string(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "0 MB" }
         let kb = Double(bytes) / 1024
         let mb = kb / 1024
         let gb = mb / 1024
+        let tb = gb / 1024
+        if tb >= 1 { return String(format: "%.2f TB", tb) }
         if gb >= 1 { return String(format: "%.2f GB", gb) }
         if mb >= 1 { return String(format: "%.1f MB", mb) }
         return String(format: "%.0f KB", max(1, kb))
@@ -238,6 +239,124 @@ struct SyncSessionState: Codable {
         case sessionSkipped = "session_skipped"
         case lastError = "last_error"
     }
+}
+
+// MARK: - Storage & Library Stats
+struct SourceStorageStat: Codable, Identifiable, Hashable {
+    var id: String { sourceLabel }
+    let sourceLabel: String
+    let photoCount: Int
+    let videoCount: Int
+    let totalCount: Int
+    let totalBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case sourceLabel = "source_label"
+        case photoCount = "photo_count"
+        case videoCount = "video_count"
+        case totalCount = "total_count"
+        case totalBytes = "total_bytes"
+    }
+}
+
+struct DriveStorageStat: Codable, Identifiable, Hashable {
+    var id: String { mountpoint }
+    let mountpoint: String
+    let totalGb: Double
+    let freeGb: Double
+    let usedPercent: Double
+    let mediaBytes: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case mountpoint
+        case totalGb = "total_gb"
+        case freeGb = "free_gb"
+        case usedPercent = "used_percent"
+        case mediaBytes = "media_bytes"
+    }
+}
+
+struct PCStorageStats: Codable {
+    let photosCount: Int
+    let photosBytes: Int64
+    let videosCount: Int
+    let videosBytes: Int64
+    let liveCompanionsCount: Int
+    let liveCompanionsBytes: Int64
+    let privateCount: Int
+    let privateBytes: Int64
+    let moviesCount: Int
+    let seriesEpisodesCount: Int
+    let animeEpisodesCount: Int
+    let watchBytes: Int64
+    let totalMediaBytes: Int64
+    let grandTotalBytes: Int64
+    let aiIndexedCount: Int
+    let aiPendingCount: Int
+    let peopleCount: Int
+    let gpsCount: Int
+    let bySource: [SourceStorageStat]
+    let drives: [DriveStorageStat]
+
+    enum CodingKeys: String, CodingKey {
+        case photosCount = "photos_count"
+        case photosBytes = "photos_bytes"
+        case videosCount = "videos_count"
+        case videosBytes = "videos_bytes"
+        case liveCompanionsCount = "live_companions_count"
+        case liveCompanionsBytes = "live_companions_bytes"
+        case privateCount = "private_count"
+        case privateBytes = "private_bytes"
+        case moviesCount = "movies_count"
+        case seriesEpisodesCount = "series_episodes_count"
+        case animeEpisodesCount = "anime_episodes_count"
+        case watchBytes = "watch_bytes"
+        case totalMediaBytes = "total_media_bytes"
+        case grandTotalBytes = "grand_total_bytes"
+        case aiIndexedCount = "ai_indexed_count"
+        case aiPendingCount = "ai_pending_count"
+        case peopleCount = "people_count"
+        case gpsCount = "gps_count"
+        case bySource = "by_source"
+        case drives
+    }
+}
+
+struct PhoneStorageStats: Codable {
+    let deviceName: String?
+    let folderName: String?
+    let phoneTotal: Int?
+    let syncedCount: Int?
+    let pendingCount: Int?
+    let photosCount: Int?
+    let videosCount: Int?
+    let photosBytes: Int64?
+    let videosBytes: Int64?
+    let totalBytes: Int64?
+    let deviceTotalBytes: Int64?
+    let deviceFreeBytes: Int64?
+    let reportedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case deviceName = "device_name"
+        case folderName = "folder_name"
+        case phoneTotal = "phone_total"
+        case syncedCount = "synced_count"
+        case pendingCount = "pending_count"
+        case photosCount = "photos_count"
+        case videosCount = "videos_count"
+        case photosBytes = "photos_bytes"
+        case videosBytes = "videos_bytes"
+        case totalBytes = "total_bytes"
+        case deviceTotalBytes = "device_total_bytes"
+        case deviceFreeBytes = "device_free_bytes"
+        case reportedAt = "reported_at"
+    }
+}
+
+struct LibraryStatsResponse: Codable {
+    let pc: PCStorageStats
+    let phone: PhoneStorageStats?
 }
 
 // MARK: - Drives & Sync Config
@@ -328,7 +447,6 @@ struct VerifyBackedUpResponse: Codable {
 }
 
 // MARK: - Resumable background uploads
-/// Answer from the PC for one streamed upload request.
 struct StreamUploadAck: Codable {
     let received: Int64?
     let complete: Bool?
@@ -343,7 +461,6 @@ struct StreamUploadAck: Codable {
     }
 }
 
-/// How many bytes of an interrupted upload the PC already has (used to resume).
 struct StreamStatusResponse: Codable {
     let exists: Bool
     let received: Int64

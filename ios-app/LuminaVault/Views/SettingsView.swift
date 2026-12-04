@@ -1,14 +1,19 @@
 import SwiftUI
+import Photos
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var config = AppConfig.shared
+    @ObservedObject var syncManager = PhotoSyncManager.shared
 
     let onOpenQR: () -> Void
     let onSaved: () -> Void
 
     @State private var testStatus: String? = nil
     @State private var isTesting = false
+    @State private var pcReachable = false
+    @State private var showSpaceCleanup = false
+    @State private var showStats = false
 
     var body: some View {
         NavigationStack {
@@ -20,6 +25,57 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
+
+                Section("Library Display") {
+                    Toggle("Group by Date & Floating Bar", isOn: $config.showTimelineGrouping)
+                    Toggle("Show \"On This Day\" Memories", isOn: $config.showMemories)
+                }
+
+                Section("Storage & Cleanup") {
+                    Button {
+                        showSpaceCleanup = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "internaldrive.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.lvEmerald)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Free Up iPhone Space")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("Hash-verified cleanup • Protects your \"Keep on iPhone\" folder")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                    }
+
+                    Button {
+                        showStats = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "chart.bar.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.lvIndigo)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Storage & Media Stats")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("iPhone & PC photo/video sizes and drive space")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                    }
                 }
 
                 Section("PC Connection") {
@@ -104,6 +160,17 @@ struct SettingsView: View {
                     .fontWeight(.bold)
                 }
             }
+            .sheet(isPresented: $showSpaceCleanup) {
+                SpaceCleanupSheet()
+            }
+            .sheet(isPresented: $showStats) {
+                StatsView(pcOnline: pcReachable)
+            }
+            .task {
+                if config.isConfigured {
+                    pcReachable = (try? await APIClient.shared.health()) != nil
+                }
+            }
         }
         .preferredColorScheme(config.appearance.colorScheme)
     }
@@ -113,11 +180,362 @@ struct SettingsView: View {
         testStatus = nil
         do {
             let h = try await APIClient.shared.health()
+            pcReachable = true
             testStatus = "Online (\(h.hostname ?? "PC"))"
             onSaved()
         } catch {
+            pcReachable = false
             testStatus = "Offline"
         }
         isTesting = false
+    }
+}
+
+// MARK: - Hash-Verified Space Cleanup Sheet + "Keep on iPhone" Protected Folder
+struct SpaceCleanupSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var syncManager = PhotoSyncManager.shared
+    @ObservedObject var config = AppConfig.shared
+
+    @State private var activeTab = "cleanup" // "cleanup" | "kept"
+    @State private var selectedIds: Set<String> = []
+    @State private var showConfirmDelete = false
+
+    private var selectedBytes: Int64 {
+        syncManager.verifiedCleanupAssets
+            .filter { selectedIds.contains($0.id) }
+            .reduce(0) { $0 + $1.fileSize }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                Picker("View", selection: $activeTab) {
+                    Text("Can Free Up (\(syncManager.verifiedCleanupAssets.count))").tag("cleanup")
+                    Text("Keep Folder (\(syncManager.keptOnPhoneAssets.count))").tag("kept")
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+
+                if activeTab == "cleanup" {
+                    cleanupTabContent
+                } else {
+                    keptFolderTabContent
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Free Up iPhone Space")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .confirmationDialog(
+                "Remove \(selectedIds.count) verified item(s) from iPhone Photos?",
+                isPresented: $showConfirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete from iPhone (Keep on PC)", role: .destructive) {
+                    Task {
+                        _ = await syncManager.deleteVerifiedAssetsFromiPhone(ids: selectedIds)
+                        selectedIds.removeAll()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .task {
+                await syncManager.scanForVerifiedSpaceCleanup()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cleanupTabContent: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(syncManager.cleanupStatusText.isEmpty ? "Checking backed-up items..." : syncManager.cleanupStatusText)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.lvText)
+                Text("SHA-256 verified against PC disk. Items in your Keep Folder are excluded.")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+
+        if !syncManager.verifiedCleanupAssets.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Button(selectedIds.count == syncManager.verifiedCleanupAssets.count ? "Deselect All" : "Select All") {
+                        if selectedIds.count == syncManager.verifiedCleanupAssets.count {
+                            selectedIds.removeAll()
+                        } else {
+                            selectedIds = Set(syncManager.verifiedCleanupAssets.map { $0.id })
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.lvSurface)
+                    .clipShape(Capsule())
+
+                    Button("Select 4K Videos") {
+                        selectedIds = Set(syncManager.verifiedCleanupAssets.filter { $0.isVideo }.map { $0.id })
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(Color.lvSurface)
+                    .clipShape(Capsule())
+
+                    if !selectedIds.isEmpty {
+                        Button {
+                            let target = selectedIds
+                            selectedIds.removeAll()
+                            Task {
+                                await syncManager.keepAssetsOnPhone(ids: target, saveToApplePhotosAlbum: true)
+                            }
+                        } label: {
+                            Label("Keep Selected on Phone", systemImage: "pin.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(Color.lvIndigo.opacity(0.18))
+                                .foregroundStyle(Color.lvIndigo)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+
+        if syncManager.isScanningCleanup {
+            Spacer()
+            ProgressView("Verifying backups...")
+            Spacer()
+        } else if syncManager.verifiedCleanupAssets.isEmpty {
+            Spacer()
+            VStack(spacing: 10) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 40))
+                    .foregroundStyle(Color.lvEmerald)
+                Text("Nothing to clean up")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.lvText)
+                if !syncManager.keptOnPhoneAssets.isEmpty {
+                    Text("\(syncManager.keptOnPhoneAssets.count) item(s) safely kept in your Keep Folder.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                }
+            }
+            Spacer()
+        } else {
+            List {
+                ForEach(syncManager.verifiedCleanupAssets) { item in
+                    let checked = selectedIds.contains(item.id)
+                    HStack(spacing: 12) {
+                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(checked ? Color.lvEmerald : Color.lvMuted)
+
+                        AssetThumbView(asset: item.asset)
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.filename)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.lvText)
+                                .lineLimit(1)
+                            Text("\(item.isVideo ? "Video" : "Photo") • \(ByteFormat.string(item.fileSize))")
+                                .font(.caption2)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+
+                        Spacer()
+
+                        Button {
+                            selectedIds.remove(item.id)
+                            Task {
+                                await syncManager.keepAssetsOnPhone(ids: [item.id], saveToApplePhotosAlbum: true)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pin.fill")
+                                Text("Keep")
+                            }
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.lvIndigo.opacity(0.16))
+                            .foregroundStyle(Color.lvIndigo)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                    }
+                    .listRowBackground(Color.lvCard)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+        }
+
+        if !selectedIds.isEmpty {
+            Button(role: .destructive) {
+                showConfirmDelete = true
+            } label: {
+                HStack {
+                    if syncManager.isDeletingCleanup {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "trash.fill")
+                    }
+                    Text(syncManager.isDeletingCleanup
+                         ? "Verifying & Deleting..."
+                         : "Delete \(selectedIds.count) from iPhone (\(ByteFormat.string(selectedBytes)))")
+                }
+                .font(.subheadline.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(Color.lvRose)
+                .foregroundStyle(.white)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+            }
+            .disabled(syncManager.isDeletingCleanup)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+        }
+    }
+
+    @ViewBuilder
+    private var keptFolderTabContent: some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("PROTECTED \"KEEP ON IPHONE\" FOLDER")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.lvIndigo)
+
+                Toggle("Always Protect iPhone Favorites", isOn: $config.protectFavorites)
+                    .font(.caption.weight(.semibold))
+                    .tint(Color.lvIndigo)
+                    .onChange(of: config.protectFavorites) { _, _ in
+                        Task { await syncManager.scanForVerifiedSpaceCleanup() }
+                    }
+
+                HStack {
+                    Text("Also Protect Apple Photos Album")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                    Spacer()
+                    Picker("Protected Album", selection: $config.protectedAlbumId) {
+                        Text("Keep on iPhone Only").tag("")
+                        ForEach(syncManager.userAlbums) { alb in
+                            Text("\(alb.title) (\(alb.count))").tag(alb.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .onChange(of: config.protectedAlbumId) { _, _ in
+                        Task { await syncManager.scanForVerifiedSpaceCleanup() }
+                    }
+                }
+
+                Text("Items pinned to \"Keep on iPhone\" (and saved to your Apple Photos \"Keep on iPhone\" album) will never be deleted when freeing up space.")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+            }
+            .padding(14)
+            .background(Color.lvCard)
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 16)
+
+            if syncManager.keptOnPhoneAssets.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "folder.badge.person.crop")
+                        .font(.system(size: 38))
+                        .foregroundStyle(Color.lvIndigo)
+                    Text("Keep Folder is Empty")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                    Text("Tap \"Keep\" on any photo or video in the Can Free Up tab to keep it permanently on your iPhone.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 36)
+                }
+                Spacer()
+            } else {
+                HStack {
+                    Text("\(syncManager.keptOnPhoneAssets.count) protected • \(ByteFormat.string(syncManager.keptOnPhoneBytes))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvIndigo)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+
+                List {
+                    ForEach(syncManager.keptOnPhoneAssets) { item in
+                        HStack(spacing: 12) {
+                            AssetThumbView(asset: item.asset)
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.filename)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(ByteFormat.string(item.fileSize))
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvMuted)
+                                    if item.asset.isFavorite && config.protectFavorites {
+                                        Label("Favorite", systemImage: "heart.fill")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(Color.lvRose)
+                                    }
+                                }
+                            }
+
+                            Spacer()
+
+                            if config.protectedAssetIds.contains(item.id) {
+                                Button("Unkeep") {
+                                    syncManager.unkeepAssetOnPhone(id: item.id)
+                                }
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.lvSurface)
+                                .foregroundStyle(Color.lvMuted)
+                                .clipShape(Capsule())
+                            } else {
+                                Text("Album")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.lvIndigo.opacity(0.15))
+                                    .foregroundStyle(Color.lvIndigo)
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        .listRowBackground(Color.lvCard)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+        }
     }
 }

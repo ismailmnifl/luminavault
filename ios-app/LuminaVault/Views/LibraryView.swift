@@ -26,6 +26,7 @@ struct LibraryView: View {
     @State private var selectedSource = "All"
     @State private var mediaType = "all"
     @State private var searchText = ""
+    @State private var searchOpen = false
     @State private var semanticMode = true
     @State private var gridColumns = 3
 
@@ -45,7 +46,8 @@ struct LibraryView: View {
     @FocusState private var searchFocused: Bool
 
     private var useTimelineGrouping: Bool {
-        (config.librarySort == .newest || config.librarySort == .oldest)
+        config.showTimelineGrouping
+            && (config.librarySort == .newest || config.librarySort == .oldest)
             && !(semanticMode && !searchText.trimmingCharacters(in: .whitespaces).isEmpty)
     }
 
@@ -56,6 +58,8 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                topHeaderBar
+
                 if !pcOnline {
                     offlineBanner
                 } else {
@@ -64,52 +68,8 @@ struct LibraryView: View {
                 }
             }
             .background(Color.lvBg.ignoresSafeArea())
-            .navigationTitle("PC Library")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
-                if pcOnline {
-                    ToolbarItem(placement: .topBarLeading) {
-                        HStack(spacing: 12) {
-                            Button {
-                                searchFocused = false
-                                showPlacesMap = true
-                            } label: {
-                                Image(systemName: "map.fill")
-                                    .foregroundStyle(Color.lvIndigo)
-                            }
-
-                            Button {
-                                searchFocused = false
-                                showDuplicatesCleaner = true
-                            } label: {
-                                Image(systemName: "square.on.square.dashed")
-                                    .foregroundStyle(Color.lvAmber)
-                            }
-                        }
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack(spacing: 12) {
-                        Button {
-                            searchFocused = false
-                            withAnimation(.spring(response: 0.25)) {
-                                gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
-                            }
-                        } label: {
-                            Image(systemName: gridColumns == 2 ? "square.grid.2x2" : (gridColumns == 3 ? "square.grid.3x3" : "rectangle.grid.3x2"))
-                                .foregroundStyle(Color.lvIndigo)
-                        }
-
-                        Button(selectMode ? "Done" : "Select") {
-                            searchFocused = false
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            selectMode.toggle()
-                            if !selectMode { selectedIds.removeAll() }
-                        }
-                        .font(.subheadline.weight(.semibold))
-                    }
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") {
@@ -158,6 +118,7 @@ struct LibraryView: View {
             .task {
                 if !externalSearchQuery.isEmpty {
                     searchText = externalSearchQuery
+                    searchOpen = true
                     semanticMode = true
                     externalSearchQuery = ""
                 }
@@ -168,11 +129,86 @@ struct LibraryView: View {
             .onChange(of: externalSearchQuery) { _, newVal in
                 guard !newVal.isEmpty else { return }
                 searchText = newVal
+                searchOpen = true
                 semanticMode = true
                 externalSearchQuery = ""
                 Task { await loadPage(reset: true) }
             }
         }
+    }
+
+    private var topHeaderBar: some View {
+        HStack(spacing: 14) {
+            Text("PC Library")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(Color.lvIndigo)
+
+            Spacer()
+
+            if pcOnline {
+                Button {
+                    withAnimation(.spring(response: 0.28)) {
+                        searchOpen.toggle()
+                        if searchOpen {
+                            searchFocused = true
+                        } else {
+                            searchFocused = false
+                            if !searchText.isEmpty {
+                                searchText = ""
+                                Task { await loadPage(reset: true) }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .padding(6)
+                }
+
+                Button {
+                    searchFocused = false
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectMode.toggle()
+                    if !selectMode { selectedIds.removeAll() }
+                } label: {
+                    Text(selectMode ? "Done" : "Select")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selectMode ? Color.lvIndigo : Color.lvText)
+                }
+
+                Menu {
+                    Button {
+                        withAnimation(.spring(response: 0.25)) {
+                            gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
+                        }
+                    } label: {
+                        Label("Grid Size (\(gridColumns)×)", systemImage: "square.grid.3x3")
+                    }
+
+                    Button {
+                        showPlacesMap = true
+                    } label: {
+                        Label("Places Map", systemImage: "map")
+                    }
+
+                    Button {
+                        showDuplicatesCleaner = true
+                    } label: {
+                        Label("Duplicates Cleaner", systemImage: "square.on.square.dashed")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color.lvText)
+                        .rotationEffect(.degrees(90))
+                        .padding(6)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
     }
 
     private var offlineBanner: some View {
@@ -195,137 +231,187 @@ struct LibraryView: View {
 
     private var controlsHeader: some View {
         VStack(spacing: 10) {
-            // Search Bar
-            HStack(spacing: 8) {
+            if searchOpen {
                 HStack(spacing: 8) {
-                    Image(systemName: semanticMode ? "sparkles" : "magnifyingglass")
-                        .foregroundStyle(semanticMode ? Color.lvIndigo : Color.lvMuted)
-                    TextField(semanticMode ? "AI Search: \"beach\", \"dog\", \"receipt\"..." : "Search filename...", text: $searchText)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.lvText)
-                        .focused($searchFocused)
-                        .submitLabel(.search)
-                        .onSubmit {
-                            searchFocused = false
-                            Task { await loadPage(reset: true) }
-                        }
-                    if !searchText.isEmpty {
-                        Button {
-                            searchText = ""
-                            searchFocused = false
-                            Task { await loadPage(reset: true) }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(Color.lvMuted)
+                    HStack(spacing: 8) {
+                        Image(systemName: semanticMode ? "sparkles" : "magnifyingglass")
+                            .foregroundStyle(semanticMode ? Color.lvIndigo : Color.lvMuted)
+                        TextField(semanticMode ? "AI Search: \"beach\", \"dog\", \"receipt\"..." : "Search filename...", text: $searchText)
+                            .font(.subheadline)
+                            .foregroundStyle(Color.lvText)
+                            .focused($searchFocused)
+                            .submitLabel(.search)
+                            .onSubmit {
+                                searchFocused = false
+                                Task { await loadPage(reset: true) }
+                            }
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                                searchFocused = false
+                                Task { await loadPage(reset: true) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(Color.lvMuted)
+                            }
                         }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    Button {
+                        searchFocused = false
+                        semanticMode.toggle()
+                        if !searchText.isEmpty {
+                            Task { await loadPage(reset: true) }
+                        }
+                    } label: {
+                        Text(semanticMode ? "AI" : "Text")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(semanticMode ? Color.lvIndigo : Color.lvSurface)
+                            .foregroundStyle(semanticMode ? .white : Color.lvText)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color.lvCard)
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
-                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Sleek Outlined Quick-Action Buttons (inspired by Favourites / Trash pills)
+            HStack(spacing: 10) {
+                Button {
+                    searchFocused = false
+                    showPlacesMap = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvIndigo)
+                        Text("Places")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
 
                 Button {
                     searchFocused = false
-                    semanticMode.toggle()
-                    if !searchText.isEmpty {
-                        Task { await loadPage(reset: true) }
-                    }
-                } label: {
-                    Text(semanticMode ? "AI" : "Text")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(semanticMode ? Color.lvIndigo : Color.lvSurface)
-                        .foregroundStyle(semanticMode ? .white : Color.lvText)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-            }
-            .padding(.horizontal, 14)
-
-            // Type Picker
-            Picker("Type", selection: $mediaType) {
-                Text("All").tag("all")
-                Text("Photos").tag("photo")
-                Text("Videos").tag("video")
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 14)
-            .onChange(of: mediaType) { _, _ in
-                searchFocused = false
-                Task { await loadPage(reset: true) }
-            }
-
-            // Sleek Folder Selector Dropdown + Sort Order Selector
-            HStack(spacing: 10) {
-                Menu {
-                    Button {
-                        selectedSource = "All"
-                        Task { await loadPage(reset: true) }
-                    } label: {
-                        Label("All Folders", systemImage: selectedSource == "All" ? "checkmark" : "folder")
-                    }
-                    Divider()
-                    ForEach(sources) { src in
-                        Button {
-                            selectedSource = src.sourceLabel
-                            Task { await loadPage(reset: true) }
-                        } label: {
-                            Label("\(src.sourceLabel) (\(src.count))", systemImage: selectedSource == src.sourceLabel ? "checkmark" : "folder.fill")
-                        }
-                    }
+                    showDuplicatesCleaner = true
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "folder.fill")
-                            .font(.caption)
-                            .foregroundStyle(Color.lvIndigo)
-                        Text(selectedSource == "All" ? "All Folders" : selectedSource)
+                        Image(systemName: "square.on.square.dashed")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvAmber)
+                        Text("Duplicates")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.lvText)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
-                    .background(Color.lvCard)
+                    .background(Color.lvCard.opacity(0.65))
                     .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
 
-                Menu {
-                    ForEach(MediaSort.allCases) { option in
+            // Compact Filter Pills + Folder + Sort Row
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
                         Button {
-                            config.librarySort = option
+                            searchFocused = false
+                            mediaType = val
                             Task { await loadPage(reset: true) }
                         } label: {
-                            Label(option.label, systemImage: config.librarySort == option ? "checkmark" : option.icon)
+                            Text(title)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(mediaType == val ? Color.lvIndigo : Color.lvCard)
+                                .foregroundStyle(mediaType == val ? .white : Color.lvMuted)
+                                .overlay(
+                                    Capsule().stroke(mediaType == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
                         }
                     }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.up.arrow.down")
-                            .font(.caption)
-                            .foregroundStyle(Color.lvIndigo)
-                        Text(config.librarySort.shortLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvText)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
+
+                    Menu {
+                        Button {
+                            selectedSource = "All"
+                            Task { await loadPage(reset: true) }
+                        } label: {
+                            Label("All Folders", systemImage: selectedSource == "All" ? "checkmark" : "folder")
+                        }
+                        Divider()
+                        ForEach(sources) { src in
+                            Button {
+                                selectedSource = src.sourceLabel
+                                Task { await loadPage(reset: true) }
+                            } label: {
+                                Label("\(src.sourceLabel) (\(src.count))", systemImage: selectedSource == src.sourceLabel ? "checkmark" : "folder.fill")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "folder")
+                                .font(.caption2)
+                            Text(selectedSource == "All" ? "Folders" : selectedSource)
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(selectedSource == "All" ? Color.lvCard : Color.lvIndigo.opacity(0.16))
+                        .foregroundStyle(selectedSource == "All" ? Color.lvText : Color.lvIndigo)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.lvCard)
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                    Menu {
+                        ForEach(MediaSort.allCases) { option in
+                            Button {
+                                config.librarySort = option
+                                Task { await loadPage(reset: true) }
+                            } label: {
+                                Label(option.label, systemImage: config.librarySort == option ? "checkmark" : option.icon)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(config.librarySort.shortLabel)
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.lvCard)
+                        .foregroundStyle(Color.lvText)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
+                    }
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 14)
 
             if selectMode {
                 HStack {
@@ -352,7 +438,6 @@ struct LibraryView: View {
                 .background(Color.lvIndigo.opacity(0.14))
             }
         }
-        .padding(.top, 8)
         .padding(.bottom, 8)
     }
 
@@ -365,7 +450,7 @@ struct LibraryView: View {
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(Color.lvIndigo)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
@@ -396,7 +481,7 @@ struct LibraryView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
             }
         }
         .padding(.bottom, 10)
@@ -406,21 +491,23 @@ struct LibraryView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .trailing) {
                 ScrollView {
-                    if !memories.isEmpty && searchText.isEmpty && selectedSource == "All" {
+                    if config.showMemories && !memories.isEmpty && searchText.isEmpty && selectedSource == "All" {
                         memoriesCarousel
                     }
 
+                    let gridSpacing: CGFloat = gridColumns >= 4 ? 5 : 7
+                    let cols = Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: gridColumns)
+
                     if isLoading && items.isEmpty {
-                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
-                        LazyVGrid(columns: cols, spacing: 3) {
+                        LazyVGrid(columns: cols, spacing: gridSpacing) {
                             ForEach(0..<18, id: \.self) { _ in
-                                Rectangle()
+                                RoundedRectangle(cornerRadius: 10)
                                     .fill(Color.lvSurface)
                                     .aspectRatio(1, contentMode: .fit)
                                     .opacity(0.75)
                             }
                         }
-                        .padding(.horizontal, 2)
+                        .padding(.horizontal, 14)
                     } else if items.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "photo.on.rectangle.angled")
@@ -433,8 +520,7 @@ struct LibraryView: View {
                         .padding(.top, 80)
                     } else if useTimelineGrouping {
                         let sections = groupedSections
-                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
-                        LazyVGrid(columns: cols, spacing: 3, pinnedViews: [.sectionHeaders]) {
+                        LazyVGrid(columns: cols, spacing: gridSpacing, pinnedViews: [.sectionHeaders]) {
                             ForEach(sections) { section in
                                 Section {
                                     ForEach(section.items) { item in
@@ -448,29 +534,27 @@ struct LibraryView: View {
                                 } header: {
                                     HStack {
                                         Text(section.title)
-                                            .font(.caption.weight(.bold))
+                                            .font(.subheadline.weight(.bold))
                                             .foregroundStyle(Color.lvText)
                                         Spacer()
                                         Text("\(section.items.count)")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(Color.lvMuted)
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(.ultraThinMaterial)
+                                    .padding(.vertical, 8)
+                                    .background(Color.lvBg.opacity(0.92))
                                     .id(section.id)
                                 }
                             }
                         }
-                        .padding(.horizontal, 2)
+                        .padding(.horizontal, 14)
 
                         if isLoadingMore {
                             ProgressView()
                                 .padding(.vertical, 20)
                         }
                     } else {
-                        let cols = Array(repeating: GridItem(.flexible(), spacing: 3), count: gridColumns)
-                        LazyVGrid(columns: cols, spacing: 3) {
+                        LazyVGrid(columns: cols, spacing: gridSpacing) {
                             ForEach(items) { item in
                                 gridCell(item)
                                     .onAppear {
@@ -480,7 +564,7 @@ struct LibraryView: View {
                                     }
                             }
                         }
-                        .padding(.horizontal, 2)
+                        .padding(.horizontal, 14)
 
                         if isLoadingMore {
                             ProgressView()
@@ -498,7 +582,6 @@ struct LibraryView: View {
                     await loadPage(reset: true)
                 }
 
-                // Fast-Scroll Right-Edge Timeline Scrubber
                 if useTimelineGrouping && groupedSections.count >= 3 {
                     timelineScrubber(sections: groupedSections, proxy: proxy)
                 }
@@ -559,6 +642,7 @@ struct LibraryView: View {
 
     private func gridCell(_ item: MediaItem) -> some View {
         let checked = selectedIds.contains(item.id)
+        let corner: CGFloat = gridColumns >= 4 ? 8 : 11
         return Rectangle()
             .fill(Color.lvSurface)
             .aspectRatio(1, contentMode: .fit)
@@ -566,19 +650,20 @@ struct LibraryView: View {
                 AuthAsyncImage(pathOrURL: item.thumbUrl)
             )
             .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: corner))
             .overlay(alignment: .topTrailing) {
                 if item.mediaType == "video" {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 16))
                         .foregroundStyle(.white)
                         .shadow(radius: 3)
-                        .padding(5)
+                        .padding(6)
                 } else if item.hasLiveVideo == true {
                     Image(systemName: "livephoto")
-                        .font(.system(size: 13))
+                        .font(.system(size: 12))
                         .foregroundStyle(.yellow)
                         .shadow(radius: 3)
-                        .padding(5)
+                        .padding(6)
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -591,7 +676,7 @@ struct LibraryView: View {
                         .background(.black.opacity(0.72))
                         .foregroundStyle(Color.lvCyan)
                         .clipShape(Capsule())
-                        .padding(4)
+                        .padding(5)
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -604,7 +689,7 @@ struct LibraryView: View {
                 }
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 2)
+                RoundedRectangle(cornerRadius: corner)
                     .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
             )
             .contentShape(Rectangle())
@@ -1046,13 +1131,12 @@ struct MediaLightboxView: View {
                 useHLS = Self.needsHLSByExtension(currentItem.filename)
             }
 
-            // Top & Bottom Overlay Controls
             VStack {
                 HStack {
                     Button {
                         dismiss()
                     } label: {
-                        Image(systemName: "xmark")
+                        Image(systemName: "arrow.left")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(11)
@@ -1109,8 +1193,7 @@ struct MediaLightboxView: View {
                         .padding(.bottom, 8)
                 }
 
-                // Bottom Action Bar
-                HStack(spacing: 22) {
+                HStack(spacing: 24) {
                     Button {
                         Task { await saveToiPhone() }
                     } label: {
@@ -1182,7 +1265,7 @@ struct MediaLightboxView: View {
                 }
                 .font(.system(size: 18))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, 26)
                 .padding(.vertical, 12)
                 .background(.ultraThinMaterial)
                 .clipShape(Capsule())

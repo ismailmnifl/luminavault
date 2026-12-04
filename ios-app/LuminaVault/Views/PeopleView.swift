@@ -32,218 +32,182 @@ struct PeopleView: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                if !pcOnline {
-                    VStack(spacing: 12) {
-                        Image(systemName: "wifi.slash")
-                            .font(.system(size: 38))
-                            .foregroundStyle(Color.lvMuted)
-                        Text("PC is Offline")
-                            .font(.headline)
-                            .foregroundStyle(Color.lvText)
-                        Text("Connect Tailscale to browse People & Smart AI Folders.")
-                            .font(.caption)
-                            .foregroundStyle(Color.lvMuted)
-                    }
-                    .padding(.top, 100)
-                } else {
-                    VStack(alignment: .leading, spacing: 18) {
-                        if mergeMode {
-                            HStack(spacing: 10) {
-                                Image(systemName: "arrow.triangle.merge")
-                                    .foregroundStyle(Color.lvIndigo)
-                                Text(mergeSource == nil
-                                     ? "Tap the first face to merge"
-                                     : "Tap who to merge \"\(mergeSource!.name)\" into")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.lvText)
-                                Spacer()
-                                Button("Cancel") {
-                                    mergeMode = false
-                                    mergeSource = nil
-                                }
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(Color.lvRose)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 11)
-                            .background(Color.lvIndigo.opacity(0.14))
-                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvIndigo.opacity(0.35), lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 14))
-                        }
+            VStack(spacing: 0) {
+                topHeaderBar
 
-                        if isLoading && people.isEmpty {
-                            LazyVGrid(
-                                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                                spacing: 12
-                            ) {
-                                ForEach(0..<6, id: \.self) { _ in
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        RoundedRectangle(cornerRadius: 16)
-                                            .fill(Color.lvSurface)
-                                            .aspectRatio(1, contentMode: .fit)
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color.lvSurface)
-                                            .frame(height: 14)
-                                            .padding(.trailing, 40)
+                ScrollView {
+                    if !pcOnline {
+                        VStack(spacing: 12) {
+                            Image(systemName: "wifi.slash")
+                                .font(.system(size: 38))
+                                .foregroundStyle(Color.lvMuted)
+                            Text("PC is Offline")
+                                .font(.headline)
+                                .foregroundStyle(Color.lvText)
+                            Text("Connect Tailscale to browse People & Smart AI Folders.")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                        .padding(.top, 100)
+                    } else {
+                        VStack(alignment: .leading, spacing: 18) {
+                            quickActionButtons
+
+                            if mergeMode {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "arrow.triangle.merge")
+                                        .foregroundStyle(Color.lvIndigo)
+                                    Text(mergeSource == nil
+                                         ? "Tap the first face to merge"
+                                         : "Tap who to merge \"\(mergeSource!.name)\" into")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                    Spacer()
+                                    Button("Cancel") {
+                                        mergeMode = false
+                                        mergeSource = nil
                                     }
-                                    .padding(10)
-                                    .background(Color.lvCard)
-                                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
-                                    .clipShape(RoundedRectangle(cornerRadius: 20))
-                                    .opacity(0.75)
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.lvRose)
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .background(Color.lvIndigo.opacity(0.14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvIndigo.opacity(0.35), lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
                             }
-                        } else if sortedPeople.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "person.2.crop.square.stack")
-                                    .font(.system(size: 36))
-                                    .foregroundStyle(Color.lvIndigo)
-                                Text("No face folders yet")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color.lvText)
-                                Text("Run the AI Indexer on your Windows PC to group faces automatically.")
-                                    .font(.caption)
-                                    .foregroundStyle(Color.lvMuted)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(24)
-                            .background(Color.lvCard)
-                            .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
-                            .clipShape(RoundedRectangle(cornerRadius: 22))
-                        } else {
-                            LazyVGrid(
-                                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                                spacing: 12
-                            ) {
-                                ForEach(sortedPeople) { person in
-                                    if mergeMode {
-                                        Button {
-                                            handleMergeTap(person)
-                                        } label: {
-                                            personCard(person)
+
+                            if isLoading && people.isEmpty {
+                                LazyVGrid(
+                                    columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
+                                    spacing: 16
+                                ) {
+                                    ForEach(0..<6, id: \.self) { _ in
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            RoundedRectangle(cornerRadius: 18)
+                                                .fill(Color.lvSurface)
+                                                .aspectRatio(1, contentMode: .fit)
+                                            RoundedRectangle(cornerRadius: 6)
+                                                .fill(Color.lvSurface)
+                                                .frame(height: 14)
+                                                .padding(.trailing, 40)
                                         }
-                                        .buttonStyle(.plain)
-                                    } else {
-                                        NavigationLink(
-                                            destination: PersonDetailView(
-                                                person: person,
-                                                onChanged: {
-                                                    Task { await loadPeople() }
+                                        .opacity(0.75)
+                                    }
+                                }
+                            } else if sortedPeople.isEmpty {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "person.2.crop.square.stack")
+                                        .font(.system(size: 36))
+                                        .foregroundStyle(Color.lvIndigo)
+                                    Text("No face folders yet")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                    Text("Run the AI Indexer on your Windows PC to group faces automatically.")
+                                        .font(.caption)
+                                        .foregroundStyle(Color.lvMuted)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(24)
+                                .background(Color.lvCard)
+                                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.lvBorder, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 18))
+                            } else {
+                                LazyVGrid(
+                                    columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
+                                    spacing: 18
+                                ) {
+                                    ForEach(sortedPeople) { person in
+                                        if mergeMode {
+                                            Button {
+                                                handleMergeTap(person)
+                                            } label: {
+                                                personCard(person)
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else {
+                                            NavigationLink(
+                                                destination: PersonDetailView(
+                                                    person: person,
+                                                    onChanged: {
+                                                        Task { await loadPeople() }
+                                                    }
+                                                )
+                                            ) {
+                                                personCard(person)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button {
+                                                    newNameText = person.isNamed ? person.name : ""
+                                                    renamingPerson = person
+                                                } label: {
+                                                    Label("Rename", systemImage: "pencil")
                                                 }
-                                            )
-                                        ) {
-                                            personCard(person)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .contextMenu {
-                                            Button {
-                                                newNameText = person.isNamed ? person.name : ""
-                                                renamingPerson = person
-                                            } label: {
-                                                Label("Rename", systemImage: "pencil")
-                                            }
 
-                                            Button {
-                                                mergeMode = true
-                                                mergeSource = person
-                                            } label: {
-                                                Label("Merge Into Another Face...", systemImage: "arrow.triangle.merge")
-                                            }
+                                                Button {
+                                                    mergeMode = true
+                                                    mergeSource = person
+                                                } label: {
+                                                    Label("Merge Into Another Face...", systemImage: "arrow.triangle.merge")
+                                                }
 
-                                            Button(role: .destructive) {
-                                                deletingPerson = person
-                                            } label: {
-                                                Label("Delete All Photos", systemImage: "trash")
+                                                Button(role: .destructive) {
+                                                    deletingPerson = person
+                                                } label: {
+                                                    Label("Delete All Photos", systemImage: "trash")
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Smart AI Categories
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "sparkles")
-                                    .foregroundStyle(Color.lvIndigo)
-                                Text("SMART AI FOLDERS")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(Color.lvMuted)
-                            }
+                            // Smart AI Categories
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .foregroundStyle(Color.lvIndigo)
+                                    Text("SMART AI FOLDERS")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Color.lvMuted)
+                                }
 
-                            FlowLayout(spacing: 8) {
-                                ForEach(smartCategories, id: \.0) { label, query in
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        onSearchSmart(query)
-                                    } label: {
-                                        Text(label)
-                                            .font(.caption.weight(.semibold))
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 9)
-                                            .background(Color.lvSurface)
-                                            .foregroundStyle(Color.lvText)
-                                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
-                                            .clipShape(Capsule())
+                                FlowLayout(spacing: 8) {
+                                    ForEach(smartCategories, id: \.0) { label, query in
+                                        Button {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                            onSearchSmart(query)
+                                        } label: {
+                                            Text(label)
+                                                .font(.caption.weight(.semibold))
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 9)
+                                                .background(Color.lvCard)
+                                                .foregroundStyle(Color.lvText)
+                                                .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                                                .clipShape(Capsule())
+                                        }
                                     }
                                 }
                             }
+                            .padding(16)
+                            .background(Color.lvCard)
+                            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
                         }
-                        .padding(16)
-                        .background(Color.lvCard)
-                        .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 22))
+                        .padding(.horizontal, 16)
+                        .padding(.top, 4)
+                        .padding(.bottom, 28)
                     }
-                    .padding(16)
+                }
+                .refreshable {
+                    await loadPeople()
                 }
             }
             .background(Color.lvBg.ignoresSafeArea())
-            .navigationTitle("People")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if pcOnline {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        HStack(spacing: 12) {
-                            if people.count >= 2 {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    mergeMode.toggle()
-                                    if !mergeMode { mergeSource = nil }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "arrow.triangle.merge")
-                                        Text(mergeMode ? "Done" : "Merge")
-                                            .font(.caption.weight(.semibold))
-                                    }
-                                    .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvIndigo)
-                                }
-                            }
-
-                            Menu {
-                                ForEach(PeopleSort.allCases) { option in
-                                    Button {
-                                        config.peopleSort = option
-                                    } label: {
-                                        Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.up.arrow.down")
-                                    Text("Sort")
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(Color.lvIndigo)
-                            }
-                        }
-                    }
-                }
-            }
-            .refreshable {
-                await loadPeople()
-            }
+            .toolbar(.hidden, for: .navigationBar)
             .task {
                 await loadPeople()
             }
@@ -282,6 +246,92 @@ struct PeopleView: View {
         }
     }
 
+    private var topHeaderBar: some View {
+        HStack(spacing: 14) {
+            Text("People")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(Color.lvIndigo)
+
+            Spacer()
+
+            if pcOnline {
+                Menu {
+                    ForEach(PeopleSort.allCases) { option in
+                        Button {
+                            config.peopleSort = option
+                        } label: {
+                            Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Color.lvText)
+                        .padding(6)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var quickActionButtons: some View {
+        HStack(spacing: 10) {
+            if people.count >= 2 {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    mergeMode.toggle()
+                    if !mergeMode { mergeSource = nil }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.merge")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvIndigo)
+                        Text(mergeMode ? "Cancel Merge" : "Merge Faces")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(mergeMode ? Color.lvIndigo.opacity(0.16) : Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(mergeMode ? Color.lvIndigo : Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Menu {
+                ForEach(PeopleSort.allCases) { option in
+                    Button {
+                        config.peopleSort = option
+                    } label: {
+                        Label(option.label, systemImage: config.peopleSort == option ? "checkmark" : option.icon)
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvIndigo)
+                    Text(config.peopleSort.label)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .background(Color.lvCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+        }
+    }
+
     private func personCard(_ person: PersonCluster) -> some View {
         let isMergeSource = mergeSource?.id == person.id
         return VStack(alignment: .leading, spacing: 8) {
@@ -292,17 +342,11 @@ struct PeopleView: View {
                     AuthAsyncImage(pathOrURL: person.avatarUrl)
                 )
                 .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                .overlay(alignment: .bottomTrailing) {
-                    Text("\(person.photoCount)")
-                        .font(.caption2.weight(.bold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(.ultraThinMaterial)
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
-                        .padding(7)
-                }
+                .clipShape(RoundedRectangle(cornerRadius: 18))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18)
+                        .stroke(isMergeSource ? Color.lvIndigo : Color.lvBorder.opacity(0.6), lineWidth: isMergeSource ? 3 : 1)
+                )
                 .overlay(alignment: .topLeading) {
                     if isMergeSource {
                         Text("Selected")
@@ -312,16 +356,23 @@ struct PeopleView: View {
                             .background(Color.lvIndigo)
                             .foregroundStyle(.white)
                             .clipShape(Capsule())
-                            .padding(7)
+                            .padding(8)
                     }
                 }
 
             HStack(spacing: 6) {
-                Text(person.name)
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.lvText)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(person.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                        .lineLimit(1)
+                    Text("\(person.photoCount) \(person.photoCount == 1 ? "Item" : "Items")")
+                        .font(.caption2)
+                        .foregroundStyle(Color.lvMuted)
+                }
+
                 Spacer()
+
                 if !mergeMode {
                     Button {
                         newNameText = person.isNamed ? person.name : ""
@@ -330,19 +381,12 @@ struct PeopleView: View {
                         Image(systemName: "pencil")
                             .font(.caption)
                             .foregroundStyle(Color.lvMuted)
-                            .padding(4)
+                            .padding(6)
                     }
                 }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 2)
         }
-        .padding(10)
-        .background(Color.lvCard)
-        .overlay(
-            RoundedRectangle(cornerRadius: 20)
-                .stroke(isMergeSource ? Color.lvIndigo : Color.lvBorder, lineWidth: isMergeSource ? 2.5 : 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20))
     }
 
     private func handleMergeTap(_ person: PersonCluster) {
@@ -464,7 +508,7 @@ struct PersonDetailView: View {
                     }
                     .padding(.top, 80)
                 } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: 3), spacing: 3) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                         ForEach(items) { item in
                             let checked = selectedIds.contains(item.id)
                             Rectangle()
@@ -474,6 +518,7 @@ struct PersonDetailView: View {
                                     AuthAsyncImage(pathOrURL: item.thumbUrl)
                                 )
                                 .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                                 .overlay(alignment: .topTrailing) {
                                     if item.mediaType == "video" {
                                         Image(systemName: "play.circle.fill")
@@ -506,7 +551,7 @@ struct PersonDetailView: View {
                                     }
                                 }
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 2)
+                                    RoundedRectangle(cornerRadius: 10)
                                         .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
                                 )
                                 .contentShape(Rectangle())
@@ -519,6 +564,8 @@ struct PersonDetailView: View {
                                 }
                         }
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
                 }
             }
         }
@@ -652,7 +699,6 @@ struct PersonDetailView: View {
     }
 }
 
-// Simple wrapping FlowLayout for Smart AI Pills
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 

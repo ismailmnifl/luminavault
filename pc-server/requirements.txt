@@ -20,3 +20,4 @@ py-vapid==1.9.1
 argon2-cffi==23.1.0
 pystray==0.19.5
 psutil==6.1.0
+imageio-ffmpeg>=0.5.1

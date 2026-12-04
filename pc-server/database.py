@@ -178,6 +178,13 @@ def init_db() -> None:
                 phone_total INTEGER NOT NULL DEFAULT 0,
                 synced_count INTEGER,
                 pending_count INTEGER,
+                phone_photos_count INTEGER,
+                phone_videos_count INTEGER,
+                phone_photos_bytes INTEGER,
+                phone_videos_bytes INTEGER,
+                phone_total_bytes INTEGER,
+                device_total_bytes INTEGER,
+                device_free_bytes INTEGER,
                 reported_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -207,6 +214,13 @@ def init_db() -> None:
             "ALTER TABLE media_items ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE phone_sync_state ADD COLUMN synced_count INTEGER",
             "ALTER TABLE phone_sync_state ADD COLUMN pending_count INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN phone_photos_count INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN phone_videos_count INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN phone_photos_bytes INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN phone_videos_bytes INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN phone_total_bytes INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN device_total_bytes INTEGER",
+            "ALTER TABLE phone_sync_state ADD COLUMN device_free_bytes INTEGER",
             "ALTER TABLE media_items ADD COLUMN latitude REAL",
             "ALTER TABLE media_items ADD COLUMN longitude REAL",
         ]:

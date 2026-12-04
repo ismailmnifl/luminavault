@@ -98,6 +98,9 @@ _tailscale_cache: Dict[str, Any] = {
 _hls_lock = threading.Lock()
 _hls_sessions: Dict[str, Dict[str, Any]] = {}
 _nvenc_available: Optional[bool] = None
+_ffmpeg_lock = threading.Lock()
+_cached_ffmpeg_bin: Optional[str] = None
+_attempted_ffmpeg_bootstrap = False
 
 
 def _decode_header(val: Optional[str], replace_plus: bool = False) -> str:
@@ -369,6 +372,10 @@ async def lifespan(app: FastAPI):
         set_setting("pwa_url", "luminavault://pair")
     if not get_setting("api_pairing_key"):
         set_setting("api_pairing_key", secrets.token_urlsafe(16))
+    if get_setting("show_timeline_grouping") is None:
+        set_setting("show_timeline_grouping", "0")
+    if get_setting("show_memories") is None:
+        set_setting("show_memories", "1")
 
     try:
         push_service.send_push_to_all(
@@ -386,7 +393,7 @@ async def lifespan(app: FastAPI):
         _stop_hls_session(sid)
 
 
-app = FastAPI(title="LuminaVault API", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="LuminaVault API", version="2.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -501,6 +508,13 @@ class PhoneReportReq(BaseModel):
     phone_total: int
     synced_count: Optional[int] = None
     pending_count: Optional[int] = None
+    phone_photos_count: Optional[int] = None
+    phone_videos_count: Optional[int] = None
+    phone_photos_bytes: Optional[int] = None
+    phone_videos_bytes: Optional[int] = None
+    phone_total_bytes: Optional[int] = None
+    device_total_bytes: Optional[int] = None
+    device_free_bytes: Optional[int] = None
 
 
 class SyncConfigReq(BaseModel):
@@ -530,6 +544,8 @@ class SettingsUpdateReq(BaseModel):
     pwa_url: Optional[str] = None
     autostart: Optional[bool] = None
     require_api_key: Optional[bool] = None
+    show_timeline_grouping: Optional[bool] = None
+    show_memories: Optional[bool] = None
 
 
 class PushSubReq(BaseModel):
@@ -625,17 +641,74 @@ def _format_media_row(row: Dict[str, Any], vault_token: Optional[str] = None) ->
     }
 
 
-def _find_ffmpeg() -> Optional[str]:
+def _scan_ffmpeg_paths() -> Optional[str]:
     found = shutil.which("ffmpeg")
     if found:
         return found
-    for candidate in (
+
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return str(exe)
+    except Exception:
+        pass
+
+    candidates = [
+        DATA_DIR / "bin" / "ffmpeg.exe",
+        BASE_DIR / "ffmpeg.exe",
         Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
         Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+        Path.home() / "scoop" / "shims" / "ffmpeg.exe",
         Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe",
-    ):
+    ]
+    for candidate in candidates:
         if candidate.exists():
             return str(candidate)
+
+    winget_pkgs = Path.home() / "AppData" / "Local" / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.exists():
+        for exe in winget_pkgs.glob("Gyan.FFmpeg*/*/bin/ffmpeg.exe"):
+            if exe.exists():
+                return str(exe)
+        for exe in winget_pkgs.glob("**/ffmpeg.exe"):
+            if exe.exists():
+                return str(exe)
+
+    return None
+
+
+def _find_ffmpeg() -> Optional[str]:
+    global _cached_ffmpeg_bin, _attempted_ffmpeg_bootstrap
+    if _cached_ffmpeg_bin and Path(_cached_ffmpeg_bin).exists():
+        return _cached_ffmpeg_bin
+
+    with _ffmpeg_lock:
+        if _cached_ffmpeg_bin and Path(_cached_ffmpeg_bin).exists():
+            return _cached_ffmpeg_bin
+
+        found = _scan_ffmpeg_paths()
+        if found:
+            _cached_ffmpeg_bin = found
+            return found
+
+        if not _attempted_ffmpeg_bootstrap:
+            _attempted_ffmpeg_bootstrap = True
+            try:
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--quiet", "imageio-ffmpeg"],
+                    capture_output=True,
+                    timeout=90,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                found = _scan_ffmpeg_paths()
+                if found:
+                    _cached_ffmpeg_bin = found
+                    return found
+            except Exception:
+                pass
     return None
 
 
@@ -691,6 +764,18 @@ def _launch_hls_ffmpeg(ffmpeg_bin: str, file_path: Path, start_at: float, playli
     )
 
 
+def _playlist_has_segment(playlist_path: Path, first_seg: Path) -> bool:
+    if not playlist_path.exists() or not first_seg.exists():
+        return False
+    try:
+        if first_seg.stat().st_size <= 0:
+            return False
+        txt = playlist_path.read_text(encoding="utf-8", errors="ignore")
+        return "#EXTINF" in txt
+    except Exception:
+        return False
+
+
 def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]:
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Video file not found on disk.")
@@ -698,7 +783,7 @@ def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]
     if not ffmpeg_bin:
         raise HTTPException(
             status_code=500,
-            detail="FFmpeg is not installed on PC. Install FFmpeg (`winget install Gyan.FFmpeg`) to stream MKV/AVI videos.",
+            detail="FFmpeg could not be found or auto-installed on PC. Run: pip install imageio-ffmpeg",
         )
 
     _cleanup_old_hls_sessions()
@@ -712,26 +797,36 @@ def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]
     use_nvenc = _has_nvenc(ffmpeg_bin)
     proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, use_nvenc)
 
-    deadline = time.time() + 10.0
+    deadline = time.time() + 18.0
     while time.time() < deadline:
-        if playlist_path.exists() and first_seg.exists() and first_seg.stat().st_size > 0:
+        if _playlist_has_segment(playlist_path, first_seg):
             break
         if proc.poll() is not None:
             break
-        time.sleep(0.2)
+        time.sleep(0.25)
 
     # Automatic fallback to software libx264 if NVENC fails on an unusual pixel format
-    if use_nvenc and (not playlist_path.exists() or (proc.poll() is not None and not first_seg.exists())):
+    if use_nvenc and not _playlist_has_segment(playlist_path, first_seg):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
         proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, False)
-        deadline = time.time() + 12.0
+        deadline = time.time() + 18.0
         while time.time() < deadline:
-            if playlist_path.exists() and first_seg.exists() and first_seg.stat().st_size > 0:
+            if _playlist_has_segment(playlist_path, first_seg):
                 break
             if proc.poll() is not None:
                 break
-            time.sleep(0.2)
+            time.sleep(0.25)
 
-    if not playlist_path.exists():
+    if not _playlist_has_segment(playlist_path, first_seg):
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
         shutil.rmtree(hls_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail="Could not initialize HLS stream for this video.")
 
@@ -748,7 +843,7 @@ def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]
 def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
     ffmpeg_bin = _find_ffmpeg()
     if not ffmpeg_bin:
-        raise HTTPException(status_code=500, detail="ffmpeg is not installed on PC for transcoding.")
+        raise HTTPException(status_code=500, detail="FFmpeg is not available on PC for transcoding.")
 
     cmd = [ffmpeg_bin, "-fflags", "+genpts"]
     if t > 0:
@@ -997,7 +1092,7 @@ def _exclude_folder_path(folder_path: Path, label: Optional[str] = None) -> Dict
     return {"added": True, "path": resolved, "purged_media": purged_media, "purged_movies": purged_movies}
 
 
-# ---------------- System, Tailscale, Drives & QR Info ----------------
+# ---------------- System, Tailscale, Drives, Stats & QR Info ----------------
 @app.get("/api/health")
 def health(x_client_device: Optional[str] = Header(None)):
     if x_client_device:
@@ -1132,6 +1227,167 @@ def health(x_client_device: Optional[str] = Header(None)):
     }
 
 
+@app.get("/api/stats")
+def get_storage_and_library_stats():
+    """Comprehensive storage and media statistics across both PC and paired iPhone."""
+    current_phone = _clean_label(get_setting("default_upload_folder", "iPhone 17 Pro Max"))
+
+    with db_session() as conn:
+        pub_photos = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND media_type = 'photo'"
+        ).fetchone()
+        pub_videos = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND media_type = 'video'"
+        ).fetchone()
+        live_comp = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 1"
+        ).fetchone()
+        priv_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 1"
+        ).fetchone()
+        mov_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM movies WHERE is_private = 0 AND media_kind = 'movie'"
+        ).fetchone()
+        ser_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM movies WHERE is_private = 0 AND media_kind = 'series'"
+        ).fetchone()
+        ani_stats = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM movies WHERE is_private = 0 AND media_kind = 'anime'"
+        ).fetchone()
+
+        ai_done = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 1 AND is_live_companion = 0"
+        ).fetchone()[0]
+        ai_pending = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+        ).fetchone()[0]
+        people_count = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+        gps_count = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL"
+        ).fetchone()[0]
+
+        src_rows = conn.execute(
+            """
+            SELECT source_label,
+                   SUM(CASE WHEN media_type = 'photo' AND is_live_companion = 0 THEN 1 ELSE 0 END) AS photo_count,
+                   SUM(CASE WHEN media_type = 'video' AND is_live_companion = 0 THEN 1 ELSE 0 END) AS video_count,
+                   SUM(CASE WHEN is_live_companion = 0 THEN 1 ELSE 0 END) AS total_count,
+                   COALESCE(SUM(file_size), 0) AS total_bytes
+            FROM media_items
+            WHERE is_private = 0
+            GROUP BY source_label
+            ORDER BY total_bytes DESC
+            """
+        ).fetchall()
+
+        drv_rows = conn.execute(
+            """
+            SELECT drive_root, COALESCE(SUM(file_size), 0) AS media_bytes
+            FROM media_items
+            GROUP BY drive_root
+            """
+        ).fetchall()
+        drv_map = {str(r["drive_root"]).upper(): int(r["media_bytes"] or 0) for r in drv_rows}
+
+        ps_row = conn.execute(
+            """
+            SELECT * FROM phone_sync_state
+            WHERE folder_name = ? OR device_name = ?
+            ORDER BY reported_at DESC LIMIT 1
+            """,
+            (current_phone, current_phone),
+        ).fetchone()
+        if not ps_row:
+            ps_row = conn.execute("SELECT * FROM phone_sync_state ORDER BY reported_at DESC LIMIT 1").fetchone()
+
+    merged_sources: Dict[str, Dict[str, Any]] = {}
+    for r in src_rows:
+        lbl = _clean_label(r["source_label"], r["source_label"])
+        if lbl not in merged_sources:
+            merged_sources[lbl] = {
+                "source_label": lbl,
+                "photo_count": 0,
+                "video_count": 0,
+                "total_count": 0,
+                "total_bytes": 0,
+            }
+        merged_sources[lbl]["photo_count"] += int(r["photo_count"] or 0)
+        merged_sources[lbl]["video_count"] += int(r["video_count"] or 0)
+        merged_sources[lbl]["total_count"] += int(r["total_count"] or 0)
+        merged_sources[lbl]["total_bytes"] += int(r["total_bytes"] or 0)
+
+    by_source = sorted(merged_sources.values(), key=lambda x: -x["total_bytes"])
+
+    drives_stats = []
+    for part in psutil.disk_partitions(all=False):
+        if "cdrom" in part.opts.lower() or not part.fstype:
+            continue
+        try:
+            usage = psutil.disk_usage(part.mountpoint)
+            drives_stats.append(
+                {
+                    "mountpoint": part.mountpoint,
+                    "total_gb": round(usage.total / (1024**3), 1),
+                    "free_gb": round(usage.free / (1024**3), 1),
+                    "used_percent": usage.percent,
+                    "media_bytes": drv_map.get(part.mountpoint.upper(), 0),
+                }
+            )
+        except Exception:
+            continue
+
+    photos_bytes = int(pub_photos[1] or 0)
+    videos_bytes = int(pub_videos[1] or 0)
+    live_bytes = int(live_comp[1] or 0)
+    private_bytes = int(priv_stats[1] or 0)
+    movies_bytes = int(mov_stats[1] or 0) + int(ser_stats[1] or 0) + int(ani_stats[1] or 0)
+    total_media_bytes = photos_bytes + videos_bytes + live_bytes + private_bytes
+
+    phone_dict = None
+    if ps_row:
+        phone_dict = {
+            "device_name": ps_row["device_name"],
+            "folder_name": ps_row["folder_name"],
+            "phone_total": int(ps_row["phone_total"] or 0),
+            "synced_count": int(ps_row["synced_count"] or 0) if ps_row["synced_count"] is not None else None,
+            "pending_count": int(ps_row["pending_count"] or 0) if ps_row["pending_count"] is not None else None,
+            "photos_count": int(ps_row["phone_photos_count"] or 0) if ps_row["phone_photos_count"] is not None else None,
+            "videos_count": int(ps_row["phone_videos_count"] or 0) if ps_row["phone_videos_count"] is not None else None,
+            "photos_bytes": int(ps_row["phone_photos_bytes"] or 0) if ps_row["phone_photos_bytes"] is not None else None,
+            "videos_bytes": int(ps_row["phone_videos_bytes"] or 0) if ps_row["phone_videos_bytes"] is not None else None,
+            "total_bytes": int(ps_row["phone_total_bytes"] or 0) if ps_row["phone_total_bytes"] is not None else None,
+            "device_total_bytes": int(ps_row["device_total_bytes"] or 0) if ps_row["device_total_bytes"] is not None else None,
+            "device_free_bytes": int(ps_row["device_free_bytes"] or 0) if ps_row["device_free_bytes"] is not None else None,
+            "reported_at": ps_row["reported_at"],
+        }
+
+    return {
+        "pc": {
+            "photos_count": int(pub_photos[0] or 0),
+            "photos_bytes": photos_bytes,
+            "videos_count": int(pub_videos[0] or 0),
+            "videos_bytes": videos_bytes,
+            "live_companions_count": int(live_comp[0] or 0),
+            "live_companions_bytes": live_bytes,
+            "private_count": int(priv_stats[0] or 0),
+            "private_bytes": private_bytes,
+            "movies_count": int(mov_stats[0] or 0),
+            "series_episodes_count": int(ser_stats[0] or 0),
+            "anime_episodes_count": int(ani_stats[0] or 0),
+            "watch_bytes": movies_bytes,
+            "total_media_bytes": total_media_bytes,
+            "grand_total_bytes": total_media_bytes + movies_bytes,
+            "ai_indexed_count": int(ai_done or 0),
+            "ai_pending_count": int(ai_pending or 0),
+            "people_count": int(people_count or 0),
+            "gps_count": int(gps_count or 0),
+            "by_source": by_source,
+            "drives": drives_stats,
+        },
+        "phone": phone_dict,
+    }
+
+
 @app.get("/api/qr-info")
 def get_qr_info():
     ts_info = _get_tailscale_info()
@@ -1223,6 +1479,8 @@ def get_settings_api():
         "autostart": _is_autostart_enabled(),
         "require_api_key": raw.get("require_api_key", "0") == "1",
         "api_pairing_key": raw.get("api_pairing_key", ""),
+        "show_timeline_grouping": raw.get("show_timeline_grouping", "0") == "1",
+        "show_memories": raw.get("show_memories", "1") == "1",
         "data_dir": str(DATA_DIR),
     }
 
@@ -1245,6 +1503,10 @@ def update_settings_api(req: SettingsUpdateReq, background_tasks: BackgroundTask
         _set_autostart_enabled(req.autostart)
     if req.require_api_key is not None:
         set_setting("require_api_key", "1" if req.require_api_key else "0")
+    if req.show_timeline_grouping is not None:
+        set_setting("show_timeline_grouping", "1" if req.show_timeline_grouping else "0")
+    if req.show_memories is not None:
+        set_setting("show_memories", "1" if req.show_memories else "0")
     return get_settings_api()
 
 
@@ -1746,9 +2008,9 @@ def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str
         if not entry["poster_url"] and d.get("poster_url"):
             entry["poster_url"] = d["poster_url"]
         if not entry["backdrop_url"] and d.get("backdrop_url"):
-            entry["backdrop_url"] = d["backdrop_url"]
+            entry["backdrop_url"] = d.get("backdrop_url")
         if not entry["overview"] and d.get("overview"):
-            entry["overview"] = d["overview"]
+            entry["overview"] = d.get("overview")
 
         s_num = str(d.get("season_number") or 1)
         entry["seasons"].setdefault(s_num, []).append(
@@ -2225,7 +2487,7 @@ def save_sync_config(req: SyncConfigReq):
 
 @app.post("/api/sync/phone-report")
 def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Header(None)):
-    """Receives the real, live count of photos & videos on the user's iPhone."""
+    """Receives live counts and storage metrics from the user's iPhone."""
     _phone_presence["last_seen_epoch"] = time.time()
     folder_name = _clean_label(req.folder_name or get_setting("default_upload_folder", "iPhone 17 Pro Max"))
     device_name = _clean_label(req.device_name or x_client_device or folder_name, folder_name)
@@ -2241,16 +2503,40 @@ def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Hea
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO phone_sync_state (device_name, folder_name, phone_total, synced_count, pending_count, reported_at)
-            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            INSERT INTO phone_sync_state (
+                device_name, folder_name, phone_total, synced_count, pending_count,
+                phone_photos_count, phone_videos_count, phone_photos_bytes, phone_videos_bytes,
+                phone_total_bytes, device_total_bytes, device_free_bytes, reported_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
             ON CONFLICT(device_name) DO UPDATE SET
                 folder_name = excluded.folder_name,
                 phone_total = excluded.phone_total,
                 synced_count = COALESCE(excluded.synced_count, phone_sync_state.synced_count),
                 pending_count = COALESCE(excluded.pending_count, phone_sync_state.pending_count),
+                phone_photos_count = COALESCE(excluded.phone_photos_count, phone_sync_state.phone_photos_count),
+                phone_videos_count = COALESCE(excluded.phone_videos_count, phone_sync_state.phone_videos_count),
+                phone_photos_bytes = COALESCE(excluded.phone_photos_bytes, phone_sync_state.phone_photos_bytes),
+                phone_videos_bytes = COALESCE(excluded.phone_videos_bytes, phone_sync_state.phone_videos_bytes),
+                phone_total_bytes = COALESCE(excluded.phone_total_bytes, phone_sync_state.phone_total_bytes),
+                device_total_bytes = COALESCE(excluded.device_total_bytes, phone_sync_state.device_total_bytes),
+                device_free_bytes = COALESCE(excluded.device_free_bytes, phone_sync_state.device_free_bytes),
                 reported_at = datetime('now')
             """,
-            (device_name, folder_name, total, req.synced_count, req.pending_count),
+            (
+                device_name,
+                folder_name,
+                total,
+                req.synced_count,
+                req.pending_count,
+                req.phone_photos_count,
+                req.phone_videos_count,
+                req.phone_photos_bytes,
+                req.phone_videos_bytes,
+                req.phone_total_bytes,
+                req.device_total_bytes,
+                req.device_free_bytes,
+            ),
         )
         synced_db = conn.execute(
             "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND source_label = ?",

@@ -1,4 +1,4 @@
-
+ 
 import hashlib
 import io
 import json
@@ -1321,7 +1321,6 @@ def get_storage_and_library_stats():
         if not ps_row:
             ps_row = conn.execute("SELECT * FROM phone_sync_state ORDER BY reported_at DESC LIMIT 1").fetchone()
 
-        # Fallback counts & sizes from backed-up media_items for this phone folder
         fb_photos = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND media_type = 'photo' AND source_label = ?",
             (current_phone,),
@@ -1690,7 +1689,7 @@ def stop_scan_api():
     return scanner.request_scan_stop()
 
 
-# ---------------- Photos, Videos, Memories, Places, Duplicates & People ----------------
+# ---------------- Photos, Videos, Memories, Places, Cleanup, Duplicates & People ----------------
 @app.get("/api/sources")
 def list_sources():
     with db_session() as conn:
@@ -1760,6 +1759,113 @@ def list_duplicate_media():
     groups = scanner.find_duplicate_media()
     total_reclaimable = sum(g["reclaimable_bytes"] for g in groups)
     return {"groups": groups, "total_reclaimable_bytes": total_reclaimable}
+
+
+@app.get("/api/media/cleanup-categories")
+def list_cleanup_categories(
+    category: str = Query("screenshots"),
+    limit: int = Query(250, ge=1, le=600),
+):
+    """Categorized review & cleanup: screenshots, low_res (pixelated), damaged, bad_faces."""
+    with db_session() as conn:
+        screenshots_where = """
+            is_private = 0 AND is_live_companion = 0 AND (
+                lower(filename) LIKE '%screenshot%'
+                OR lower(filename) LIKE '%screen_shot%'
+                OR lower(filename) LIKE '%screen shot%'
+                OR lower(original_path) LIKE '%screenshot%'
+                OR lower(filename) LIKE 'img_%.png'
+            )
+        """
+        low_res_where = """
+            is_private = 0 AND is_live_companion = 0 AND media_type = 'photo' AND (
+                (width > 0 AND height > 0 AND (width < 480 OR height < 480 OR (width * height) < 300000))
+                OR (file_size > 0 AND file_size < 45000)
+            )
+        """
+        damaged_where = """
+            is_private = 0 AND is_live_companion = 0 AND (
+                file_size <= 0
+                OR thumb_path IS NULL
+                OR thumb_path = ''
+                OR (media_type = 'photo' AND (width <= 0 OR height <= 0))
+            )
+        """
+
+        screenshots_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {screenshots_where}").fetchone()[0]
+        low_res_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {low_res_where}").fetchone()[0]
+        damaged_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {damaged_where}").fetchone()[0]
+
+        face_rows = conn.execute(
+            """
+            SELECT f.media_id, f.bbox_json
+            FROM faces f
+            JOIN media_items m ON m.id = f.media_id
+            WHERE m.is_private = 0 AND m.is_live_companion = 0
+            ORDER BY f.media_id DESC
+            """
+        ).fetchall()
+
+        bad_face_media_ids: List[int] = []
+        seen_face_media = set()
+        for fr in face_rows:
+            mid = fr["media_id"]
+            if mid in seen_face_media:
+                continue
+            try:
+                box = json.loads(fr["bbox_json"])
+                if len(box) >= 4:
+                    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+                    fw = max(0.0, x2 - x1)
+                    fh = max(0.0, y2 - y1)
+                    ratio = (fw / fh) if fh > 0 else 99.0
+                    is_tiny = fw < 44 or fh < 44
+                    is_skewed = ratio > 2.1 or ratio < 0.45
+                    is_edge_clipped = (x1 <= 2 or y1 <= 2) and (fw < 80 or fh < 80)
+                    if is_tiny or is_skewed or is_edge_clipped:
+                        seen_face_media.add(mid)
+                        bad_face_media_ids.append(mid)
+            except Exception:
+                continue
+
+        bad_faces_count = len(bad_face_media_ids)
+
+        selected_rows = []
+        if category == "screenshots":
+            selected_rows = conn.execute(
+                f"SELECT * FROM media_items WHERE {screenshots_where} ORDER BY COALESCE(taken_at, created_at) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        elif category == "low_res":
+            selected_rows = conn.execute(
+                f"SELECT * FROM media_items WHERE {low_res_where} ORDER BY file_size ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        elif category == "damaged":
+            selected_rows = conn.execute(
+                f"SELECT * FROM media_items WHERE {damaged_where} ORDER BY COALESCE(taken_at, created_at) DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        elif category == "bad_faces":
+            target_ids = bad_face_media_ids[:limit]
+            if target_ids:
+                placeholders = ",".join("?" * len(target_ids))
+                raw_rows = conn.execute(
+                    f"SELECT * FROM media_items WHERE id IN ({placeholders}) ORDER BY COALESCE(taken_at, created_at) DESC",
+                    target_ids,
+                ).fetchall()
+                selected_rows = raw_rows
+
+    return {
+        "counts": {
+            "screenshots": screenshots_count,
+            "low_res": low_res_count,
+            "damaged": damaged_count,
+            "bad_faces": bad_faces_count,
+        },
+        "category": category,
+        "items": [_format_media_row(dict(r)) for r in selected_rows],
+    }
 
 
 @app.get("/api/media")
@@ -3463,4 +3569,3 @@ if (STATIC_DIR / "index.html").exists():
         if full_path and candidate.exists() and candidate.is_file():
             return FileResponse(str(candidate))
         return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
-

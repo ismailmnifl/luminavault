@@ -25,10 +25,18 @@ import {
   AlertTriangle,
   Film,
   MapPin,
+  Sparkles,
 } from "lucide-react";
 import { api } from "../api";
 
 const PAGE_SIZE = 150;
+
+const CLEANUP_TABS = [
+  { id: "screenshots", label: "Screenshots", desc: "Phone & PC screenshots (including iOS PNGs)" },
+  { id: "low_res", label: "Pixelated / Low-Res", desc: "Images under 480px or smaller than 45 KB" },
+  { id: "damaged", label: "Damaged / Unreadable", desc: "0-byte files, missing thumbnails, or 0×0 dimensions" },
+  { id: "bad_faces", label: "Bad Face Poses", desc: "Tiny, distorted, or edge-clipped face detections" },
+];
 
 function formatDuration(sec) {
   if (!sec || sec <= 0) return "0:00";
@@ -118,6 +126,20 @@ export default function PhotosView({
   const [placesLoading, setPlacesLoading] = useState(false);
   const [activePlace, setActivePlace] = useState(null);
 
+  // Review & Clean Modal State
+  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleanupTab, setCleanupTab] = useState("screenshots");
+  const [cleanupCounts, setCleanupCounts] = useState({
+    screenshots: 0,
+    low_res: 0,
+    damaged: 0,
+    bad_faces: 0,
+  });
+  const [cleanupItems, setCleanupItems] = useState([]);
+  const [cleanupLoading, setCleanupLoading] = useState(false);
+  const [cleanupSelected, setCleanupSelected] = useState(() => new Set());
+  const [cleanupConfirmOpen, setCleanupConfirmOpen] = useState(false);
+
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   const [hasMore, setHasMore] = useState(true);
@@ -206,6 +228,51 @@ export default function PhotosView({
       onToast?.(err.message, "error");
     } finally {
       setPlacesLoading(false);
+    }
+  };
+
+  const loadCleanupCategory = useCallback(
+    async (cat) => {
+      setCleanupLoading(true);
+      setCleanupSelected(new Set());
+      try {
+        const res = await api.cleanupCategories(cat, 300);
+        setCleanupCounts(
+          res.counts || { screenshots: 0, low_res: 0, damaged: 0, bad_faces: 0 }
+        );
+        setCleanupItems(res.items || []);
+      } catch (err) {
+        onToast?.(err.message, "error");
+      } finally {
+        setCleanupLoading(false);
+      }
+    },
+    [onToast]
+  );
+
+  const openCleanupModal = () => {
+    setCleanupOpen(true);
+    loadCleanupCategory(cleanupTab);
+  };
+
+  const handleDeleteCleanupSelected = async (deleteFromDisk) => {
+    const ids = Array.from(cleanupSelected);
+    if (!ids.length) return;
+    try {
+      const res = await api.deleteMedia(ids, deleteFromDisk);
+      setCleanupItems((prev) => prev.filter((x) => !cleanupSelected.has(x.id)));
+      setCleanupSelected(new Set());
+      setCleanupConfirmOpen(false);
+      onMediaChanged?.();
+      loadCleanupCategory(cleanupTab);
+      onToast?.(
+        deleteFromDisk
+          ? `Deleted ${res.deleted} item(s) permanently from PC disk`
+          : `Removed ${res.deleted} item(s) from LuminaVault`,
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
     }
   };
 
@@ -822,6 +889,17 @@ export default function PhotosView({
             </button>
           )}
 
+          {!currentPhoneOnly && (
+            <button
+              onClick={openCleanupModal}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-amber-500/60 text-slate-700 dark:text-slate-200 transition-colors"
+              title="Review & delete Screenshots, Pixelated, Damaged, or Bad Face photos"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              Review &amp; Clean
+            </button>
+          )}
+
           <div className="relative flex items-center bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500/60 rounded-xl px-3 py-1.5 text-xs">
             <select
               value={sortOrder}
@@ -1037,6 +1115,215 @@ export default function PhotosView({
             }}
             className="fixed z-[90] pointer-events-none border-2 border-indigo-400 bg-indigo-500/20 rounded-md"
           />,
+          document.body
+        )}
+
+      {/* Categorized Review & Clean Modal (Screenshots, Low-Res, Damaged, Bad Face Poses) */}
+      {cleanupOpen &&
+        createPortal(
+          <div
+            onClick={() => setCleanupOpen(false)}
+            className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-xl flex items-center justify-center p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="glass-card w-full max-w-6xl h-[86vh] flex flex-col overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <Sparkles className="w-5 h-5 text-amber-400" />
+                  <div>
+                    <h3 className="text-sm font-bold">Review &amp; Clean Categorized Media</h3>
+                    <p className="text-[11px] text-slate-500">
+                      {CLEANUP_TABS.find((t) => t.id === cleanupTab)?.desc}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setCleanupOpen(false)}
+                  className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-800"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Category Tabs */}
+              <div className="px-5 py-3 border-b border-slate-200/70 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-3 bg-slate-50/50 dark:bg-[#0d111a]/60">
+                <div className="flex flex-wrap gap-2">
+                  {CLEANUP_TABS.map((tab) => {
+                    const active = cleanupTab === tab.id;
+                    const count = cleanupCounts[tab.id] || 0;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => {
+                          setCleanupTab(tab.id);
+                          loadCleanupCategory(tab.id);
+                        }}
+                        className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                          active
+                            ? "bg-indigo-600 text-white border-indigo-500"
+                            : "bg-white dark:bg-[#131926] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-indigo-500"
+                        }`}
+                      >
+                        {tab.label} ({count.toLocaleString()})
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {cleanupItems.length > 0 && (
+                    <button
+                      onClick={() => {
+                        if (cleanupSelected.size === cleanupItems.length) {
+                          setCleanupSelected(new Set());
+                        } else {
+                          setCleanupSelected(new Set(cleanupItems.map((i) => i.id)));
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-xl text-xs font-medium border border-slate-300 dark:border-slate-700 hover:border-indigo-500"
+                    >
+                      {cleanupSelected.size === cleanupItems.length ? "Deselect All" : "Select All"}
+                    </button>
+                  )}
+                  <button
+                    disabled={cleanupSelected.size === 0}
+                    onClick={() => setCleanupConfirmOpen(true)}
+                    className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete Selected ({cleanupSelected.size})
+                  </button>
+                </div>
+              </div>
+
+              {/* Grid */}
+              <div className="flex-1 overflow-y-auto p-5">
+                {cleanupLoading ? (
+                  <div className="h-full flex items-center justify-center">
+                    <Loader2 className="w-6 h-6 animate-spin text-indigo-500" />
+                  </div>
+                ) : cleanupItems.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center">
+                    <CheckCircle2 className="w-10 h-10 text-emerald-500 mb-2" />
+                    <p className="text-sm font-semibold">Nothing to clean in this category!</p>
+                    <p className="text-xs text-slate-500 mt-1">
+                      All items in this category look clean.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                    {cleanupItems.map((item) => {
+                      const checked = cleanupSelected.has(item.id);
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => {
+                            setCleanupSelected((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(item.id)) next.delete(item.id);
+                              else next.add(item.id);
+                              return next;
+                            });
+                          }}
+                          className={`group relative aspect-square rounded-xl overflow-hidden bg-slate-900 border cursor-pointer transition-all ${
+                            checked
+                              ? "border-rose-500 ring-2 ring-rose-500 scale-[0.98]"
+                              : "border-slate-800 hover:border-indigo-500"
+                          }`}
+                        >
+                          {item.thumb_url ? (
+                            <img
+                              src={item.thumb_url}
+                              alt={item.filename}
+                              loading="lazy"
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 p-2 text-center">
+                              <ImageIcon className="w-7 h-7 mb-1 opacity-60" />
+                              <span className="text-[10px] truncate w-full">{item.filename}</span>
+                            </div>
+                          )}
+
+                          <div className="absolute top-2 right-2">
+                            {checked ? (
+                              <div className="w-5 h-5 rounded-full bg-rose-500 text-white flex items-center justify-center shadow">
+                                <Check className="w-3.5 h-3.5" />
+                              </div>
+                            ) : (
+                              <div className="w-5 h-5 rounded-full bg-black/50 border border-white/70" />
+                            )}
+                          </div>
+
+                          <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/85 to-transparent text-[10px] text-slate-200">
+                            <p className="truncate font-medium">{item.filename}</p>
+                            <p className="text-slate-400">
+                              {item.width && item.height ? `${item.width}×${item.height} • ` : ""}
+                              {formatBytes(item.file_size)}
+                            </p>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Cleanup Delete Confirmation Modal */}
+      {cleanupConfirmOpen &&
+        createPortal(
+          <div
+            onClick={() => setCleanupConfirmOpen(false)}
+            className="fixed inset-0 z-[110] bg-slate-900/50 dark:bg-black/75 backdrop-blur-xl flex items-center justify-center p-4"
+          >
+            <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+              <div className="flex items-center gap-3 text-rose-500">
+                <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Delete {cleanupSelected.size} Item(s)?
+                  </h3>
+                  <p className="text-xs text-slate-500">Choose how you want to delete them.</p>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-2">
+                <button
+                  onClick={() => handleDeleteCleanupSelected(false)}
+                  className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
+                >
+                  Remove from LuminaVault App Only
+                  <span className="block text-[11px] font-normal text-slate-500">
+                    Keeps the original files safely on your Windows hard drive.
+                  </span>
+                </button>
+                <button
+                  onClick={() => handleDeleteCleanupSelected(true)}
+                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
+                >
+                  Delete Permanently from App &amp; PC Disk
+                  <span className="block text-[11px] font-normal text-rose-100">
+                    Deletes the actual image/video files from your drive permanently.
+                  </span>
+                </button>
+              </div>
+
+              <button
+                onClick={() => setCleanupConfirmOpen(false)}
+                className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>,
           document.body
         )}
 

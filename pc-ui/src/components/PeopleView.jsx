@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
   Users,
   Pencil,
@@ -12,6 +13,8 @@ import {
   Play,
   ChevronLeft,
   ChevronRight,
+  Trash2,
+  CheckSquare,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -41,6 +44,19 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeSource, setMergeSource] = useState(null);
 
+  // Delete all for a person
+  const [personToDelete, setPersonToDelete] = useState(null);
+
+  // Multi-select + drag-to-select inside a person's folder
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
+  const [deleteSelectedModalOpen, setDeleteSelectedModalOpen] = useState(false);
+  const [marqueeBox, setMarqueeBox] = useState(null);
+
+  const gridAreaRef = useRef(null);
+  const dragStateRef = useRef(null);
+  const justDraggedRef = useRef(false);
+
   const loadPeople = useCallback(async () => {
     setLoading(true);
     try {
@@ -69,6 +85,73 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxIdx, personMedia.length]);
 
+  // Drag-to-Select (Marquee) Handlers
+  const handleGridPointerDown = (e) => {
+    if (!selectMode || e.button !== 0) return;
+    if (e.target.closest("button, select, input, a")) return;
+    dragStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      baseSelected: new Set(selectedIds),
+      active: false,
+    };
+  };
+
+  useEffect(() => {
+    const onPointerMove = (e) => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+
+      const dx = e.clientX - ds.startX;
+      const dy = e.clientY - ds.startY;
+      if (!ds.active && Math.hypot(dx, dy) < 6) return;
+      ds.active = true;
+
+      const left = Math.min(ds.startX, e.clientX);
+      const top = Math.min(ds.startY, e.clientY);
+      const right = Math.max(ds.startX, e.clientX);
+      const bottom = Math.max(ds.startY, e.clientY);
+
+      setMarqueeBox({ left, top, width: right - left, height: bottom - top });
+
+      const container = gridAreaRef.current;
+      if (!container) return;
+
+      const nextSet = new Set(ds.baseSelected);
+      const cards = container.querySelectorAll("[data-media-id]");
+      for (const card of cards) {
+        const rect = card.getBoundingClientRect();
+        if (rect.right >= left && rect.left <= right && rect.bottom >= top && rect.top <= bottom) {
+          const id = Number(card.getAttribute("data-media-id"));
+          if (!Number.isNaN(id)) nextSet.add(id);
+        }
+      }
+      setSelectedIds(nextSet);
+    };
+
+    const onPointerUp = () => {
+      const ds = dragStateRef.current;
+      if (!ds) return;
+      if (ds.active) {
+        justDraggedRef.current = true;
+        setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 0);
+      }
+      dragStateRef.current = null;
+      setMarqueeBox(null);
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, []);
+
   const openPersonFolder = async (person) => {
     if (mergeMode) {
       if (!mergeSource) {
@@ -91,6 +174,8 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     }
 
     setSelectedPerson(person);
+    setSelectMode(false);
+    setSelectedIds(new Set());
     try {
       const res = await api.listMedia({ person_id: person.id, limit: 300 });
       setPersonMedia(res.items || []);
@@ -115,7 +200,120 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     }
   };
 
+  const toggleSelectId = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAll = () => {
+    if (selectedIds.size === personMedia.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(personMedia.map((i) => i.id)));
+    }
+  };
+
+  const handleDeleteSelected = async (deleteFromDisk) => {
+    const ids = Array.from(selectedIds);
+    if (!ids.length) return;
+    try {
+      const res = await api.deleteMedia(ids, deleteFromDisk);
+      setPersonMedia((prev) => prev.filter((item) => !selectedIds.has(item.id)));
+      setSelectedIds(new Set());
+      setSelectMode(false);
+      setDeleteSelectedModalOpen(false);
+      loadPeople();
+      onToast?.(
+        deleteFromDisk
+          ? `Deleted ${res.deleted} item(s) permanently from PC disk`
+          : `Removed ${res.deleted} item(s) from LuminaVault`,
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
+  const handleDeleteAllForPerson = async (deleteFromDisk) => {
+    if (!personToDelete) return;
+    try {
+      const res = await api.deletePersonMedia(personToDelete.id, deleteFromDisk);
+      if (selectedPerson?.id === personToDelete.id) {
+        setSelectedPerson(null);
+        setPersonMedia([]);
+      }
+      setPersonToDelete(null);
+      loadPeople();
+      onToast?.(
+        deleteFromDisk
+          ? `Deleted ${res.deleted} photo(s) permanently from PC disk`
+          : `Removed ${res.deleted} photo(s) from LuminaVault`,
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
   const lightboxItem = lightboxIdx !== null ? personMedia[lightboxIdx] : null;
+
+  const deletePersonModal =
+    personToDelete &&
+    createPortal(
+      <div
+        onClick={() => setPersonToDelete(null)}
+        className="fixed inset-0 z-[100] bg-slate-900/45 dark:bg-black/75 backdrop-blur-xl flex items-center justify-center p-4"
+      >
+        <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+          <div className="flex items-center gap-3 text-rose-500">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
+              <Trash2 className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Delete All Photos of "{personToDelete.name}"?
+              </h3>
+              <p className="text-xs text-slate-500">
+                Affects {personToDelete.photo_count} photo(s) associated with this face.
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pt-2">
+            <button
+              onClick={() => handleDeleteAllForPerson(false)}
+              className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
+            >
+              Remove from LuminaVault App Only
+              <span className="block text-[11px] font-normal text-slate-500">
+                Keeps the original files safely on your Windows hard drive.
+              </span>
+            </button>
+            <button
+              onClick={() => handleDeleteAllForPerson(true)}
+              className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
+            >
+              Delete Permanently from App &amp; PC Disk
+              <span className="block text-[11px] font-normal text-rose-100">
+                Deletes the actual image/video files from your drive permanently.
+              </span>
+            </button>
+          </div>
+
+          <button
+            onClick={() => setPersonToDelete(null)}
+            className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>,
+      document.body
+    );
 
   if (selectedPerson) {
     return (
@@ -126,6 +324,8 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
               onClick={() => {
                 setSelectedPerson(null);
                 setPersonMedia([]);
+                setSelectMode(false);
+                setSelectedIds(new Set());
               }}
               className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-500/20"
             >
@@ -173,26 +373,183 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
               <p className="text-xs text-slate-500">{personMedia.length} photos with this person</p>
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {personMedia.length > 0 && (
+              <button
+                onClick={() => {
+                  setSelectMode((m) => !m);
+                  setSelectedIds(new Set());
+                }}
+                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border transition-colors ${
+                  selectMode
+                    ? "border-indigo-500 bg-indigo-600 text-white"
+                    : "border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                {selectMode ? "Done" : "Select"}
+              </button>
+            )}
+
+            <button
+              onClick={() => setPersonToDelete(selectedPerson)}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-600/15 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/30 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete All Photos
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-          {personMedia.map((item, idx) => (
-            <div
-              key={item.id}
-              onClick={() => setLightboxIdx(idx)}
-              className="relative aspect-square rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 cursor-pointer hover:border-indigo-500"
-            >
-              {item.thumb_url && (
-                <img src={item.thumb_url} alt={item.filename} className="w-full h-full object-cover" />
-              )}
-              {item.media_type === "video" && (
-                <div className="absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white">
-                  <Play className="w-3 h-3 fill-current" />
-                </div>
-              )}
+        {/* Multi-select Action Bar */}
+        {selectMode && (
+          <div className="glass-card p-3 flex flex-wrap items-center justify-between gap-3 border-indigo-500/40 bg-indigo-500/5">
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-semibold text-indigo-400">
+                {selectedIds.size} selected
+              </span>
+              <button
+                onClick={handleSelectAll}
+                className="text-xs font-medium px-3 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 hover:bg-indigo-500/15"
+              >
+                {selectedIds.size === personMedia.length ? "Deselect All" : "Select All"}
+              </button>
+              <span className="hidden sm:inline text-[11px] text-slate-500">
+                Tip: Click &amp; drag across photos to select multiple
+              </span>
             </div>
-          ))}
+
+            <button
+              disabled={selectedIds.size === 0}
+              onClick={() => setDeleteSelectedModalOpen(true)}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Delete Selected ({selectedIds.size})
+            </button>
+          </div>
+        )}
+
+        <div
+          ref={gridAreaRef}
+          onPointerDown={handleGridPointerDown}
+          className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 ${
+            selectMode ? "select-none" : ""
+          }`}
+        >
+          {personMedia.map((item, idx) => {
+            const isChecked = selectedIds.has(item.id);
+            return (
+              <div
+                key={item.id}
+                data-media-id={item.id}
+                onClick={() => {
+                  if (justDraggedRef.current) return;
+                  if (selectMode) toggleSelectId(item.id);
+                  else setLightboxIdx(idx);
+                }}
+                className={`relative aspect-square rounded-2xl overflow-hidden bg-slate-900 border cursor-pointer transition-all ${
+                  isChecked
+                    ? "border-indigo-500 ring-2 ring-indigo-500 scale-[0.98]"
+                    : "border-slate-800 hover:border-indigo-500"
+                }`}
+              >
+                {item.thumb_url && (
+                  <img
+                    src={item.thumb_url}
+                    alt={item.filename}
+                    draggable={false}
+                    className="w-full h-full object-cover pointer-events-none"
+                  />
+                )}
+                {selectMode && (
+                  <div className="absolute top-2.5 right-2.5 z-10">
+                    {isChecked ? (
+                      <div className="w-5 h-5 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow-lg">
+                        <Check className="w-3.5 h-3.5" />
+                      </div>
+                    ) : (
+                      <div className="w-5 h-5 rounded-full bg-black/45 border border-white/70" />
+                    )}
+                  </div>
+                )}
+                {!selectMode && item.media_type === "video" && (
+                  <div className="absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white">
+                    <Play className="w-3 h-3 fill-current" />
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
+
+        {/* Marquee Drag-Select Overlay Box */}
+        {marqueeBox &&
+          createPortal(
+            <div
+              style={{
+                left: marqueeBox.left,
+                top: marqueeBox.top,
+                width: marqueeBox.width,
+                height: marqueeBox.height,
+              }}
+              className="fixed z-[90] pointer-events-none border-2 border-indigo-400 bg-indigo-500/20 rounded-md"
+            />,
+            document.body
+          )}
+
+        {/* Delete Selected Confirmation Modal */}
+        {deleteSelectedModalOpen &&
+          createPortal(
+            <div
+              onClick={() => setDeleteSelectedModalOpen(false)}
+              className="fixed inset-0 z-[100] bg-slate-900/45 dark:bg-black/70 backdrop-blur-xl flex items-center justify-center p-4"
+            >
+              <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+                <div className="flex items-center gap-3 text-rose-500">
+                  <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
+                    <Trash2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Delete {selectedIds.size} Selected Item(s)?
+                    </h3>
+                    <p className="text-xs text-slate-500">Choose how you want to delete them.</p>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-2">
+                  <button
+                    onClick={() => handleDeleteSelected(false)}
+                    className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
+                  >
+                    Remove from LuminaVault App Only
+                    <span className="block text-[11px] font-normal text-slate-500">
+                      Keeps the original files safely on your Windows hard drive.
+                    </span>
+                  </button>
+                  <button
+                    onClick={() => handleDeleteSelected(true)}
+                    className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
+                  >
+                    Delete Permanently from App &amp; PC Disk
+                    <span className="block text-[11px] font-normal text-rose-100">
+                      Deletes the actual image/video files from your drive permanently.
+                    </span>
+                  </button>
+                </div>
+
+                <button
+                  onClick={() => setDeleteSelectedModalOpen(false)}
+                  className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>,
+            document.body
+          )}
+
+        {deletePersonModal}
 
         {lightboxItem && (
           <div
@@ -257,7 +614,7 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         <div>
           <h2 className="text-base font-bold">People &amp; Face Folders</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Click any face folder to view all their photos, or click the pencil icon to name them.
+            Click any face folder to view, select &amp; delete photos, or use the trash icon to delete all photos for a face.
           </p>
         </div>
 
@@ -338,6 +695,20 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                       <ImageIcon className="w-8 h-8" />
                     </div>
                   )}
+
+                  {!mergeMode && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setPersonToDelete(person);
+                      }}
+                      title={`Delete all photos of ${person.name}`}
+                      className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/70 hover:bg-rose-600 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
                   <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/75 text-white text-[10px] font-semibold">
                     {person.photo_count}
                   </span>
@@ -405,6 +776,8 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
           ))}
         </div>
       </div>
+
+      {deletePersonModal}
     </div>
   );
 }

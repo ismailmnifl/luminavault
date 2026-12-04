@@ -55,11 +55,13 @@ export const api = {
   scanAll: () => request("/api/scan-all", { method: "POST" }),
   stopScan: () => request("/api/scan-stop", { method: "POST" }),
 
-  // Media, Memories, Places, Duplicates, Delete, Search & People
+  // Media, Memories, Places, Duplicates, Cleanup, Delete, Search & People
   listSources: () => request("/api/sources"),
   listMemories: (limit = 30) => request(`/api/memories?limit=${limit}`),
   listPlaces: (limit = 500) => request(`/api/places?limit=${limit}`),
   listDuplicates: () => request("/api/media/duplicates"),
+  cleanupCategories: (category = "screenshots", limit = 250) =>
+    request(`/api/media/cleanup-categories?category=${encodeURIComponent(category)}&limit=${limit}`),
   listMedia: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {

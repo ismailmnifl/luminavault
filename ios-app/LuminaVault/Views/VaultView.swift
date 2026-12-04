@@ -15,23 +15,34 @@ struct VaultView: View {
     @State private var isLoading = false
     @State private var lightboxItem: MediaItem? = nil
 
+    // Memorict-inspired browsing, filtering, sorting & multi-select
+    @State private var searchOpen = false
+    @State private var searchText = ""
+    @State private var mediaFilter = "all" // "all" | "photo" | "video"
+    @State private var sortOrder: MediaSort = .newest
+    @State private var gridColumns = 3
+
+    @State private var selectMode = false
+    @State private var selectedIds: Set<Int> = []
+    @State private var showDeleteConfirm = false
+    @State private var showChangePin = false
+    @FocusState private var searchFocused: Bool
+
+    private var pendingItems: [MediaItem] {
+        filteredAndSorted(items.filter { $0.vaultReviewStatus == "pending" })
+    }
+
+    private var confirmedItems: [MediaItem] {
+        filteredAndSorted(items.filter { $0.vaultReviewStatus != "pending" })
+    }
+
     var body: some View {
         NavigationStack {
-            Group {
+            VStack(spacing: 0) {
+                topHeaderBar
+
                 if !pcOnline {
-                    VStack(spacing: 12) {
-                        Spacer()
-                        Image(systemName: "wifi.slash")
-                            .font(.system(size: 38))
-                            .foregroundStyle(Color.lvMuted)
-                        Text("PC is Offline")
-                            .font(.headline)
-                            .foregroundStyle(Color.lvText)
-                        Text("Connect Tailscale to unlock your Private Vault.")
-                            .font(.caption)
-                            .foregroundStyle(Color.lvMuted)
-                        Spacer()
-                    }
+                    offlineBanner
                 } else if let token = vaultToken {
                     unlockedContent(token: token)
                 } else {
@@ -40,27 +51,35 @@ struct VaultView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
-            .navigationTitle("Private Vault")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
-                if vaultToken != nil {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button {
-                            Task { await lockNow() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "lock.fill")
-                                Text("Lock")
-                            }
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.lvRose)
-                        }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        searchFocused = false
                     }
+                    .fontWeight(.semibold)
                 }
+            }
+            .confirmationDialog(
+                "Delete \(selectedIds.count) item(s) from Private Vault?",
+                isPresented: $showDeleteConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Permanently from PC Disk", role: .destructive) {
+                    Task { await deleteSelected(fromDisk: true) }
+                }
+                Button("Remove from App Only (Keep on PC)") {
+                    Task { await deleteSelected(fromDisk: false) }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .sheet(isPresented: $showChangePin) {
+                ChangeVaultPinSheet()
             }
             .fullScreenCover(item: $lightboxItem) { item in
                 let isPending = item.vaultReviewStatus == "pending"
-                let group = items.filter { ($0.vaultReviewStatus == "pending") == isPending }
+                let group = isPending ? pendingItems : confirmedItems
                 MediaLightboxView(
                     items: group.isEmpty ? [item] : group,
                     initialItem: item,
@@ -84,35 +103,156 @@ struct VaultView: View {
         }
     }
 
+    // MARK: - Top Header Bar (matches SyncView, LibraryView, PeopleView, WatchView)
+    private var topHeaderBar: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Private Vault")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(Color.lvIndigo)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(statusSubtitle)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(statusDotColor)
+                }
+            }
+
+            Spacer()
+
+            if pcOnline && vaultToken != nil {
+                Button {
+                    withAnimation(.spring(response: 0.28)) {
+                        searchOpen.toggle()
+                        if searchOpen {
+                            searchFocused = true
+                        } else {
+                            searchFocused = false
+                            searchText = ""
+                        }
+                    }
+                } label: {
+                    Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .padding(6)
+                }
+
+                Button {
+                    searchFocused = false
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectMode.toggle()
+                    if !selectMode { selectedIds.removeAll() }
+                } label: {
+                    Text(selectMode ? "Done" : "Select")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(selectMode ? Color.lvIndigo : Color.lvText)
+                }
+
+                Menu {
+                    Button {
+                        withAnimation(.spring(response: 0.25)) {
+                            gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
+                        }
+                    } label: {
+                        Label("Grid Size (\(gridColumns)×)", systemImage: "square.grid.3x3")
+                    }
+
+                    Button {
+                        showChangePin = true
+                    } label: {
+                        Label("Change Vault PIN", systemImage: "key.fill")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        Task { await lockNow() }
+                    } label: {
+                        Label("Lock Vault Now", systemImage: "lock.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(Color.lvText)
+                        .rotationEffect(.degrees(90))
+                        .padding(6)
+                }
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    private var statusDotColor: Color {
+        if !pcOnline { return Color.lvRose }
+        if vaultToken != nil { return Color.lvEmerald }
+        return status.hasPin ? Color.lvAmber : Color.lvIndigo
+    }
+
+    private var statusSubtitle: String {
+        if !pcOnline { return "PC Offline" }
+        if vaultToken != nil { return "Unlocked • \(items.count) items" }
+        return status.hasPin ? "Locked • \(status.privateCount) protected" : "Setup PIN"
+    }
+
+    private var offlineBanner: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 40))
+                .foregroundStyle(Color.lvMuted)
+            Text("PC is Offline")
+                .font(.headline)
+                .foregroundStyle(Color.lvText)
+            Text("Connect Tailscale and wake your Windows PC to unlock your Private Vault.")
+                .font(.caption)
+                .foregroundStyle(Color.lvMuted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 40)
+            Spacer()
+        }
+    }
+
+    // MARK: - Locked / PIN Setup View
     private var lockedView: some View {
         ScrollView {
             VStack(spacing: 22) {
-                Image(systemName: status.hasPin ? "lock.shield.fill" : "key.fill")
-                    .font(.system(size: 46))
-                    .foregroundStyle(Color.lvIndigo)
-                    .padding(20)
-                    .background(Color.lvIndigo.opacity(0.15))
-                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.lvIndigo.opacity(0.3), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 24))
-                    .padding(.top, 24)
+                VStack(spacing: 14) {
+                    Image(systemName: status.hasPin ? "lock.shield.fill" : "key.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(Color.lvIndigo)
+                        .padding(20)
+                        .background(Color.lvIndigo.opacity(0.14))
+                        .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.lvIndigo.opacity(0.32), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 24))
 
-                VStack(spacing: 4) {
-                    Text(status.hasPin ? "Private Vault Locked" : "Create Vault PIN")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(Color.lvText)
-                    Text(status.hasPin ? "\(status.privateCount) protected items on PC" : "Set a 4–8 digit PIN to protect private media")
-                        .font(.caption)
-                        .foregroundStyle(Color.lvMuted)
+                    VStack(spacing: 4) {
+                        Text(status.hasPin ? "Private Vault Locked" : "Create Vault PIN")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(Color.lvText)
+                        Text(status.hasPin
+                             ? "\(status.privateCount) protected items hidden on PC disk"
+                             : "Set a 4–8 digit PIN to protect private photos & videos")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                            .multilineTextAlignment(.center)
+                    }
                 }
+                .padding(.top, 20)
 
                 if !status.hasPin {
                     VStack(spacing: 12) {
-                        SecureField("New PIN (4-8 digits)", text: $pinInput)
+                        SecureField("New PIN (4–8 digits)", text: $pinInput)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.center)
                             .foregroundStyle(Color.lvText)
                             .padding()
-                            .background(Color.lvSurface)
+                            .background(Color.lvCard)
                             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
@@ -121,40 +261,54 @@ struct VaultView: View {
                             .multilineTextAlignment(.center)
                             .foregroundStyle(Color.lvText)
                             .padding()
-                            .background(Color.lvSurface)
+                            .background(Color.lvCard)
                             .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
                         if let err = pinError {
-                            Text(err).font(.caption).foregroundStyle(Color.lvRose)
+                            Text(err)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.lvRose)
                         }
 
-                        Button("Create PIN & Unlock") {
+                        Button {
                             Task { await createPin() }
+                        } label: {
+                            Text("Create PIN & Unlock")
+                                .font(.subheadline.weight(.bold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Color.lvIndigo)
+                                .foregroundStyle(.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
-                        .font(.subheadline.weight(.bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(Color.lvIndigo)
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
                     }
                     .padding(.horizontal, 28)
                 } else {
                     HStack(spacing: 12) {
                         ForEach(0..<max(4, pinInput.count), id: \.self) { idx in
                             Circle()
-                                .fill(idx < pinInput.count ? Color.lvIndigo : Color.lvSurface)
+                                .fill(idx < pinInput.count ? Color.lvIndigo : Color.lvCard)
+                                .overlay(
+                                    Circle().stroke(
+                                        idx < pinInput.count ? Color.lvIndigo : Color.lvBorder,
+                                        lineWidth: 1.5
+                                    )
+                                )
                                 .frame(width: 14, height: 14)
+                                .scaleEffect(idx < pinInput.count ? 1.12 : 1.0)
+                                .animation(.spring(response: 0.2), value: pinInput.count)
                         }
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 4)
 
                     if let err = pinError {
-                        Text(err).font(.caption).foregroundStyle(Color.lvRose)
+                        Text(err)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.lvRose)
                     }
 
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 3), spacing: 14) {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3), spacing: 12) {
                         ForEach(1...9, id: \.self) { num in
                             keypadButton("\(num)") { appendDigit("\(num)") }
                         }
@@ -164,6 +318,7 @@ struct VaultView: View {
                         }
                         keypadButton("0") { appendDigit("0") }
                         Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             if !pinInput.isEmpty { pinInput.removeLast() }
                         } label: {
                             Image(systemName: "delete.left.fill")
@@ -180,6 +335,7 @@ struct VaultView: View {
                     HStack(spacing: 12) {
                         if config.vaultPin != nil {
                             Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 Task { await unlockWithFaceID() }
                             } label: {
                                 HStack(spacing: 6) {
@@ -189,7 +345,7 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.lvSurface)
+                                .background(Color.lvCard)
                                 .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
                                 .foregroundStyle(Color.lvText)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
@@ -203,7 +359,7 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.lvIndigo)
+                                .background(pinInput.count >= 4 ? Color.lvIndigo : Color.lvIndigo.opacity(0.45))
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -231,126 +387,451 @@ struct VaultView: View {
         }
     }
 
+    // MARK: - Unlocked Vault Content
     private func unlockedContent(token: String) -> some View {
-        let pending = items.filter { $0.vaultReviewStatus == "pending" }
-        let confirmed = items.filter { $0.vaultReviewStatus != "pending" }
+        let pending = pendingItems
+        let confirmed = confirmedItems
+        let gridSpacing: CGFloat = gridColumns >= 4 ? 5 : 7
+        let cols = Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: gridColumns)
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if !pending.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("AI FLAGGED REVIEW (\(pending.count))")
-                            .font(.caption2.weight(.bold))
-                            .foregroundStyle(Color.lvAmber)
+        return VStack(spacing: 0) {
+            vaultControlsHeader
 
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
-                            ForEach(pending) { item in
-                                VStack(spacing: 8) {
-                                    Rectangle()
-                                        .fill(Color.lvSurface)
-                                        .aspectRatio(1, contentMode: .fit)
-                                        .overlay(
-                                            AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
-                                        )
-                                        .clipped()
-                                        .clipShape(RoundedRectangle(cornerRadius: 12))
-                                        .overlay(alignment: .topTrailing) {
-                                            if item.mediaType == "video" {
-                                                Image(systemName: "play.circle.fill")
-                                                    .font(.system(size: 16))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !pending.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.shield.fill")
+                                    .foregroundStyle(Color.lvAmber)
+                                Text("AI FLAGGED REVIEW (\(pending.count))")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Color.lvAmber)
+                            }
+
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
+                                ForEach(pending) { item in
+                                    let checked = selectedIds.contains(item.id)
+                                    VStack(spacing: 8) {
+                                        Rectangle()
+                                            .fill(Color.lvSurface)
+                                            .aspectRatio(1, contentMode: .fit)
+                                            .overlay(
+                                                AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
+                                            )
+                                            .clipped()
+                                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                                            .overlay(alignment: .topTrailing) {
+                                                if item.mediaType == "video" {
+                                                    Image(systemName: "play.circle.fill")
+                                                        .font(.system(size: 16))
+                                                        .foregroundStyle(.white)
+                                                        .shadow(radius: 3)
+                                                        .padding(6)
+                                                }
+                                            }
+                                            .overlay(alignment: .topLeading) {
+                                                if selectMode {
+                                                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                                        .font(.system(size: 20))
+                                                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                                                        .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
+                                                        .padding(6)
+                                                }
+                                            }
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12)
+                                                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                                            )
+                                            .contentShape(Rectangle())
+                                            .onTapGesture {
+                                                searchFocused = false
+                                                if selectMode {
+                                                    if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                                                } else {
+                                                    lightboxItem = item
+                                                }
+                                            }
+
+                                        HStack(spacing: 6) {
+                                            Button {
+                                                Task { await review(item.id, decision: "confirm_private", token: token) }
+                                            } label: {
+                                                Text("Keep")
+                                                    .font(.caption2.weight(.bold))
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 7)
+                                                    .background(Color.lvRose)
                                                     .foregroundStyle(.white)
-                                                    .shadow(radius: 3)
-                                                    .padding(6)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            }
+
+                                            Button {
+                                                Task { await review(item.id, decision: "mark_safe", token: token) }
+                                            } label: {
+                                                Text("Safe")
+                                                    .font(.caption2.weight(.bold))
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 7)
+                                                    .background(Color.lvEmerald)
+                                                    .foregroundStyle(.white)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
                                             }
                                         }
-                                        .contentShape(Rectangle())
-                                        .onTapGesture { lightboxItem = item }
-
-                                    HStack(spacing: 6) {
-                                        Button {
-                                            Task { await review(item.id, decision: "confirm_private", token: token) }
-                                        } label: {
-                                            Text("Keep")
-                                                .font(.caption2.weight(.bold))
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 7)
-                                                .background(Color.lvRose)
-                                                .foregroundStyle(.white)
-                                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        }
-
-                                        Button {
-                                            Task { await review(item.id, decision: "mark_safe", token: token) }
-                                        } label: {
-                                            Text("Safe")
-                                                .font(.caption2.weight(.bold))
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 7)
-                                                .background(Color.lvEmerald)
-                                                .foregroundStyle(.white)
-                                                .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        }
                                     }
+                                    .padding(8)
+                                    .background(Color.lvCard)
+                                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
                                 }
-                                .padding(8)
-                                .background(Color.lvCard)
-                                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
-                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                            }
+                        }
+                        .padding(14)
+                        .background(Color.lvAmber.opacity(0.08))
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.lvAmber.opacity(0.28), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                    }
+
+                    if isLoading && items.isEmpty {
+                        LazyVGrid(columns: cols, spacing: gridSpacing) {
+                            ForEach(0..<15, id: \.self) { _ in
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .opacity(0.75)
+                            }
+                        }
+                    } else if confirmed.isEmpty && pending.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "lock.shield")
+                                .font(.system(size: 36))
+                                .foregroundStyle(Color.lvIndigo)
+                            Text(searchText.isEmpty ? "Private Vault is Empty" : "No matching vault items")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.lvText)
+                            Text(searchText.isEmpty
+                                 ? "Hide photos from PC Library or toggle Upload Directly to Private Vault in Sync."
+                                 : "Try clearing your search or media filter.")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvMuted)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(28)
+                        .background(Color.lvCard)
+                        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                        .padding(.top, 12)
+                    } else if !confirmed.isEmpty {
+                        LazyVGrid(columns: cols, spacing: gridSpacing) {
+                            ForEach(confirmed) { item in
+                                vaultGridCell(item, token: token)
                             }
                         }
                     }
-                    .padding(14)
-                    .background(Color.lvAmber.opacity(0.08))
-                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvAmber.opacity(0.25), lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 20))
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+                .padding(.bottom, 28)
+            }
+            .scrollDismissesKeyboard(.immediately)
+            .onTapGesture {
+                if searchFocused { searchFocused = false }
+            }
+            .refreshable {
+                await loadVaultItems(token: token)
+            }
+            .task(id: token) {
+                await loadVaultItems(token: token)
+            }
+        }
+    }
 
-                if isLoading && items.isEmpty {
-                    ProgressView("Loading vault...")
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 50)
-                } else if confirmed.isEmpty && pending.isEmpty {
-                    Text("No private photos or videos yet.")
-                        .font(.caption)
+    private var vaultControlsHeader: some View {
+        VStack(spacing: 10) {
+            if searchOpen {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
                         .foregroundStyle(Color.lvMuted)
-                        .frame(maxWidth: .infinity)
-                        .padding(40)
-                        .background(Color.lvCard)
-                        .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 20))
-                } else if !confirmed.isEmpty {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
-                        ForEach(confirmed) { item in
-                            Rectangle()
-                                .fill(Color.lvSurface)
-                                .aspectRatio(1, contentMode: .fit)
-                                .overlay(
-                                    AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
-                                )
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                .overlay(alignment: .topTrailing) {
-                                    if item.mediaType == "video" {
-                                        Image(systemName: "play.circle.fill")
-                                            .font(.system(size: 15))
-                                            .foregroundStyle(.white)
-                                            .shadow(radius: 3)
-                                            .padding(5)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                                .onTapGesture { lightboxItem = item }
+                    TextField("Search vault filenames...", text: $searchText)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.lvText)
+                        .focused($searchFocused)
+                        .submitLabel(.done)
+                        .onSubmit { searchFocused = false }
+                    if !searchText.isEmpty {
+                        Button {
+                            searchText = ""
+                            searchFocused = false
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.lvMuted)
                         }
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.lvCard)
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .padding(.horizontal, 16)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .padding(14)
+
+            // Sleek Outlined Quick-Action Buttons (matching LibraryView / PeopleView / SyncView)
+            HStack(spacing: 10) {
+                Button {
+                    searchFocused = false
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    Task { await lockNow() }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvRose)
+                        Text("Lock Vault")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    searchFocused = false
+                    showChangePin = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvIndigo)
+                        Text("Change PIN")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+
+            // Compact Filter Pills + Grid Size + Sort Row
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
+                        Button {
+                            searchFocused = false
+                            mediaFilter = val
+                        } label: {
+                            Text(title)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .background(mediaFilter == val ? Color.lvIndigo : Color.lvCard)
+                                .foregroundStyle(mediaFilter == val ? .white : Color.lvMuted)
+                                .overlay(
+                                    Capsule().stroke(mediaFilter == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
+                                )
+                                .clipShape(Capsule())
+                        }
+                    }
+
+                    Menu {
+                        ForEach(MediaSort.allCases) { option in
+                            Button {
+                                sortOrder = option
+                            } label: {
+                                Label(option.label, systemImage: sortOrder == option ? "checkmark" : option.icon)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(sortOrder.shortLabel)
+                                .font(.caption.weight(.semibold))
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.lvCard)
+                        .foregroundStyle(Color.lvText)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
+                    }
+
+                    Button {
+                        withAnimation(.spring(response: 0.25)) {
+                            gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(.caption2)
+                            Text("\(gridColumns)×")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(Color.lvCard)
+                        .foregroundStyle(Color.lvText)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            if selectMode {
+                HStack {
+                    Text("\(selectedIds.count) selected")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.lvIndigo)
+                    Spacer()
+
+                    Button(selectedIds.count == items.count ? "Deselect" : "All") {
+                        if selectedIds.count == items.count {
+                            selectedIds.removeAll()
+                        } else {
+                            selectedIds = Set(items.map { $0.id })
+                        }
+                    }
+                    .font(.caption.weight(.semibold))
+
+                    Button("Mark Safe") {
+                        Task { await markSelectedSafe() }
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.lvEmerald)
+                    .disabled(selectedIds.isEmpty)
+                    .padding(.leading, 10)
+
+                    Button("Delete") {
+                        showDeleteConfirm = true
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.lvRose)
+                    .disabled(selectedIds.isEmpty)
+                    .padding(.leading, 10)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.lvIndigo.opacity(0.14))
+            }
         }
-        .refreshable {
-            await loadVaultItems(token: token)
+        .padding(.bottom, 8)
+    }
+
+    private func vaultGridCell(_ item: MediaItem, token: String) -> some View {
+        let checked = selectedIds.contains(item.id)
+        let corner: CGFloat = gridColumns >= 4 ? 8 : 11
+        return Rectangle()
+            .fill(Color.lvSurface)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay(
+                AuthAsyncImage(pathOrURL: item.thumbUrl, vaultToken: token)
+            )
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: corner))
+            .overlay(alignment: .topTrailing) {
+                if item.mediaType == "video" {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.white)
+                        .shadow(radius: 3)
+                        .padding(6)
+                } else if item.hasLiveVideo == true {
+                    Image(systemName: "livephoto")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.yellow)
+                        .shadow(radius: 3)
+                        .padding(6)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if (sortOrder == .largest || sortOrder == .smallest),
+                   let sz = item.fileSize, sz > 0 {
+                    Text(ByteFormat.string(sz))
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.72))
+                        .foregroundStyle(Color.lvCyan)
+                        .clipShape(Capsule())
+                        .padding(5)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if selectMode {
+                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 20))
+                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                        .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
+                        .padding(6)
+                }
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: corner)
+                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                searchFocused = false
+                if selectMode {
+                    if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                } else {
+                    lightboxItem = item
+                }
+            }
+    }
+
+    // MARK: - Helpers & API Actions
+    private func filteredAndSorted(_ source: [MediaItem]) -> [MediaItem] {
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = source.filter { item in
+            let matchesType = mediaFilter == "all" || item.mediaType == mediaFilter
+            let matchesSearch = trimmed.isEmpty
+                || item.filename.localizedCaseInsensitiveContains(trimmed)
+                || (item.sourceLabel?.localizedCaseInsensitiveContains(trimmed) ?? false)
+            return matchesType && matchesSearch
         }
-        .task(id: token) {
-            await loadVaultItems(token: token)
+
+        switch sortOrder {
+        case .newest:
+            return filtered.sorted {
+                let a = $0.takenAt ?? ""
+                let b = $1.takenAt ?? ""
+                return a == b ? $0.id > $1.id : a > b
+            }
+        case .oldest:
+            return filtered.sorted {
+                let a = $0.takenAt ?? ""
+                let b = $1.takenAt ?? ""
+                return a == b ? $0.id < $1.id : a < b
+            }
+        case .largest:
+            return filtered.sorted {
+                let a = $0.fileSize ?? 0
+                let b = $1.fileSize ?? 0
+                return a == b ? $0.id > $1.id : a > b
+            }
+        case .smallest:
+            return filtered.sorted {
+                let a = $0.fileSize ?? 0
+                let b = $1.fileSize ?? 0
+                return a == b ? $0.id < $1.id : a < b
+            }
         }
     }
 
@@ -371,7 +852,7 @@ struct VaultView: View {
 
     private func createPin() async {
         guard pinInput.count >= 4, pinInput == confirmPinInput else {
-            pinError = "PINs must be 4-8 digits and match."
+            pinError = "PINs must be 4–8 digits and match."
             return
         }
         do {
@@ -381,6 +862,7 @@ struct VaultView: View {
             vaultToken = res.token
             pinInput = ""
             confirmPinInput = ""
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             pinError = error.localizedDescription
         }
@@ -393,9 +875,11 @@ struct VaultView: View {
             vaultToken = res.token
             pinInput = ""
             pinError = nil
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             pinError = "Incorrect PIN"
             pinInput = ""
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
         }
     }
 
@@ -407,7 +891,10 @@ struct VaultView: View {
             return
         }
         do {
-            let ok = try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: "Unlock LuminaVault Private Vault")
+            let ok = try await context.evaluatePolicy(
+                .deviceOwnerAuthenticationWithBiometrics,
+                localizedReason: "Unlock LuminaVault Private Vault"
+            )
             if ok {
                 await unlockWithPin(savedPin)
             }
@@ -420,6 +907,10 @@ struct VaultView: View {
         try? await APIClient.shared.lockVault(token: vaultToken)
         vaultToken = nil
         items = []
+        selectedIds.removeAll()
+        selectMode = false
+        searchOpen = false
+        searchText = ""
         await refreshStatus()
     }
 
@@ -437,5 +928,118 @@ struct VaultView: View {
         try? await APIClient.shared.reviewVaultItem(id: mediaId, decision: decision, token: token)
         await loadVaultItems(token: token)
         await refreshStatus()
+    }
+
+    private func markSelectedSafe() async {
+        guard let token = vaultToken else { return }
+        let ids = Array(selectedIds)
+        for id in ids {
+            try? await APIClient.shared.reviewVaultItem(id: id, decision: "mark_safe", token: token)
+        }
+        selectedIds.removeAll()
+        selectMode = false
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        await loadVaultItems(token: token)
+        await refreshStatus()
+    }
+
+    private func deleteSelected(fromDisk: Bool) async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        if (try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: fromDisk)) != nil {
+            items.removeAll { selectedIds.contains($0.id) }
+            selectedIds.removeAll()
+            selectMode = false
+            await refreshStatus()
+        }
+    }
+}
+
+// MARK: - Change Vault PIN Sheet
+private struct ChangeVaultPinSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var config = AppConfig.shared
+
+    @State private var currentPin = ""
+    @State private var newPin = ""
+    @State private var confirmPin = ""
+    @State private var errorMsg: String? = nil
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Current PIN") {
+                    SecureField("Enter current PIN", text: $currentPin)
+                        .keyboardType(.numberPad)
+                }
+
+                Section("New PIN (4–8 digits)") {
+                    SecureField("New PIN", text: $newPin)
+                        .keyboardType(.numberPad)
+                    SecureField("Confirm New PIN", text: $confirmPin)
+                        .keyboardType(.numberPad)
+                }
+
+                if let errorMsg {
+                    Section {
+                        Text(errorMsg)
+                            .font(.caption)
+                            .foregroundStyle(Color.lvRose)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Task { await savePin() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSaving {
+                                ProgressView()
+                            } else {
+                                Text("Update Vault PIN")
+                                    .fontWeight(.bold)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isSaving || currentPin.isEmpty || newPin.count < 4)
+                }
+            }
+            .navigationTitle("Change Vault PIN")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(config.appearance.colorScheme)
+    }
+
+    private func savePin() async {
+        errorMsg = nil
+        let cleanNew = newPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (4...8).contains(cleanNew.count), cleanNew.allSatisfy(\.isNumber) else {
+            errorMsg = "New PIN must be 4–8 digits."
+            return
+        }
+        guard cleanNew == confirmPin.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            errorMsg = "New PINs do not match."
+            return
+        }
+
+        isSaving = true
+        defer { isSaving = false }
+
+        do {
+            try await APIClient.shared.setVaultPin(newPin: cleanNew, currentPin: currentPin)
+            config.vaultPin = cleanNew
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            dismiss()
+        } catch {
+            errorMsg = error.localizedDescription
+        }
     }
 }

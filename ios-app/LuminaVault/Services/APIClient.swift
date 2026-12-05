@@ -643,6 +643,16 @@ final class APIClient: @unchecked Sendable {
         try await request("/api/documents/status")
     }
 
+    func getDocConfig() async throws -> DocConfigResponse {
+        try await request("/api/documents/config")
+    }
+
+    func saveDocConfig(drive: String, folderName: String) async throws -> DocConfigResponse {
+        let dict: [String: String] = ["drive": drive, "folder_name": folderName]
+        let data = try JSONEncoder().encode(dict)
+        return try await request("/api/documents/config", method: "POST", body: data)
+    }
+
     func scourDocuments() async throws {
         try await requestVoid("/api/documents/scour", method: "POST", body: Data("{}".utf8))
     }
@@ -673,7 +683,7 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/documents/delete", method: "POST", body: data)
     }
 
-    func uploadDocument(fileURL: URL, folderName: String = "Documents") async throws {
+    func uploadDocument(fileURL: URL, folderName: String? = nil, drive: String? = nil) async throws {
         let base = try baseURL()
         guard let url = URL(string: "\(base)/api/documents/upload") else {
             throw APIError.invalidURL
@@ -683,9 +693,17 @@ final class APIClient: @unchecked Sendable {
         var body = Data()
         let filename = fileURL.lastPathComponent
 
-        body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"folder_name\"\r\n\r\n".data(using: .utf8)!)
-        body.append("\(folderName)\r\n".data(using: .utf8)!)
+        if let folderName, !folderName.isEmpty {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"folder_name\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(folderName)\r\n".data(using: .utf8)!)
+        }
+
+        if let drive, !drive.isEmpty {
+            body.append("--\(boundary)\r\n".data(using: .utf8)!)
+            body.append("Content-Disposition: form-data; name=\"drive\"\r\n\r\n".data(using: .utf8)!)
+            body.append("\(drive)\r\n".data(using: .utf8)!)
+        }
 
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"files\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)

@@ -866,6 +866,11 @@ class DocScourReq(BaseModel):
     paths: Optional[List[str]] = None
 
 
+class DocConfigReq(BaseModel):
+    drive: str
+    folder_name: str
+
+
 # ---------------- Helper Functions ----------------
 def _require_vault_token(x_vault_token: Optional[str], token_query: Optional[str] = None) -> str:
     tok = x_vault_token or token_query
@@ -3108,18 +3113,37 @@ def get_documents_status_api():
     return st
 
 
+@app.get("/api/documents/config")
+def get_document_config():
+    default_drv = _pick_largest_drive()
+    drive = get_setting("doc_upload_drive", get_setting("default_upload_drive", default_drv)) or default_drv
+    folder_name = _clean_label(get_setting("doc_upload_folder", "iPhone Documents"), "iPhone Documents")
+    dest = str(Path(drive) / "LuminaVaultBackups" / folder_name)
+    return {
+        "drive": drive,
+        "folder_name": folder_name,
+        "destination": dest,
+    }
+
+
+@app.post("/api/documents/config")
+def save_document_config(req: DocConfigReq):
+    drv = (req.drive or "").strip()
+    if len(drv) == 2 and drv[1] == ":":
+        drv = drv + "\\"
+    if not drv or not Path(drv).exists():
+        raise HTTPException(status_code=400, detail="Selected drive does not exist on PC.")
+    clean_folder = _clean_label(req.folder_name, "iPhone Documents")
+    safe_folder = "".join(c for c in clean_folder if c not in '<>:"/\\|?*').strip() or "iPhone Documents"
+    set_setting("doc_upload_drive", drv)
+    set_setting("doc_upload_folder", safe_folder)
+    return get_document_config()
+
+
 @app.get("/api/documents/sources")
 def list_document_sources():
+    doc_folder = _clean_label(get_setting("doc_upload_folder", "iPhone Documents"), "iPhone Documents")
     with db_session() as conn:
-        rows = conn.execute(
-            """
-            SELECT source_label, COUNT(*) AS count
-            FROM documents
-            WHERE deleted_at IS NULL AND is_archived = 0
-            GROUP BY source_label
-            ORDER BY count DESC
-            """
-        ).fetchall()
         drive_rows = conn.execute(
             """
             SELECT UPPER(drive_root) AS drive_root, COUNT(*) AS count
@@ -3129,8 +3153,40 @@ def list_document_sources():
             ORDER BY count DESC
             """
         ).fetchall()
+        path_rows = conn.execute(
+            """
+            SELECT current_path, source_label
+            FROM documents
+            WHERE deleted_at IS NULL AND is_archived = 0
+            """
+        ).fetchall()
+
+    # Only expose clean top-level sources: LuminaVaultBackups/<folder>, Phone Uploads, and Drives (C:\, D:\)
+    backup_counts: Dict[str, int] = {}
+    for r in path_rows:
+        p = str(r["current_path"] or "")
+        lbl = _clean_label(r["source_label"] or "", "")
+        parts = Path(p).parts
+        matched_backup = None
+        for idx, part in enumerate(parts):
+            if part.lower() == "luminavaultbackups" and idx + 1 < len(parts) - 1:
+                matched_backup = parts[idx + 1]
+                break
+        if matched_backup:
+            backup_counts[matched_backup] = backup_counts.get(matched_backup, 0) + 1
+        elif lbl == "Phone Uploads" or (doc_folder and lbl == doc_folder):
+            backup_counts[lbl] = backup_counts.get(lbl, 0) + 1
+
+    sources: List[Dict[str, Any]] = []
+    for k, v in sorted(backup_counts.items(), key=lambda x: -x[1]):
+        sources.append({"source_label": k, "count": v})
+    for r in drive_rows:
+        drv = r["drive_root"]
+        if drv:
+            sources.append({"source_label": f"Drive {drv[0]}", "count": r["count"]})
+
     return {
-        "sources": [{"source_label": _clean_label(r["source_label"], r["source_label"]), "count": r["count"]} for r in rows],
+        "sources": sources,
         "drives": [{"drive_root": r["drive_root"], "count": r["count"]} for r in drive_rows if r["drive_root"]],
     }
 
@@ -3169,6 +3225,7 @@ def list_documents_api(
     offset: int = Query(0, ge=0),
 ):
     clauses = []
+    params: List[Any] = []
     if view == "trash":
         clauses.append("deleted_at IS NOT NULL")
     elif view == "archive":
@@ -3179,14 +3236,15 @@ def list_documents_api(
         clauses.append("is_archived = 0")
         clauses.append("is_favorite = 1")
     elif view == "phone":
+        doc_folder = _clean_label(get_setting("doc_upload_folder", "iPhone Documents"), "iPhone Documents")
         clauses.append("deleted_at IS NULL")
         clauses.append("is_archived = 0")
-        clauses.append("source_label = 'Phone Uploads'")
+        clauses.append("(source_label = 'Phone Uploads' OR source_label = ? OR LOWER(current_path) LIKE ?)")
+        params.extend([doc_folder, f"%\\luminavaultbackups\\{doc_folder.lower()}\\%"])
     else:
         clauses.append("deleted_at IS NULL")
         clauses.append("is_archived = 0")
 
-    params: List[Any] = []
     if category and category != "all":
         clauses.append("doc_category = ?")
         params.append(category)
@@ -3195,8 +3253,14 @@ def list_documents_api(
         clauses.append("UPPER(drive_root) = UPPER(?)")
         params.append(drv)
     if source_label and source_label != "All":
-        clauses.append("source_label = ?")
-        params.append(_clean_label(source_label, source_label))
+        cleaned_src = _clean_label(source_label, source_label)
+        if len(cleaned_src) == 7 and cleaned_src.lower().startswith("drive ") and cleaned_src[-1].isalpha():
+            drv = cleaned_src[-1].upper() + ":\\"
+            clauses.append("UPPER(drive_root) = UPPER(?)")
+            params.append(drv)
+        else:
+            clauses.append("(source_label = ? OR LOWER(current_path) LIKE ?)")
+            params.extend([cleaned_src, f"%\\luminavaultbackups\\{cleaned_src.lower()}\\%"])
     if q and q.strip():
         like = f"%{q.strip()}%"
         clauses.append("(filename LIKE ? OR source_label LIKE ? OR extension LIKE ? OR extracted_text LIKE ?)")
@@ -3231,16 +3295,21 @@ async def upload_documents_api(
     x_drive: Optional[str] = Header(None),
 ):
     default_drv = _pick_largest_drive()
+    configured_drv = str(get_setting("doc_upload_drive", get_setting("default_upload_drive", default_drv)) or default_drv)
+    configured_folder = _clean_label(get_setting("doc_upload_folder", "iPhone Documents"), "iPhone Documents")
     requested_drv = (drive or x_drive or "").strip()
     if requested_drv and len(requested_drv) == 2 and requested_drv[1] == ":":
         requested_drv = requested_drv + "\\"
     chosen_drive = (
         requested_drv
         if requested_drv and Path(requested_drv).exists()
-        else str(get_setting("default_upload_drive", default_drv) or default_drv)
+        else configured_drv
     )
-    chosen_folder = _clean_label(folder_name or x_folder_name or "Documents", "Documents")
-    safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "Documents"
+    raw_folder = (folder_name or x_folder_name or "").strip()
+    if not raw_folder or raw_folder.lower() == "documents":
+        raw_folder = configured_folder
+    chosen_folder = _clean_label(raw_folder, configured_folder)
+    safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or configured_folder
 
     dest_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
     dest_dir.mkdir(parents=True, exist_ok=True)

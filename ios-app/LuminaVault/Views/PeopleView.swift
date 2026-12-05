@@ -466,10 +466,42 @@ struct PersonDetailView: View {
     @State private var showDeleteSelectedConfirm = false
     @State private var showDeleteAllConfirm = false
     @State private var showTagPhoto = false
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
+    @State private var isChoosingCover = false
+    @State private var displayName = ""
+    @State private var currentAvatarUrl: String? = nil
     @State private var actionToast: String? = nil
+
+    private var effectiveName: String {
+        displayName.isEmpty ? person.name : displayName
+    }
 
     var body: some View {
         VStack(spacing: 0) {
+            if !selectMode {
+                personHeaderCard
+            }
+
+            if isChoosingCover {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.tap.fill")
+                        .foregroundStyle(Color.lvPrimary)
+                    Text("Tap any photo below to set it as \(effectiveName)'s cover")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                    Spacer()
+                    Button("Cancel") {
+                        isChoosingCover = false
+                    }
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.lvPrimary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Color.lvPrimary.opacity(0.14))
+            }
+
             if selectMode {
                 HStack {
                     Text("\(selectedIds.count) selected")
@@ -584,6 +616,9 @@ struct PersonDetailView: View {
                                 .onTapGesture {
                                     if selectMode {
                                         if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                                    } else if isChoosingCover {
+                                        isChoosingCover = false
+                                        Task { await setCoverPhoto(item) }
                                     } else {
                                         lightboxItem = item
                                     }
@@ -616,8 +651,14 @@ struct PersonDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.lvBg.ignoresSafeArea())
-        .navigationTitle(person.name)
+        .navigationTitle(effectiveName)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if displayName.isEmpty {
+                displayName = person.name
+                currentAvatarUrl = person.avatarUrl
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
@@ -649,10 +690,23 @@ struct PersonDetailView: View {
                     .font(.subheadline.weight(.semibold))
 
                     Menu {
+                        Button {
+                            renameText = effectiveName == "Unnamed" ? "" : effectiveName
+                            showRenameAlert = true
+                        } label: {
+                            Label("Rename Person", systemImage: "pencil")
+                        }
+                        Button {
+                            selectMode = false
+                            isChoosingCover.toggle()
+                        } label: {
+                            Label("Choose Cover Photo", systemImage: "person.crop.circle.badge.checkmark")
+                        }
+                        Divider()
                         Button(role: .destructive) {
                             showDeleteAllConfirm = true
                         } label: {
-                            Label("Delete All Photos of \(person.name)", systemImage: "trash")
+                            Label("Delete All Photos of \(effectiveName)", systemImage: "trash")
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -678,7 +732,16 @@ struct PersonDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .confirmationDialog("Delete ALL photos of \(person.name)?", isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
+        .alert("Rename Person", isPresented: $showRenameAlert) {
+            TextField("Name", text: $renameText)
+            Button("Save") {
+                let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                Task { await renameCurrentPerson(trimmed) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Delete ALL photos of \(effectiveName)?", isPresented: $showDeleteAllConfirm, titleVisibility: .visible) {
             Button("Delete Permanently from PC Disk", role: .destructive) {
                 Task { await deleteAllForPerson(fromDisk: true) }
             }
@@ -698,6 +761,85 @@ struct PersonDetailView: View {
         }
     }
 
+    private var personHeaderCard: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let avatar = currentAvatarUrl ?? person.avatarUrl {
+                    AuthAsyncImage(pathOrURL: avatar)
+                } else {
+                    ZStack {
+                        Color.lvSurface
+                        Image(systemName: "person.fill")
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                }
+            }
+            .frame(width: 52, height: 52)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(Color.lvBorder, lineWidth: 1))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(effectiveName)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.lvText)
+                    .lineLimit(1)
+                Text("\(items.isEmpty ? person.photoCount : items.count) photo(s)")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+            }
+
+            Spacer()
+
+            Button {
+                renameText = effectiveName == "Unnamed" ? "" : effectiveName
+                showRenameAlert = true
+            } label: {
+                Label("Rename", systemImage: "pencil")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.lvSurface)
+                    .foregroundStyle(Color.lvText)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                selectMode = false
+                isChoosingCover.toggle()
+            } label: {
+                Label("Cover", systemImage: "photo.on.rectangle")
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(isChoosingCover ? Color.lvPrimary : Color.lvPrimary.opacity(0.15))
+                    .foregroundStyle(isChoosingCover ? .white : Color.lvPrimary)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(Color.lvCard)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.lvBorder, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+    }
+
+    private func renameCurrentPerson(_ newName: String) async {
+        try? await APIClient.shared.renamePerson(id: person.id, name: newName)
+        displayName = newName
+        onChanged?()
+        actionToast = "Renamed to \(newName)"
+        try? await Task.sleep(nanoseconds: 1_800_000_000)
+        actionToast = nil
+    }
+
     private func loadMedia() async {
         isLoading = true
         if let res = try? await APIClient.shared.listMedia(personId: person.id, sort: sortOrder, limit: 250) {
@@ -708,6 +850,9 @@ struct PersonDetailView: View {
 
     private func setCoverPhoto(_ item: MediaItem) async {
         try? await APIClient.shared.setPersonCover(personId: person.id, mediaId: item.id)
+        if let thumb = item.thumbUrl {
+            currentAvatarUrl = thumb
+        }
         onChanged?()
         actionToast = "Updated cover avatar!"
         try? await Task.sleep(nanoseconds: 1_800_000_000)

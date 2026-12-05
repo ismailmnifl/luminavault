@@ -255,7 +255,7 @@ final class AppConfig: ObservableObject {
         self.selectedBackupAlbumIds = Set(d.stringArray(forKey: "lv_backup_album_ids") ?? [])
         self.skipScreenshotsOnBackup = d.object(forKey: "lv_skip_screenshots") as? Bool ?? false
 
-        self.appearance = AppearanceMode(rawValue: d.string(forKey: "lv_appearance") ?? "") ?? .system
+        self.appearance = AppearanceMode(rawValue: d.string(forKey: "lv_appearance") ?? "") ?? .dark
         self.librarySort = MediaSort(rawValue: d.string(forKey: "lv_library_sort") ?? "") ?? .newest
         self.peopleSort = PeopleSort(rawValue: d.string(forKey: "lv_people_sort") ?? "") ?? .mostPhotos
 

@@ -97,7 +97,9 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   const [uploading, setUploading] = useState(false);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [uploadDrive, setUploadDrive] = useState("");
-  const [uploadFolder, setUploadFolder] = useState("Documents");
+  const [uploadFolder, setUploadFolder] = useState("iPhone Documents");
+  const [docConfig, setDocConfig] = useState(null);
+  const [savingDocConfig, setSavingDocConfig] = useState(false);
 
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [browseOpen, setBrowseOpen] = useState(false);
@@ -142,7 +144,7 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   const loadData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const [docsRes, srcRes, stRes, drvRes] = await Promise.all([
+      const [docsRes, srcRes, stRes, drvRes, cfgRes] = await Promise.all([
         api.listDocuments({
           view,
           category,
@@ -155,7 +157,13 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
         api.listDocumentSources(),
         api.documentsStatus(),
         api.drives().catch(() => ({ drives: [] })),
+        api.getDocConfig().catch(() => null),
       ]);
+      if (cfgRes) {
+        setDocConfig(cfgRes);
+        setUploadDrive((prev) => prev || cfgRes.drive || "");
+        setUploadFolder((prev) => (prev === "iPhone Documents" && cfgRes.folder_name ? cfgRes.folder_name : prev));
+      }
       setItems(docsRes.items || []);
       setTotal(docsRes.total || 0);
       setSources(srcRes.sources || []);
@@ -549,9 +557,10 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
             }}
             disabled={uploading}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
+            title={docConfig?.destination ? `Phone Docs Destination: ${docConfig.destination}` : "Set Phone Docs Folder & Upload"}
           >
-            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" /> : <Upload className="w-3.5 h-3.5 text-[#3B82F6]" />}
-            Upload
+            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" /> : <Smartphone className="w-3.5 h-3.5 text-[#3B82F6]" />}
+            {docConfig?.folder_name ? `Phone: ${docConfig.folder_name}` : "Upload / Destination"}
           </button>
 
           <button
@@ -1155,15 +1164,37 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                 </p>
               </div>
 
-              <button
-                type="button"
-                disabled={uploading}
-                onClick={() => fileInputRef.current?.click()}
-                className="w-full py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-2"
-              >
-                {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                {uploading ? "Uploading..." : "Choose Files & Upload"}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingDocConfig}
+                  onClick={async () => {
+                    setSavingDocConfig(true);
+                    try {
+                      const saved = await api.saveDocConfig(uploadDrive || "D:\\", uploadFolder.trim() || "iPhone Documents");
+                      setDocConfig(saved);
+                      onToast?.(`Phone documents will save to ${saved.destination}`, "success");
+                    } catch (err) {
+                      onToast?.(err.message, "error");
+                    } finally {
+                      setSavingDocConfig(false);
+                    }
+                  }}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  {savingDocConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />}
+                  Save Phone Destination
+                </button>
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  {uploading ? "Uploading..." : "Upload Files"}
+                </button>
+              </div>
             </div>
           </div>,
           document.body

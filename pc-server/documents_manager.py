@@ -252,8 +252,12 @@ def index_single_document(
         drive_root = (drive_str.upper() + "\\") if drive_str else "C:\\"
 
         category = EXT_TO_CATEGORY.get(ext, "other")
-        parent_name = file_path.parent.name.strip() if file_path.parent else ""
-        default_label = parent_name or f"Drive {drive_root[0]}"
+        default_label = f"Drive {drive_root[0]}"
+        parts = [p for p in file_path.parts]
+        for idx, part in enumerate(parts):
+            if part.lower() == "luminavaultbackups" and idx + 1 < len(parts) - 1:
+                default_label = parts[idx + 1]
+                break
         label = (source_label or default_label).strip()
 
         if not skip_db_check:

@@ -133,6 +133,12 @@ export const api = {
 
   // Documents
   documentsStatus: () => request("/api/documents/status"),
+  getDocConfig: () => request("/api/documents/config"),
+  saveDocConfig: (drive, folder_name) =>
+    request("/api/documents/config", {
+      method: "POST",
+      body: JSON.stringify({ drive, folder_name }),
+    }),
   listDocumentSources: () => request("/api/documents/sources"),
   listDuplicateDocuments: () => request("/api/documents/duplicates"),
   scourDocuments: (drives = null) =>

@@ -51,6 +51,7 @@ final class PhotoSyncManager: ObservableObject {
     @Published var uploadedThisSession = 0
     @Published var failedThisSession = 0
     @Published var failedIds: Set<String> = []
+    @Published var currentAssetId = ""
     @Published var currentFilename = ""
     @Published var currentProgress: Double = 0
     @Published var currentBytesSent: Int64 = 0
@@ -817,6 +818,7 @@ final class PhotoSyncManager: ObservableObject {
                     BackgroundKeepAlive.shared.stop()
                     UIApplication.shared.isIdleTimerDisabled = false
                     self.isSyncing = false
+                    self.currentAssetId = ""
                     self.currentFilename = ""
                     self.currentProgress = 0
                     self.currentBytesSent = 0
@@ -858,6 +860,7 @@ final class PhotoSyncManager: ObservableObject {
                     break
                 }
 
+                self.currentAssetId = item.id
                 self.currentFilename = item.filename
                 self.currentProgress = 0.01
                 self.currentBytesSent = 0

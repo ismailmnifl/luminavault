@@ -625,7 +625,13 @@ struct SyncView: View {
 
     // MARK: - Compact Upload Queue Card
     private var compactUploadQueueCard: some View {
-        let activeItem = syncManager.pendingAssets.first
+        let activeItem: PendingSyncAsset? = {
+            if syncManager.isSyncing, !syncManager.currentAssetId.isEmpty,
+               let match = syncManager.pendingAssets.first(where: { $0.id == syncManager.currentAssetId }) {
+                return match
+            }
+            return syncManager.pendingAssets.first
+        }()
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 HStack(spacing: 6) {
@@ -651,6 +657,7 @@ struct SyncView: View {
             if let item = activeItem {
                 HStack(spacing: 12) {
                     AssetThumbView(asset: item.asset)
+                        .id(item.id)
                         .frame(width: 48, height: 48)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
 
@@ -1037,9 +1044,8 @@ struct AssetThumbView: View {
         }
         .clipped()
         .task(id: asset.localIdentifier) {
-            if image == nil {
-                image = await PhotoSyncManager.shared.loadThumbnail(for: asset)
-            }
+            image = nil
+            image = await PhotoSyncManager.shared.loadThumbnail(for: asset)
         }
     }
 }

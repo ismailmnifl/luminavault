@@ -28,14 +28,17 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Appearance") {
-                    Picker("Theme", selection: $config.appearance) {
+                Section {
+                    HStack(spacing: 12) {
                         ForEach(AppearanceMode.allCases) { mode in
-                            Label(mode.label, systemImage: mode.icon).tag(mode)
+                            appearanceCard(mode)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .padding(.vertical, 6)
+                } header: {
+                    Text("Appearance")
                 }
+                .listRowBackground(Color.lvCard)
 
                 if !profiles.isEmpty {
                     Section("Family Profile") {
@@ -295,6 +298,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.lvBg.ignoresSafeArea())
+            .listRowBackground(Color.lvCard)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -356,6 +362,92 @@ struct SettingsView: View {
             }
         }
         .preferredColorScheme(config.appearance.colorScheme)
+    }
+
+    private func appearanceCard(_ mode: AppearanceMode) -> some View {
+        let isSelected = config.appearance == mode
+        let isDarkCard = mode == .dark
+        let cardBg = isDarkCard ? Color(red: 11 / 255, green: 16 / 255, blue: 32 / 255) : Color(red: 248 / 255, green: 250 / 255, blue: 252 / 255)
+        let miniSurface = isDarkCard ? Color(red: 30 / 255, green: 41 / 255, blue: 59 / 255) : Color(red: 226 / 255, green: 232 / 255, blue: 240 / 255)
+        let miniText = isDarkCard ? Color.white : Color(red: 15 / 255, green: 23 / 255, blue: 42 / 255)
+
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                config.appearance = mode
+            }
+        } label: {
+            VStack(spacing: 10) {
+                ZStack(alignment: .topTrailing) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color.lvPrimary)
+                                .frame(width: 8, height: 8)
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(miniText.opacity(0.75))
+                                .frame(width: 34, height: 5)
+                            Spacer()
+                        }
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(miniSurface)
+                            .frame(height: 22)
+                            .overlay(
+                                HStack(spacing: 4) {
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(Color.lvPrimary.opacity(0.85))
+                                        .frame(width: 14, height: 10)
+                                    RoundedRectangle(cornerRadius: 2)
+                                        .fill(miniText.opacity(0.25))
+                                        .frame(height: 5)
+                                }
+                                .padding(.horizontal, 6)
+                            )
+                        HStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(miniSurface)
+                                .frame(height: 14)
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(miniSurface)
+                                .frame(height: 14)
+                        }
+                    }
+                    .padding(10)
+                    .background(cardBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12)
+                            .stroke(isSelected ? Color.lvPrimary : Color.lvBorder, lineWidth: isSelected ? 2 : 1)
+                    )
+
+                    if isSelected {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(Color.lvPrimary)
+                            .background(Circle().fill(cardBg).padding(2))
+                            .offset(x: 4, y: -4)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: mode.icon)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? Color.lvPrimary : Color.lvMuted)
+                    Text(mode.label)
+                        .font(.caption.weight(isSelected ? .bold : .semibold))
+                        .foregroundStyle(isSelected ? Color.lvText : Color.lvMuted)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity)
+            .background(isSelected ? Color.lvPrimary.opacity(0.12) : Color.lvSurface.opacity(0.45))
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(isSelected ? Color.lvPrimary.opacity(0.6) : Color.lvBorder.opacity(0.6), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func testConnection() async {

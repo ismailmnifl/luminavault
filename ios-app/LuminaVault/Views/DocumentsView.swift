@@ -27,6 +27,11 @@ struct DocumentsView: View {
     @State private var isLoading = false
     @State private var isScouring = false
     @State private var isUploading = false
+    @State private var showSyncCard = true
+    @State private var docConfig: DocConfigResponse? = nil
+    @State private var totalDocCount = 0
+    @State private var uploadCompletedCount = 0
+    @State private var uploadTotalCount = 0
     @State private var selectMode = false
     @State private var selectedIds: Set<Int> = []
     @State private var showDeleteConfirm = false
@@ -57,6 +62,11 @@ struct DocumentsView: View {
                 if !pcOnline {
                     OfflinePCView(subtitle: "Connect Tailscale and wake your Windows PC to browse, open & upload documents.")
                 } else {
+                    if showSyncCard {
+                        heroDocSyncCard
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 10)
+                    }
                     controlsHeader
                     documentsList
                 }
@@ -110,6 +120,7 @@ struct DocumentsView: View {
             }
             .task(id: pcOnline) {
                 guard pcOnline else { return }
+                await loadDocConfig()
                 await loadSources()
                 await loadDocuments()
             }
@@ -169,6 +180,13 @@ struct DocumentsView: View {
 
                 Menu {
                     Button {
+                        withAnimation(.spring(response: 0.3)) {
+                            showSyncCard.toggle()
+                        }
+                    } label: {
+                        Label(showSyncCard ? "Switch to Classic View" : "Show Sync Card", systemImage: showSyncCard ? "list.bullet" : "rectangle.stack.fill")
+                    }
+                    Button {
                         Task { await scourPC() }
                     } label: {
                         Label(isScouring ? "Scouring PC..." : "Scour PC for Documents", systemImage: "doc.text.magnifyingglass")
@@ -197,6 +215,159 @@ struct DocumentsView: View {
         .padding(.horizontal, 18)
         .padding(.top, 8)
         .padding(.bottom, 8)
+    }
+
+    // MARK: - Hero Document Sync Card (SyncView style)
+    private var heroDocSyncCard: some View {
+        let progressValue: Double = {
+            if isUploading && uploadTotalCount > 0 {
+                return Double(uploadCompletedCount) / Double(uploadTotalCount)
+            }
+            return isScouring ? 0.45 : (totalDocCount > 0 ? 1.0 : 0.0)
+        }()
+
+        return ZStack(alignment: .leading) {
+            GeometryReader { geo in
+                ZStack {
+                    Color.lvCard
+                    if UIImage(named: "HeroWallpaper") != nil {
+                        Image("HeroWallpaper")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                    } else {
+                        LinearGradient.lvBackup
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .opacity(0.28)
+                    }
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.lvCard.opacity(0.82), location: 0.0),
+                            .init(color: Color.lvCard.opacity(0.56), location: 0.48),
+                            .init(color: Color.lvCard.opacity(0.20), location: 1.0)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 14) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16)
+                            .fill(LinearGradient.lvBackup)
+                            .frame(width: 50, height: 50)
+                            .shadow(color: Color.lvPrimary.opacity(0.32), radius: 8, y: 3)
+                        Image(systemName: isUploading ? "arrow.up.doc.fill" : "doc.on.doc.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            isUploading
+                                ? "Uploading \(uploadCompletedCount)/\(uploadTotalCount)"
+                                : (isScouring ? "Scanning PC..." : "\(max(totalDocCount, items.count).formatted()) Docs")
+                        )
+                        .font(.system(size: 24, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Color.lvText)
+
+                        Text(
+                            docConfig.map { "Destination: \($0.destination)" }
+                                ?? "Scan PC documents or sync files from iPhone"
+                        )
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.lvText.opacity(0.88))
+                        .lineLimit(1)
+                    }
+                    Spacer()
+                }
+
+                GeometryReader { barGeo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.lvSurface)
+                        Capsule()
+                            .fill(LinearGradient.lvBackup)
+                            .frame(width: max(8, barGeo.size.width * CGFloat(min(1.0, max(0.0, progressValue)))))
+                            .animation(.spring(response: 0.4), value: progressValue)
+                    }
+                }
+                .frame(height: 7)
+
+                HStack(spacing: 8) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        Task { await scourPC() }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isScouring {
+                                ProgressView().scaleEffect(0.68).tint(.white)
+                            } else {
+                                Image(systemName: "doc.text.magnifyingglass")
+                            }
+                            Text(isScouring ? "Scanning..." : "Scan")
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.lvPrimary)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
+                    .disabled(isScouring)
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        showFileImporter = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isUploading {
+                                ProgressView().scaleEffect(0.68).tint(.white)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            Text(isUploading ? "Syncing..." : "Sync")
+                        }
+                        .font(.caption.weight(.bold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(LinearGradient.lvAccent)
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                    }
+                    .disabled(isUploading)
+
+                    Spacer()
+
+                    Button {
+                        withAnimation(.spring(response: 0.3)) {
+                            showSyncCard = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("Classic View")
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Color.lvCard.opacity(0.9))
+                        .foregroundStyle(Color.lvText)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 22))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22)
+                .stroke(Color.lvBorder.opacity(0.75), lineWidth: 1)
+        )
     }
 
     private var controlsHeader: some View {
@@ -540,19 +711,36 @@ struct DocumentsView: View {
 
     private func uploadPickedFiles(_ urls: [URL]) async {
         isUploading = true
-        defer { isUploading = false }
+        uploadCompletedCount = 0
+        uploadTotalCount = urls.count
+        defer {
+            isUploading = false
+            uploadCompletedCount = 0
+            uploadTotalCount = 0
+        }
         var uploaded = 0
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if (try? await APIClient.shared.uploadDocument(fileURL: url, folderName: "Phone Uploads")) != nil {
+            if (try? await APIClient.shared.uploadDocument(
+                fileURL: url,
+                folderName: docConfig?.folderName,
+                drive: docConfig?.drive
+            )) != nil {
                 uploaded += 1
+                uploadCompletedCount = uploaded
             }
         }
         if uploaded > 0 {
             showToast("Uploaded \(uploaded) document(s) to PC!")
             await loadSources()
             await loadDocuments()
+        }
+    }
+
+    private func loadDocConfig() async {
+        if let cfg = try? await APIClient.shared.getDocConfig() {
+            docConfig = cfg
         }
     }
 
@@ -596,6 +784,7 @@ struct DocumentsView: View {
             view: docView
         ) {
             items = res.items
+            totalDocCount = res.total
         }
         isLoading = false
     }

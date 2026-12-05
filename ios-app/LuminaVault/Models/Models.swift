@@ -57,6 +57,30 @@ extension LinearGradient {
     )
 }
 
+// MARK: - Consistent Full-Width Offline State
+struct OfflinePCView: View {
+    let subtitle: String
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Spacer()
+            Image(systemName: "wifi.slash")
+                .font(.system(size: 40))
+                .foregroundStyle(Color.lvMuted)
+            Text("PC is Offline")
+                .font(.headline)
+                .foregroundStyle(Color.lvText)
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(Color.lvMuted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 40)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 // MARK: - Appearance (System / Light / Dark)
 enum AppearanceMode: String, CaseIterable, Identifiable {
     case system
@@ -172,6 +196,46 @@ enum PeopleSort: String, CaseIterable, Identifiable {
     }
 }
 
+enum DocumentSort: String, CaseIterable, Identifiable {
+    case newest
+    case oldest
+    case largest
+    case smallest
+    case name
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .newest: return "Newest first"
+        case .oldest: return "Oldest first"
+        case .largest: return "Largest first"
+        case .smallest: return "Smallest first"
+        case .name: return "Name A–Z"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .newest: return "Newest"
+        case .oldest: return "Oldest"
+        case .largest: return "Largest"
+        case .smallest: return "Smallest"
+        case .name: return "A–Z"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .newest: return "clock.arrow.circlepath"
+        case .oldest: return "clock"
+        case .largest: return "arrow.up.right.square"
+        case .smallest: return "arrow.down.left.square"
+        case .name: return "textformat.abc"
+        }
+    }
+}
+
 // MARK: - Byte formatting
 enum ByteFormat {
     static func string(_ bytes: Int64) -> String {
@@ -210,13 +274,14 @@ struct HealthCounts: Codable {
     let `private`: Int?
     let trash: Int?
     let archive: Int?
+    let documents: Int?
     let movies: Int?
     let people: Int?
     let currentPhone: Int?
     let currentPhoneAiDone: Int?
 
     enum CodingKeys: String, CodingKey {
-        case media, favorites, `private`, trash, archive, movies, people
+        case media, favorites, `private`, trash, archive, documents, movies, people
         case currentPhone = "current_phone"
         case currentPhoneAiDone = "current_phone_ai_done"
     }
@@ -1106,4 +1171,160 @@ struct CleanupCategoriesResponse: Codable {
     let counts: CleanupCounts
     let category: String
     let items: [MediaItem]
+}
+
+// MARK: - Documents
+struct DocumentItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let filename: String
+    let sourceLabel: String
+    let docCategory: String
+    let `extension`: String
+    let fileSize: Int64
+    var isFavorite: Bool
+    let isArchived: Bool
+    let deletedAt: String?
+    let modifiedAt: String?
+    let createdAt: String?
+    let originalPath: String?
+    let snippet: String?
+    let fileUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename, `extension`, snippet
+        case sourceLabel = "source_label"
+        case docCategory = "doc_category"
+        case fileSize = "file_size"
+        case isFavorite = "is_favorite"
+        case isArchived = "is_archived"
+        case deletedAt = "deleted_at"
+        case modifiedAt = "modified_at"
+        case createdAt = "created_at"
+        case originalPath = "original_path"
+        case fileUrl = "file_url"
+    }
+}
+
+struct DocumentListResponse: Codable {
+    let items: [DocumentItem]
+    let total: Int
+}
+
+struct DocumentStatusResponse: Codable {
+    let scanning: Bool
+    let scannedFiles: Int?
+    let newDocs: Int?
+    let total: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case scanning, total
+        case scannedFiles = "scanned_files"
+        case newDocs = "new_docs"
+    }
+}
+
+// MARK: - Family Profiles
+struct UserProfile: Codable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let avatarColor: String
+    let isAdmin: Bool
+    let partnerSharePersonIds: [Int]?
+    let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case avatarColor = "avatar_color"
+        case isAdmin = "is_admin"
+        case partnerSharePersonIds = "partner_share_person_ids"
+        case createdAt = "created_at"
+    }
+}
+
+struct ProfilesResponse: Codable {
+    let profiles: [UserProfile]
+}
+
+struct CreateProfileResponse: Codable {
+    let id: Int
+}
+
+// MARK: - Automation Workflows, Share Links & Excluded Folders
+struct AutomationRule: Codable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let enabled: Bool
+    let triggerType: String
+    let condition: [String: String]
+    let action: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled, condition, action
+        case triggerType = "trigger_type"
+    }
+}
+
+struct WorkflowsResponse: Codable {
+    let workflows: [AutomationRule]
+}
+
+struct ShareLinkItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let token: String
+    let title: String
+    let albumId: Int?
+    let expiresAt: String?
+    let isPhotoRequest: Bool
+    let targetFolder: String?
+    let uploadCount: Int
+    let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, token, title
+        case albumId = "album_id"
+        case expiresAt = "expires_at"
+        case isPhotoRequest = "is_photo_request"
+        case targetFolder = "target_folder"
+        case uploadCount = "upload_count"
+        case createdAt = "created_at"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(Int.self, forKey: .id)
+        token = try c.decode(String.self, forKey: .token)
+        title = try c.decode(String.self, forKey: .title)
+        albumId = try c.decodeIfPresent(Int.self, forKey: .albumId)
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+        if let b = try? c.decode(Bool.self, forKey: .isPhotoRequest) {
+            isPhotoRequest = b
+        } else if let n = try? c.decode(Int.self, forKey: .isPhotoRequest) {
+            isPhotoRequest = n != 0
+        } else {
+            isPhotoRequest = false
+        }
+        targetFolder = try c.decodeIfPresent(String.self, forKey: .targetFolder)
+        uploadCount = (try? c.decode(Int.self, forKey: .uploadCount)) ?? 0
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
+}
+
+struct SharesResponse: Codable {
+    let shares: [ShareLinkItem]
+}
+
+struct ExcludedFolder: Codable, Identifiable, Hashable {
+    let id: Int
+    let path: String
+    let label: String
+    let createdAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, label
+        case createdAt = "created_at"
+    }
+}
+
+struct ExcludedFoldersResponse: Codable {
+    let folders: [ExcludedFolder]
 }

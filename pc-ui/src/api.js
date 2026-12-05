@@ -131,6 +131,49 @@ export const api = {
       body: JSON.stringify({ ids, delete_from_disk }),
     }),
 
+  // Documents
+  documentsStatus: () => request("/api/documents/status"),
+  listDocumentSources: () => request("/api/documents/sources"),
+  listDuplicateDocuments: () => request("/api/documents/duplicates"),
+  scourDocuments: (drives = null) =>
+    request("/api/documents/scour", {
+      method: "POST",
+      body: JSON.stringify({ drives }),
+    }),
+  listDocuments: (params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    return request(`/api/documents?${qs.toString()}`);
+  },
+  uploadDocuments: (files, folderName = "Documents") => {
+    const fd = new FormData();
+    Array.from(files).forEach((f) => fd.append("files", f));
+    if (folderName) fd.append("folder_name", folderName);
+    return request("/api/documents/upload", { method: "POST", body: fd });
+  },
+  revealDocument: (id) => request(`/api/documents/${id}/reveal`, { method: "POST" }),
+  favoriteDocuments: (ids, favorite = true) =>
+    request(`/api/documents/favorite?favorite=${favorite}`, {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  archiveDocuments: (ids, archived = true) =>
+    request(`/api/documents/archive?archived=${archived}`, {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  trashDocuments: (ids) =>
+    request("/api/documents/trash", { method: "POST", body: JSON.stringify({ ids }) }),
+  restoreDocuments: (ids) =>
+    request("/api/documents/restore", { method: "POST", body: JSON.stringify({ ids }) }),
+  deleteDocuments: (ids, delete_from_disk = false) =>
+    request("/api/documents/delete", {
+      method: "POST",
+      body: JSON.stringify({ ids, delete_from_disk }),
+    }),
+
   // Albums & Smart Albums
   listAlbums: () => request("/api/albums"),
   createAlbum: (payload) =>

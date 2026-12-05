@@ -17,7 +17,6 @@ import {
   Users,
   Square,
   CloudUpload,
-  Play,
   Link2,
   ScanLine,
   Settings,
@@ -25,12 +24,14 @@ import {
   Pause,
   CheckCircle2,
   Upload,
+  FileText,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "./api";
 import PhotosView from "./components/PhotosView";
 import PeopleView from "./components/PeopleView";
 import MoviesView from "./components/MoviesView";
+import DocumentsView from "./components/DocumentsView";
 import PrivateVaultView from "./components/PrivateVaultView";
 import SyncDrivesView from "./components/SyncDrivesView";
 
@@ -435,7 +436,8 @@ export default function App() {
     { id: "photos", label: "Photos & Videos", icon: ImageIcon, count: health?.counts?.media },
     { id: "phone", label: dynamicPhoneName, icon: Smartphone, dot: phoneLive },
     { id: "people", label: "People", icon: Users },
-    { id: "movies", label: "Watch", icon: Film },
+    { id: "watch", label: "Watch", icon: Film },
+    { id: "documents", label: "Documents", icon: FileText, count: health?.counts?.documents },
     { id: "private", label: "Private Vault", icon: Lock },
     { id: "sync", label: "Drives & Sync", icon: HardDrive },
   ];
@@ -513,7 +515,7 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Bottom Sidebar Status & Storage Cards (matches Desktop Mockup) */}
+        {/* Bottom Sidebar Status & Storage Cards */}
         <div className="hidden lg:block space-y-2.5 pt-4">
           <button
             onClick={() => setActiveTab("phone")}
@@ -795,11 +797,21 @@ export default function App() {
                 refreshTick={refreshTick}
               />
             )}
-            {activeTab === "movies" && (
+            {activeTab === "watch" && (
               <MoviesView
                 onToast={showToast}
                 refreshTick={refreshTick}
                 activeProfileId={activeProfileId}
+              />
+            )}
+            {activeTab === "documents" && (
+              <DocumentsView
+                onToast={showToast}
+                refreshTick={refreshTick}
+                onDocumentsChanged={() => {
+                  loadHealth();
+                  setRefreshTick((t) => t + 1);
+                }}
               />
             )}
             {activeTab === "private" && (
@@ -832,7 +844,7 @@ export default function App() {
           </div>
         </main>
 
-        {/* Persistent Bottom Upload Queue Bar (matches Desktop Mockup) */}
+        {/* Persistent Bottom Upload Queue Bar */}
         {showBottomQueue && (
           <div className="shrink-0 px-6 lg:px-8 py-2.5 bg-white dark:bg-[#0F172A] border-t border-slate-200 dark:border-[#374151]/80 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3">

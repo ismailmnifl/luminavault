@@ -1318,9 +1318,9 @@ export default function PhotosView({
 
   return (
     <div className="space-y-5 relative">
-      {/* Wide Hero Backup Banner with Scenic Mountain/Lake Wallpaper */}
+      {/* Full-Bleed Hero Backup Banner with Panoramic Mountain/Lake Wallpaper */}
       {!searchQuery && (libraryView === "library" || currentPhoneOnly) && (
-        <div className="relative overflow-hidden rounded-[20px] border border-slate-200 dark:border-[#374151] bg-white dark:bg-[#1E293B] shadow-sm">
+        <div className="relative overflow-hidden rounded-[20px] border border-slate-200 dark:border-[#374151] bg-white dark:bg-[#0F172A] shadow-sm">
           <img
             src="/hero-wallpaper.jpg"
             alt=""
@@ -1331,15 +1331,15 @@ export default function PhotosView({
                 e.currentTarget.style.display = "none";
               }
             }}
-            className="absolute right-0 inset-y-0 w-3/4 sm:w-2/3 h-full object-cover object-center opacity-85 dark:opacity-75 pointer-events-none"
+            className="absolute inset-0 w-full h-full object-cover object-center pointer-events-none"
           />
-          <div className="absolute inset-0 bg-gradient-to-r from-white via-white/95 via-45% to-transparent dark:from-[#1E293B] dark:via-[#1E293B]/92 dark:via-45% dark:to-transparent pointer-events-none" />
+          <div className="absolute inset-0 bg-gradient-to-r from-white/90 via-white/55 to-transparent dark:from-[#0F172A]/90 dark:via-[#0F172A]/50 dark:to-transparent pointer-events-none" />
 
           <div className="relative z-10 px-6 py-5 flex flex-wrap items-center justify-between gap-5">
             <div className="flex items-center gap-5 min-w-[260px] flex-1">
               <BackupRing percent={backupPct} />
               <div className="space-y-1.5 flex-1 max-w-md">
-                <h2 className="text-base font-bold tracking-tight">
+                <h2 className="text-base font-bold tracking-tight drop-shadow-sm">
                   {syncActive
                     ? "Backing up your photos..."
                     : currentPhoneOnly
@@ -1348,14 +1348,14 @@ export default function PhotosView({
                     ? `${phoneRemaining.toLocaleString()} item(s) waiting to back up`
                     : "Your memories are safely backed up"}
                 </h2>
-                <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+                <p className="text-xs text-[#334155] dark:text-[#CBD5E1] font-medium">
                   {phoneReportedTotal
                     ? `${totalBackedUp.toLocaleString()} of ${phoneReportedTotal.toLocaleString()} items • ${
                         phoneRemaining === 0 ? "100% Protected" : `${phoneRemaining.toLocaleString()} remaining`
                       }`
                     : `${total.toLocaleString()} items indexed on PC`}
                 </p>
-                <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#0F172A] overflow-hidden">
+                <div className="w-full h-2 rounded-full bg-slate-200/90 dark:bg-[#0B1020]/80 overflow-hidden">
                   <div
                     className="h-full rounded-full transition-all duration-500"
                     style={{
@@ -1369,7 +1369,7 @@ export default function PhotosView({
 
             <div className="flex items-center gap-2.5">
               {currentPhoneOnly && (
-                <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#10B981]/20 backdrop-blur-md text-[#10B981] text-xs font-semibold">
+                <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/85 dark:bg-[#0F172A]/80 border border-[#10B981]/40 backdrop-blur-md text-[#10B981] text-xs font-semibold shadow-sm">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   {health?.phone?.live ? "Connected" : "Standby"}
                 </span>
@@ -1378,7 +1378,7 @@ export default function PhotosView({
                 onClick={handleVerifyAndRefresh}
                 disabled={verifyingDisk}
                 title="Verify backed-up files on PC disk & refresh"
-                className="px-4 py-2 rounded-xl bg-white/90 dark:bg-[#0F172A]/90 backdrop-blur-md border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                className="px-4 py-2 rounded-xl bg-white/90 dark:bg-[#0F172A]/85 backdrop-blur-md border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center gap-1.5 shadow-sm"
               >
                 {verifyingDisk ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" />
@@ -1405,7 +1405,7 @@ export default function PhotosView({
         </div>
       )}
 
-      {/* Primary Action Toolbar Row (All Folders, Select All, Upload, Download, Share, More) */}
+      {/* Primary Action Toolbar Row */}
       <div className="flex flex-wrap items-center gap-2">
         {!currentPhoneOnly && (
           <div className="relative flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] rounded-xl px-3 py-1.5 text-xs">
@@ -1571,7 +1571,7 @@ export default function PhotosView({
         </div>
       </div>
 
-      {/* Sub-Tabs Row: All Photos | Favorites | Recent | Albums | Memories + Grid/List + Sort */}
+      {/* Sub-Tabs Row */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#374151]/80 pb-2.5">
         <div className="flex flex-wrap items-center gap-5">
           {[
@@ -1713,7 +1713,7 @@ export default function PhotosView({
         </div>
       )}
 
-      {/* Compact On This Day Strip in All Photos */}
+      {/* Compact On This Day Strip */}
       {libraryView === "library" && showMemories && !currentPhoneOnly && !searchQuery && memories.length > 0 && (
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -2972,3 +2972,4 @@ export default function PhotosView({
     </div>
   );
 }
+

@@ -3,6 +3,7 @@ import Photos
 
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("lv_active_profile_id") private var activeProfileId: Int = 1
     @ObservedObject var config = AppConfig.shared
     @ObservedObject var syncManager = PhotoSyncManager.shared
 
@@ -17,6 +18,13 @@ struct SettingsView: View {
     @State private var showBackupAlbums = false
     @State private var showResetSyncConfirm = false
 
+    // Profiles, Automation, Shares, Excluded Folders
+    @State private var profiles: [UserProfile] = []
+    @State private var showProfilesSheet = false
+    @State private var showWorkflowsSheet = false
+    @State private var showShareLinksSheet = false
+    @State private var showExcludedFoldersSheet = false
+
     var body: some View {
         NavigationStack {
             Form {
@@ -27,6 +35,38 @@ struct SettingsView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                }
+
+                if !profiles.isEmpty {
+                    Section("Family Profile") {
+                        Picker("Active Profile", selection: $activeProfileId) {
+                            ForEach(profiles) { prof in
+                                HStack {
+                                    Circle()
+                                        .fill(Color(hex: prof.avatarColor))
+                                        .frame(width: 8, height: 8)
+                                    Text(prof.name + (prof.isAdmin ? " (Owner)" : ""))
+                                }
+                                .tag(prof.id)
+                            }
+                        }
+
+                        Button {
+                            showProfilesSheet = true
+                        } label: {
+                            HStack {
+                                Text("Manage Profiles")
+                                    .foregroundStyle(Color.lvText)
+                                Spacer()
+                                Text("\(profiles.count) Profile(s)")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.lvIndigo)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                    }
                 }
 
                 Section("Library Display") {
@@ -164,6 +204,43 @@ struct SettingsView: View {
                     }
                 }
 
+                if pcReachable {
+                    Section("Advanced Management") {
+                        Button {
+                            showWorkflowsSheet = true
+                        } label: {
+                            HStack {
+                                Label("Automation Rules", systemImage: "gearshape.2")
+                                    .foregroundStyle(Color.lvText)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.lvMuted)
+                            }
+                        }
+
+                        Button {
+                            showShareLinksSheet = true
+                        } label: {
+                            HStack {
+                                Label("Share & Request Links", systemImage: "link")
+                                    .foregroundStyle(Color.lvText)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.lvMuted)
+                            }
+                        }
+
+                        Button {
+                            showExcludedFoldersSheet = true
+                        } label: {
+                            HStack {
+                                Label("Excluded Folders (Adult / Hidden)", systemImage: "shield.slash")
+                                    .foregroundStyle(Color.lvText)
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     Button {
                         dismiss()
@@ -252,9 +329,29 @@ struct SettingsView: View {
             .sheet(isPresented: $showBackupAlbums) {
                 BackupAlbumsSheet()
             }
+            .sheet(isPresented: $showProfilesSheet) {
+                FamilyProfilesSheet(profiles: $profiles, activeProfileId: $activeProfileId)
+            }
+            .sheet(isPresented: $showWorkflowsSheet) {
+                WorkflowsSheet()
+            }
+            .sheet(isPresented: $showShareLinksSheet) {
+                ShareLinksSheet()
+            }
+            .sheet(isPresented: $showExcludedFoldersSheet) {
+                ExcludedFoldersSheet()
+            }
             .task {
                 if config.isConfigured {
-                    pcReachable = (try? await APIClient.shared.health()) != nil
+                    do {
+                        _ = try await APIClient.shared.health()
+                        pcReachable = true
+                        if let profRes = try? await APIClient.shared.listProfiles() {
+                            profiles = profRes.profiles
+                        }
+                    } catch {
+                        pcReachable = false
+                    }
                 }
             }
         }
@@ -268,12 +365,367 @@ struct SettingsView: View {
             let h = try await APIClient.shared.health()
             pcReachable = true
             testStatus = "Online (\(h.hostname ?? "PC"))"
+            if let profRes = try? await APIClient.shared.listProfiles() {
+                profiles = profRes.profiles
+            }
             onSaved()
         } catch {
             pcReachable = false
             testStatus = "Offline"
         }
         isTesting = false
+    }
+}
+
+// MARK: - Color Hex Extension
+private extension Color {
+    init(hex: String) {
+        let clean = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: clean).scanHexInt64(&int)
+        let r, g, b: UInt64
+        switch clean.count {
+        case 6:
+            (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
+        default:
+            (r, g, b) = (59, 130, 246)
+        }
+        self.init(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
+    }
+}
+
+// MARK: - Family Profiles Sheet
+private struct FamilyProfilesSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var profiles: [UserProfile]
+    @Binding var activeProfileId: Int
+
+    @State private var newName = ""
+    @State private var isCreating = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Active Profiles") {
+                    ForEach(profiles) { prof in
+                        HStack {
+                            Circle()
+                                .fill(Color(hex: prof.avatarColor))
+                                .frame(width: 12, height: 12)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(prof.name + (prof.isAdmin ? " (Owner)" : ""))
+                                    .font(.subheadline.weight(.semibold))
+                                if prof.id == activeProfileId {
+                                    Text("Active on this iPhone")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvPrimary)
+                                }
+                            }
+                            Spacer()
+                            if prof.id == activeProfileId {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.lvPrimary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            activeProfileId = prof.id
+                        }
+                        .swipeActions(edge: .trailing) {
+                            if !prof.isAdmin {
+                                Button("Delete", role: .destructive) {
+                                    Task {
+                                        try? await APIClient.shared.deleteProfile(id: prof.id)
+                                        if let pRes = try? await APIClient.shared.listProfiles() {
+                                            profiles = pRes.profiles
+                                            if activeProfileId == prof.id {
+                                                activeProfileId = 1
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Add Family Member") {
+                    HStack {
+                        TextField("Name", text: $newName)
+                        Button("Add") {
+                            let clean = newName.trimmingCharacters(in: .whitespaces)
+                            guard !clean.isEmpty else { return }
+                            Task {
+                                isCreating = true
+                                _ = try? await APIClient.shared.createProfile(name: clean)
+                                newName = ""
+                                if let pRes = try? await APIClient.shared.listProfiles() {
+                                    profiles = pRes.profiles
+                                }
+                                isCreating = false
+                            }
+                        }
+                        .fontWeight(.bold)
+                        .disabled(isCreating || newName.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+            }
+            .navigationTitle("Family Profiles")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Automation Workflows Sheet
+private struct WorkflowsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var workflows: [AutomationRule] = []
+    @State private var ruleName = ""
+    @State private var filenameContains = ""
+    @State private var actionType = "archive"
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Active Rules") {
+                    if isLoading {
+                        ProgressView()
+                    } else if workflows.isEmpty {
+                        Text("No automation rules configured.")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                    } else {
+                        ForEach(workflows) { w in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(w.name)
+                                    .font(.subheadline.weight(.semibold))
+                                Text("When filename contains \"\(w.condition["filename_contains"] ?? "")\" → \(w.action["type"]?.capitalized ?? "")")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Delete", role: .destructive) {
+                                    Task {
+                                        try? await APIClient.shared.deleteWorkflow(id: w.id)
+                                        await loadWorkflows()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("New Rule") {
+                    TextField("Rule Name (e.g. Archive Screenshots)", text: $ruleName)
+                    TextField("Filename contains (e.g. Screenshot)", text: $filenameContains)
+                    Picker("Action", selection: $actionType) {
+                        Text("Archive").tag("archive")
+                        Text("Move to Private Vault").tag("move_to_vault")
+                    }
+                    Button("Add Rule") {
+                        let cleanName = ruleName.trimmingCharacters(in: .whitespaces)
+                        guard !cleanName.isEmpty else { return }
+                        Task {
+                            try? await APIClient.shared.createWorkflow(
+                                name: cleanName,
+                                filenameContains: filenameContains.trimmingCharacters(in: .whitespaces),
+                                actionType: actionType
+                            )
+                            ruleName = ""
+                            filenameContains = ""
+                            await loadWorkflows()
+                        }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(ruleName.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .navigationTitle("Automation Rules")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .task {
+                await loadWorkflows()
+            }
+        }
+    }
+
+    private func loadWorkflows() async {
+        isLoading = true
+        if let res = try? await APIClient.shared.listWorkflows() {
+            workflows = res.workflows
+        }
+        isLoading = false
+    }
+}
+
+// MARK: - Share Links & Requests Sheet
+private struct ShareLinksSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var shares: [ShareLinkItem] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading {
+                    ProgressView()
+                } else if shares.isEmpty {
+                    Text("No active share links or photo requests.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                } else {
+                    ForEach(shares) { s in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(s.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if s.isPhotoRequest {
+                                    Text("Request (\(s.uploadCount))")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.lvCyan.opacity(0.18))
+                                        .foregroundStyle(Color.lvCyan)
+                                        .clipShape(Capsule())
+                                }
+                            }
+                            Text("/share/\(s.token.prefix(12))...")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(Color.lvPrimary)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if let base = try? APIClient.shared.baseURL() {
+                                UIPasteboard.general.string = "\(base)/share/\(s.token)"
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            }
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button("Delete", role: .destructive) {
+                                Task {
+                                    try? await APIClient.shared.deleteShare(id: s.id)
+                                    await loadShares()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Share Links")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .task {
+                await loadShares()
+            }
+        }
+    }
+
+    private func loadShares() async {
+        isLoading = true
+        if let res = try? await APIClient.shared.listShares() {
+            shares = res.shares
+        }
+        isLoading = false
+    }
+}
+
+// MARK: - Excluded Folders Sheet
+private struct ExcludedFoldersSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var folders: [ExcludedFolder] = []
+    @State private var newPath = ""
+    @State private var newLabel = ""
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Never Show in App") {
+                    if isLoading {
+                        ProgressView()
+                    } else if folders.isEmpty {
+                        Text("No excluded folders. Add paths to permanently hide adult or private directories from Photos, Movies, Series & Anime.")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                    } else {
+                        ForEach(folders) { ef in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(ef.label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvRose)
+                                Text(ef.path)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                                    .lineLimit(1)
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button("Delete", role: .destructive) {
+                                    Task {
+                                        try? await APIClient.shared.removeExcludedFolder(id: ef.id)
+                                        await loadFolders()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("Add Excluded PC Folder") {
+                    TextField("PC Path (e.g. D:\\Downloads\\Private)", text: $newPath)
+                    TextField("Label (optional)", text: newLabel.isEmpty ? Binding.constant("") : $newLabel)
+                    Button("Exclude Folder") {
+                        let clean = newPath.trimmingCharacters(in: .whitespaces)
+                        guard !clean.isEmpty else { return }
+                        Task {
+                            try? await APIClient.shared.addExcludedFolder(
+                                path: clean,
+                                label: newLabel.trimmingCharacters(in: .whitespaces).isEmpty ? nil : newLabel,
+                                createIfMissing: true
+                            )
+                            newPath = ""
+                            newLabel = ""
+                            await loadFolders()
+                        }
+                    }
+                    .fontWeight(.bold)
+                    .foregroundStyle(Color.lvRose)
+                    .disabled(newPath.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .navigationTitle("Excluded Folders")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.fontWeight(.bold)
+                }
+            }
+            .task {
+                await loadFolders()
+            }
+        }
+    }
+
+    private func loadFolders() async {
+        isLoading = true
+        if let res = try? await APIClient.shared.listExcludedFolders() {
+            folders = res.folders
+        }
+        isLoading = false
     }
 }
 

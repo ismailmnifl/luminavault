@@ -30,6 +30,7 @@ from pydantic import BaseModel
 
 import ai_engine
 import backup_takeout
+import documents_manager
 import media_extras
 import push_service
 import scanner
@@ -443,6 +444,18 @@ def _get_tailscale_info() -> Dict[str, Any]:
     return result
 
 
+def _cleanup_vault_decrypted_temps(max_age_seconds: int = 3600) -> None:
+    try:
+        if not TEMP_CHUNKS_DIR.exists():
+            return
+        now = time.time()
+        for f in TEMP_CHUNKS_DIR.glob("vdec_*"):
+            if f.is_file() and (max_age_seconds == 0 or (now - f.stat().st_mtime) > max_age_seconds):
+                f.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _stop_hls_session(session_id: str) -> bool:
     with _hls_lock:
         info = _hls_sessions.pop(session_id, None)
@@ -459,6 +472,9 @@ def _stop_hls_session(session_id: str) -> bool:
             except Exception:
                 pass
     shutil.rmtree(info["dir"], ignore_errors=True)
+    temp_dec = info.get("temp_dec_file")
+    if temp_dec:
+        Path(temp_dec).unlink(missing_ok=True)
     return True
 
 
@@ -468,12 +484,14 @@ def _cleanup_old_hls_sessions() -> None:
         expired = [sid for sid, info in _hls_sessions.items() if now - info["created_at"] > 3600]
     for sid in expired:
         _stop_hls_session(sid)
+    _cleanup_vault_decrypted_temps(max_age_seconds=3600)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     _merge_plus_encoded_phone_folders()
+    _cleanup_vault_decrypted_temps(max_age_seconds=0)
     push_service.ensure_vapid_keys()
     backup_takeout.start_backup_scheduler()
 
@@ -494,11 +512,18 @@ async def lifespan(app: FastAPI):
     if get_setting("db_backup_schedule") is None:
         set_setting("db_backup_schedule", "daily")
 
-    # Purge >30-day expired trash items automatically on startup
+    # Purge >30-day expired media & document trash items automatically on startup
     try:
         expired_ids = media_extras.purge_expired_trash(days=30)
         if expired_ids:
             delete_media_items(MediaDeleteReq(ids=expired_ids, delete_from_disk=True))
+    except Exception:
+        pass
+
+    try:
+        expired_doc_ids = documents_manager.purge_expired_doc_trash(days=30)
+        if expired_doc_ids:
+            delete_documents_api(DocDeleteReq(ids=expired_doc_ids, delete_from_disk=True))
     except Exception:
         pass
 
@@ -516,9 +541,10 @@ async def lifespan(app: FastAPI):
         sids = list(_hls_sessions.keys())
     for sid in sids:
         _stop_hls_session(sid)
+    _cleanup_vault_decrypted_temps(max_age_seconds=0)
 
 
-app = FastAPI(title="LuminaVault API", version="2.3.0", lifespan=lifespan)
+app = FastAPI(title="LuminaVault API", version="2.4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -826,6 +852,19 @@ class SyncPlayUpdateReq(BaseModel):
     participant: Optional[str] = None
 
 
+class DocIdsReq(BaseModel):
+    ids: List[int]
+
+
+class DocDeleteReq(BaseModel):
+    ids: List[int]
+    delete_from_disk: bool = False
+
+
+class DocScourReq(BaseModel):
+    drives: Optional[List[str]] = None
+
+
 # ---------------- Helper Functions ----------------
 def _require_vault_token(x_vault_token: Optional[str], token_query: Optional[str] = None) -> str:
     tok = x_vault_token or token_query
@@ -911,6 +950,26 @@ def _format_media_row(row: Dict[str, Any], vault_token: Optional[str] = None) ->
         "live_video_url": live_url,
         "thumb_url": thumb_url,
         "file_url": file_url,
+    }
+
+
+def _format_doc_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "filename": row["filename"],
+        "source_label": _clean_label(row["source_label"], row["source_label"]),
+        "doc_category": row["doc_category"],
+        "extension": row["extension"],
+        "file_size": row["file_size"],
+        "is_favorite": bool(row.get("is_favorite", 0)),
+        "is_archived": bool(row.get("is_archived", 0)),
+        "deleted_at": row.get("deleted_at"),
+        "modified_at": row.get("modified_at"),
+        "created_at": row.get("created_at"),
+        "original_path": row["original_path"],
+        "has_text": bool((row.get("extracted_text") or "").strip()),
+        "snippet": (row.get("extracted_text") or "")[:180],
+        "file_url": f"/api/documents/{row['id']}/file",
     }
 
 
@@ -1023,11 +1082,16 @@ def _start_hls_session(
     hw_accel: Optional[str] = None,
     audio_track: int = 0,
     tone_map: bool = False,
+    temp_dec_file: Optional[Path] = None,
 ) -> Dict[str, str]:
     if not file_path.exists():
+        if temp_dec_file:
+            temp_dec_file.unlink(missing_ok=True)
         raise HTTPException(status_code=404, detail="Video file not found on disk.")
     ffmpeg_bin = _find_ffmpeg()
     if not ffmpeg_bin:
+        if temp_dec_file:
+            temp_dec_file.unlink(missing_ok=True)
         raise HTTPException(
             status_code=500,
             detail="FFmpeg could not be found or auto-installed on PC. Run: pip install imageio-ffmpeg",
@@ -1109,6 +1173,8 @@ def _start_hls_session(
         except Exception:
             pass
         shutil.rmtree(hls_dir, ignore_errors=True)
+        if temp_dec_file:
+            temp_dec_file.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Could not initialize HLS stream for this video.")
 
     with _hls_lock:
@@ -1116,14 +1182,17 @@ def _start_hls_session(
             "dir": hls_dir,
             "proc": proc,
             "created_at": time.time(),
+            "temp_dec_file": temp_dec_file,
         }
 
     return {"playlist_url": f"/api/hls/{session_id}/index.m3u8"}
 
 
-def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
+def _transcode_video_stream(path: Path, t: float = 0.0, cleanup_path: Optional[Path] = None) -> StreamingResponse:
     ffmpeg_bin = _find_ffmpeg()
     if not ffmpeg_bin:
+        if cleanup_path:
+            cleanup_path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="FFmpeg is not available on PC for transcoding.")
 
     cmd = [ffmpeg_bin, "-fflags", "+genpts"]
@@ -1131,7 +1200,7 @@ def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
         cmd.extend(["-ss", f"{t:.2f}"])
     cmd.extend([
         "-i", str(path),
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
         "-c:v", "h264_nvenc" if _has_nvenc(ffmpeg_bin) else "libx264",
         "-preset", "p4" if _has_nvenc(ffmpeg_bin) else "veryfast",
         "-pix_fmt", "yuv420p",
@@ -1164,6 +1233,8 @@ def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
                     proc.kill()
                 except Exception:
                     pass
+            if cleanup_path:
+                cleanup_path.unlink(missing_ok=True)
 
     return StreamingResponse(
         iter_stream(),
@@ -1389,7 +1460,6 @@ def health(x_client_device: Optional[str] = Header(None)):
     current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     assigned_name = _clean_label(get_setting("phone_display_name", ""), "")
 
-    # Fast check: if the phone backup folder on PC disk was deleted or emptied, reconcile immediately
     default_drv = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
     safe_phone_dir = "".join(c for c in current_phone if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
     backup_dir = Path(default_drv) / "LuminaVaultBackups" / safe_phone_dir
@@ -1418,6 +1488,9 @@ def health(x_client_device: Optional[str] = Header(None)):
         private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND deleted_at IS NULL").fetchone()[0]
         trash_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE deleted_at IS NOT NULL").fetchone()[0]
         archive_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_archived = 1 AND deleted_at IS NULL AND is_private = 0").fetchone()[0]
+        documents_count = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL AND is_archived = 0"
+        ).fetchone()[0]
         movies_count = conn.execute(
             """
             SELECT COUNT(DISTINCT CASE
@@ -1473,8 +1546,8 @@ def health(x_client_device: Optional[str] = Header(None)):
 
     now = time.time()
     ts_info = _get_tailscale_info()
-    pwa_active = (now - _phone_presence["last_seen_epoch"]) < 35.0
-    phone_live = pwa_active or ts_info["phone_peer_online"]
+    ios_active = (now - _phone_presence["last_seen_epoch"]) < 35.0
+    phone_live = ios_active or ts_info["phone_peer_online"]
     upload_live = (now - _upload_activity["last_upload_epoch"]) < 15.0
     sync_active = (now - _sync_session["updated_epoch"]) < 60.0 and _sync_session["stage"] != "idle"
 
@@ -1497,6 +1570,7 @@ def health(x_client_device: Optional[str] = Header(None)):
             "private": private_count,
             "trash": trash_count,
             "archive": archive_count,
+            "documents": documents_count,
             "movies": movies_count,
             "people": people_count,
             "current_phone": phone_count,
@@ -1537,7 +1611,7 @@ def health(x_client_device: Optional[str] = Header(None)):
         },
         "phone": {
             "live": phone_live,
-            "pwa_active": pwa_active,
+            "pwa_active": ios_active,
             "tailscale_online": ts_info["phone_peer_online"],
             "name": resolved_phone_name,
         },
@@ -1758,7 +1832,7 @@ def get_storage_and_library_stats():
 def get_qr_info():
     ts_info = _get_tailscale_info()
     pc_url = ts_info["tailscale_url"] or f"http://{socket.gethostbyname(socket.gethostname())}:8000"
-    pwa_url = (get_setting("pwa_url", "luminavault://pair") or "luminavault://pair").rstrip("/")
+    pairing_scheme = (get_setting("pwa_url", "luminavault://pair") or "luminavault://pair").rstrip("/")
     drive = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
     folder = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     pairing_key = get_setting("api_pairing_key", "") or ""
@@ -1771,7 +1845,7 @@ def get_qr_info():
         "pc_url": pc_url,
         "tailscale_ready": bool(ts_info["tailscale_url"]),
         "tailscale": ts_info,
-        "pwa_url": pwa_url,
+        "pwa_url": pairing_scheme,
         "drive": drive,
         "folder": folder,
         "pairing_key": pairing_key,
@@ -2426,7 +2500,7 @@ def list_media(
     q: Optional[str] = Query(None),
     semantic: bool = Query(False),
     sort: str = Query("newest"),
-    view: str = Query("library"),  # 'library' | 'favorites' | 'recent' | 'archive' | 'trash'
+    view: str = Query("library"),
     stack_id: Optional[str] = Query(None),
     media_ids: Optional[str] = Query(None),
     profile_id: Optional[int] = Query(None),
@@ -3014,6 +3088,249 @@ def recluster_people_api():
     return {"groups_created": groups}
 
 
+# ---------------- Documents Library & Backup ----------------
+@app.get("/api/documents/status")
+def get_documents_status_api():
+    with db_session() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM documents WHERE deleted_at IS NULL AND is_archived = 0").fetchone()[0]
+        by_cat = conn.execute(
+            """
+            SELECT doc_category, COUNT(*) AS cnt, COALESCE(SUM(file_size), 0) AS bytes
+            FROM documents WHERE deleted_at IS NULL AND is_archived = 0
+            GROUP BY doc_category
+            """
+        ).fetchall()
+    st = documents_manager.get_doc_scan_status()
+    st["total"] = total
+    st["categories"] = {r["doc_category"]: {"count": r["cnt"], "bytes": r["bytes"]} for r in by_cat}
+    return st
+
+
+@app.get("/api/documents/sources")
+def list_document_sources():
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT source_label, COUNT(*) AS count
+            FROM documents
+            WHERE deleted_at IS NULL AND is_archived = 0
+            GROUP BY source_label
+            ORDER BY count DESC
+            """
+        ).fetchall()
+    return {"sources": [{"source_label": _clean_label(r["source_label"], r["source_label"]), "count": r["count"]} for r in rows]}
+
+
+@app.get("/api/documents/duplicates")
+def list_duplicate_documents():
+    groups = documents_manager.find_duplicate_documents()
+    total_reclaimable = sum(g["reclaimable_bytes"] for g in groups)
+    return {"groups": groups, "total_reclaimable_bytes": total_reclaimable}
+
+
+@app.post("/api/documents/scour")
+def scour_documents_api(background_tasks: BackgroundTasks, req: Optional[DocScourReq] = None):
+    background_tasks.add_task(documents_manager.scour_pc_for_documents, req.drives if req else None)
+    return {"status": "document_scour_started"}
+
+
+@app.get("/api/documents")
+def list_documents_api(
+    category: str = Query("all"),
+    source_label: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    sort: str = Query("newest"),
+    view: str = Query("library"),
+    limit: int = Query(150, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    clauses = []
+    if view == "trash":
+        clauses.append("deleted_at IS NOT NULL")
+    elif view == "archive":
+        clauses.append("deleted_at IS NULL")
+        clauses.append("is_archived = 1")
+    elif view == "favorites":
+        clauses.append("deleted_at IS NULL")
+        clauses.append("is_archived = 0")
+        clauses.append("is_favorite = 1")
+    else:
+        clauses.append("deleted_at IS NULL")
+        clauses.append("is_archived = 0")
+
+    params: List[Any] = []
+    if category and category != "all":
+        clauses.append("doc_category = ?")
+        params.append(category)
+    if source_label and source_label != "All":
+        clauses.append("source_label = ?")
+        params.append(_clean_label(source_label, source_label))
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(filename LIKE ? OR source_label LIKE ? OR extension LIKE ? OR extracted_text LIKE ?)")
+        params.extend([like, like, like, like])
+
+    order_map = {
+        "newest": "COALESCE(modified_at, created_at) DESC, id DESC",
+        "oldest": "COALESCE(modified_at, created_at) ASC, id ASC",
+        "largest": "file_size DESC, id DESC",
+        "smallest": "file_size ASC, id ASC",
+        "name": "lower(filename) ASC, id ASC",
+    }
+    order_sql = "created_at DESC, id DESC" if view == "recent" else order_map.get(sort, order_map["newest"])
+    where_sql = " AND ".join(clauses)
+
+    with db_session() as conn:
+        total = conn.execute(f"SELECT COUNT(*) FROM documents WHERE {where_sql}", params).fetchone()[0]
+        rows = conn.execute(
+            f"SELECT * FROM documents WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+
+    return {"items": [_format_doc_row(dict(r)) for r in rows], "total": total}
+
+
+@app.post("/api/documents/upload")
+async def upload_documents_api(
+    files: List[UploadFile] = File(...),
+    folder_name: Optional[str] = Form(None),
+    x_folder_name: Optional[str] = Header(None),
+):
+    default_drv = _pick_largest_drive()
+    chosen_drive = str(get_setting("default_upload_drive", default_drv) or default_drv)
+    chosen_folder = _clean_label(folder_name or x_folder_name or "Documents", "Documents")
+    safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "Documents"
+
+    dest_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    uploaded = []
+    for f in files:
+        orig_name = Path(f.filename or f"doc_{uuid.uuid4().hex[:6]}.bin").name
+        orig_name = "".join(c for c in orig_name if c not in '<>:"/\\|?*').strip() or f"doc_{uuid.uuid4().hex[:6]}.bin"
+        raw = await f.read()
+        if not raw:
+            continue
+        dest_path = dest_dir / orig_name
+        if dest_path.exists():
+            if dest_path.stat().st_size == len(raw):
+                doc_id = documents_manager.index_single_document(dest_path, source_label=safe_folder)
+                uploaded.append({"id": doc_id, "filename": dest_path.name, "duplicate": True})
+                continue
+            dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+        dest_path.write_bytes(raw)
+        doc_id = documents_manager.index_single_document(dest_path, source_label=safe_folder)
+        uploaded.append({"id": doc_id, "filename": dest_path.name, "duplicate": False})
+
+    return {"uploaded": len(uploaded), "items": uploaded}
+
+
+@app.api_route("/api/documents/{doc_id}/file", methods=["GET", "HEAD"])
+def stream_document_file(doc_id: int, download: bool = Query(False)):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, filename FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Document file missing on disk.")
+
+    ext = path.suffix.lower()
+    mime_map = {
+        ".pdf": "application/pdf",
+        ".txt": "text/plain; charset=utf-8",
+        ".md": "text/plain; charset=utf-8",
+        ".log": "text/plain; charset=utf-8",
+        ".csv": "text/csv; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".xml": "application/xml; charset=utf-8",
+        ".doc": "application/msword",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xls": "application/vnd.ms-excel",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".ppt": "application/vnd.ms-powerpoint",
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".zip": "application/zip",
+    }
+    mtype = mime_map.get(ext, "application/octet-stream")
+    disp = "attachment" if download else "inline"
+    return FileResponse(
+        str(path),
+        media_type=mtype,
+        headers={"Content-Disposition": f'{disp}; filename="{row["filename"]}"'},
+    )
+
+
+@app.post("/api/documents/{doc_id}/reveal")
+def reveal_document_in_explorer(doc_id: int):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if not row or not row["current_path"]:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="File no longer exists on disk.")
+    if os.name == "nt":
+        subprocess.Popen(["explorer", "/select,", str(path)])
+    return {"opened": True}
+
+
+@app.post("/api/documents/favorite")
+def favorite_documents_api(req: DocIdsReq, favorite: bool = Query(True)):
+    if not req.ids:
+        return {"updated": 0}
+    ph = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(f"UPDATE documents SET is_favorite = ? WHERE id IN ({ph})", [1 if favorite else 0] + req.ids)
+        return {"updated": cur.rowcount, "favorite": favorite}
+
+
+@app.post("/api/documents/archive")
+def archive_documents_api(req: DocIdsReq, archived: bool = Query(True)):
+    if not req.ids:
+        return {"updated": 0}
+    ph = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(f"UPDATE documents SET is_archived = ? WHERE id IN ({ph})", [1 if archived else 0] + req.ids)
+        return {"updated": cur.rowcount}
+
+
+@app.post("/api/documents/trash")
+def trash_documents_api(req: DocIdsReq):
+    if not req.ids:
+        return {"trashed": 0}
+    ph = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(f"UPDATE documents SET deleted_at = ? WHERE id IN ({ph})", [datetime.now().isoformat()] + req.ids)
+        return {"trashed": cur.rowcount}
+
+
+@app.post("/api/documents/restore")
+def restore_documents_api(req: DocIdsReq):
+    if not req.ids:
+        return {"restored": 0}
+    ph = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(f"UPDATE documents SET deleted_at = NULL WHERE id IN ({ph})", req.ids)
+        return {"restored": cur.rowcount}
+
+
+@app.post("/api/documents/delete")
+def delete_documents_api(req: DocDeleteReq):
+    if not req.ids:
+        return {"deleted": 0}
+    ph = ",".join("?" * len(req.ids))
+    deleted = 0
+    with db_session() as conn:
+        rows = conn.execute(f"SELECT id, current_path FROM documents WHERE id IN ({ph})", req.ids).fetchall()
+        for r in rows:
+            if req.delete_from_disk and r["current_path"]:
+                Path(r["current_path"]).unlink(missing_ok=True)
+            deleted += 1
+        conn.execute(f"DELETE FROM documents WHERE id IN ({ph})", req.ids)
+    return {"deleted": deleted}
+
+
 # ---------------- Movies, TV Series & Anime Tab ----------------
 def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
     groups: Dict[str, Dict[str, Any]] = {}
@@ -3470,6 +3787,7 @@ def unlock_vault_api(req: PinUnlockReq):
 @app.post("/api/vault/lock")
 def lock_vault_api(x_vault_token: Optional[str] = Header(None)):
     vault_manager.lock_vault(x_vault_token)
+    _cleanup_vault_decrypted_temps(max_age_seconds=0)
     return {"locked": True}
 
 
@@ -3551,6 +3869,12 @@ def stream_vault_file(
     is_enc = bool(row["is_encrypted"]) if "is_encrypted" in row.keys() else False
     if is_enc:
         try:
+            if row["media_type"] == "video":
+                dec_path = vault_manager.decrypt_vault_file_to_temp(path, tok)
+                if transcode:
+                    return _transcode_video_stream(dec_path, t=t, cleanup_path=dec_path)
+                return _serve_media_file(dec_path, web_friendly=False, request=request)
+
             raw = vault_manager.read_vault_file_decrypted(path, tok)
             clean_ext = path.with_suffix("").suffix.lower() if path.suffix.lower() == ".lvault" else path.suffix.lower()
             if web and clean_ext in {".heic", ".heif", ".dng", ".tiff", ".tif"}:
@@ -3559,8 +3883,7 @@ def stream_vault_file(
                     buf = io.BytesIO()
                     rgb.save(buf, format="JPEG", quality=92)
                     return Response(content=buf.getvalue(), media_type="image/jpeg")
-            mtype = "video/mp4" if row["media_type"] == "video" else "image/jpeg"
-            return Response(content=raw, media_type=mtype, headers={"Cache-Control": "no-store"})
+            return Response(content=raw, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Decryption error: {exc}")
 
@@ -3581,12 +3904,20 @@ def start_vault_hls(
         raise HTTPException(status_code=404, detail="Not found.")
     with db_session() as conn:
         row = conn.execute(
-            "SELECT current_path, media_type FROM media_items WHERE id = ? AND is_private = 1",
+            "SELECT current_path, media_type, is_encrypted FROM media_items WHERE id = ? AND is_private = 1",
             (media_id,),
         ).fetchone()
     if not row or row["media_type"] != "video":
         raise HTTPException(status_code=404, detail="Vault video not found.")
-    return _start_hls_session(Path(row["current_path"]), start_at=t)
+    path = Path(row["current_path"])
+    is_enc = bool(row["is_encrypted"]) if "is_encrypted" in row.keys() else False
+    if is_enc:
+        try:
+            dec_path = vault_manager.decrypt_vault_file_to_temp(path, tok)
+            return _start_hls_session(dec_path, start_at=t, temp_dec_file=dec_path)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Decryption error: {exc}")
+    return _start_hls_session(path, start_at=t)
 
 
 @app.post("/api/vault/folder/{folder_id}/privacy")
@@ -3657,10 +3988,6 @@ def save_sync_config(req: SyncConfigReq):
 
 @app.post("/api/sync/verify-disk")
 def verify_sync_disk(req: Optional[SyncVerifyReq] = None):
-    """
-    Scans indexed database records and sync history against real files on PC disk.
-    Removes ghost records if a backup folder/drive was deleted so the iPhone can re-backup everything.
-    """
     folder = _clean_label(req.folder_name, "") if (req and req.folder_name) else None
     force_all = req.force_all if req else True
     res = scanner.reconcile_missing_files_on_disk(folder_name=folder, force_all=force_all)
@@ -3674,10 +4001,6 @@ def verify_sync_disk(req: Optional[SyncVerifyReq] = None):
 
 @app.post("/api/sync/reset")
 def reset_sync_state(req: Optional[SyncResetReq] = None):
-    """
-    Clears sync history/aliases and reconciles missing files on disk so the phone
-    performs a fresh full verification and re-backs up any missing items (e.g. new PC, deleted folder, or lost drive).
-    """
     folder = _clean_label(req.folder_name, "") if (req and req.folder_name) else None
     res = scanner.reconcile_missing_files_on_disk(folder_name=folder, force_all=True)
 
@@ -3717,7 +4040,6 @@ def reset_sync_state(req: Optional[SyncResetReq] = None):
 
 @app.post("/api/sync/sync-metadata")
 def sync_metadata_from_phone(req: SyncMetadataReq):
-    """Applies Apple Photos albums & favorites synced from iPhone to existing PC media items."""
     if not req.items:
         return {"synced": 0}
     updated = 0
@@ -3977,7 +4299,6 @@ def get_synced_names(folder_name: Optional[str] = Query(None)):
     _phone_presence["last_seen_epoch"] = time.time()
     target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
 
-    # Prune any ghost records whose files were deleted from PC disk before reporting synced names
     scanner.reconcile_missing_files_on_disk(folder_name=target_folder)
 
     names_set = set()

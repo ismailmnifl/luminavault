@@ -16,79 +16,89 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var didAutoSyncThisSession = false
 
-    init() {
-        let appearance = UITabBarAppearance()
-        appearance.configureWithDefaultBackground()
-        appearance.backgroundColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 0.96)   // #0F172A
-                : UIColor(red: 255 / 255, green: 255 / 255, blue: 255 / 255, alpha: 0.96)
-        }
-        appearance.shadowColor = UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor(red: 55 / 255, green: 65 / 255, blue: 81 / 255, alpha: 0.55)  // #374151
-                : UIColor.black.withAlphaComponent(0.06)
-        }
-        UITabBar.appearance().standardAppearance = appearance
-        UITabBar.appearance().scrollEdgeAppearance = appearance
-    }
+    private let tabItems: [(Int, String, String)] = [
+        (0, "Sync", "icloud.and.arrow.up.fill"),
+        (1, "Photos", "photo.on.rectangle.angled"),
+        (2, "People", "rectangle.stack.person.crop"),
+        (3, "Watch", "film.stack.fill"),
+        (4, "Docs", "doc.text.fill"),
+        (5, "Vault", "lock.shield.fill")
+    ]
 
     private var shouldShowPrivacyShield: Bool {
-        scenePhase != .active && (vaultToken != nil || selectedTab == 4)
+        scenePhase != .active && (vaultToken != nil || selectedTab == 5)
     }
 
     var body: some View {
         ZStack {
-            TabView(selection: $selectedTab) {
-                SyncView(
-                    pcOnline: pcOnline,
-                    health: health,
-                    onRefreshHealth: {
-                        Task { await pollHealth() }
-                    },
-                    onOpenQR: { showQRScanner = true },
-                    onOpenSettings: { showSettings = true },
-                    onOpenLibraryView: { viewName in
-                        externalLibraryView = viewName
-                        selectedTab = 1
+            VStack(spacing: 0) {
+                Group {
+                    switch selectedTab {
+                    case 0:
+                        SyncView(
+                            pcOnline: pcOnline,
+                            health: health,
+                            onRefreshHealth: {
+                                Task { await pollHealth() }
+                            },
+                            onOpenQR: { showQRScanner = true },
+                            onOpenSettings: { showSettings = true },
+                            onOpenLibraryView: { viewName in
+                                externalLibraryView = viewName
+                                selectedTab = 1
+                            }
+                        )
+                    case 1:
+                        LibraryView(
+                            pcOnline: pcOnline,
+                            externalSearchQuery: $externalSearchQuery,
+                            externalLibraryView: $externalLibraryView
+                        )
+                    case 2:
+                        PeopleView(pcOnline: pcOnline) { smartQuery in
+                            externalSearchQuery = smartQuery
+                            selectedTab = 1
+                        }
+                    case 3:
+                        WatchView(pcOnline: pcOnline)
+                    case 4:
+                        DocumentsView(pcOnline: pcOnline)
+                    default:
+                        VaultView(pcOnline: pcOnline, vaultToken: $vaultToken)
                     }
-                )
-                .tabItem {
-                    Label("Sync", systemImage: "icloud.and.arrow.up.fill")
                 }
-                .tag(0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                LibraryView(
-                    pcOnline: pcOnline,
-                    externalSearchQuery: $externalSearchQuery,
-                    externalLibraryView: $externalLibraryView
-                )
-                .tabItem {
-                    Label("Photos", systemImage: "photo.on.rectangle.angled")
-                }
-                .tag(1)
-
-                PeopleView(pcOnline: pcOnline) { smartQuery in
-                    externalSearchQuery = smartQuery
-                    selectedTab = 1
-                }
-                .tabItem {
-                    Label("People", systemImage: "rectangle.stack.person.crop")
-                }
-                .tag(2)
-
-                WatchView(pcOnline: pcOnline)
-                    .tabItem {
-                        Label("Watch", systemImage: "film.stack.fill")
+                // Custom 6-item bottom bar (prevents iOS "More" tab collapse)
+                HStack(spacing: 0) {
+                    ForEach(tabItems, id: \.0) { idx, title, icon in
+                        let active = selectedTab == idx
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            selectedTab = idx
+                        } label: {
+                            VStack(spacing: 3) {
+                                Image(systemName: icon)
+                                    .font(.system(size: 17, weight: active ? .semibold : .regular))
+                                Text(title)
+                                    .font(.system(size: 10, weight: active ? .semibold : .medium))
+                            }
+                            .foregroundStyle(active ? Color.lvPrimary : Color.lvMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .tag(3)
-
-                VaultView(pcOnline: pcOnline, vaultToken: $vaultToken)
-                    .tabItem {
-                        Label("Vault", systemImage: "lock.shield.fill")
-                    }
-                    .tag(4)
+                }
+                .padding(.horizontal, 6)
+                .background(Color.lvSidebar.ignoresSafeArea(edges: .bottom))
+                .overlay(alignment: .top) {
+                    Rectangle().fill(Color.lvBorder).frame(height: 0.5)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.lvBg.ignoresSafeArea())
             .tint(Color.lvPrimary)
             .preferredColorScheme(config.appearance.colorScheme)
             .fullScreenCover(isPresented: $showQRScanner) {

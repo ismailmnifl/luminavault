@@ -41,6 +41,8 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryUsageDescription: "LuminaVault needs full access to your Photo Library to back up photos, Live Photos, and 4K videos directly to your Windows PC."
         NSPhotoLibraryAddUsageDescription: "LuminaVault needs permission to save photos and videos from your PC back to your iPhone."
         NSCameraUsageDescription: "LuminaVault uses the camera to scan your PC's pairing QR code."

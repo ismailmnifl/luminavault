@@ -11,7 +11,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from config import VAULT_STORE_FOLDER, VAULT_THUMBS_DIR, THUMBS_DIR
+from config import VAULT_STORE_FOLDER, VAULT_THUMBS_DIR, THUMBS_DIR, TEMP_CHUNKS_DIR
 from database import db_session, get_setting, set_setting
 
 ph = PasswordHasher()
@@ -110,6 +110,22 @@ def read_vault_file_decrypted(file_path: Path, token: Optional[str] = None) -> b
     if not key:
         raise ValueError("Vault encryption key unavailable. Unlock vault with PIN.")
     return decrypt_file_bytes(data, key)
+
+
+def decrypt_vault_file_to_temp(file_path: Path, token: Optional[str] = None) -> Path:
+    """
+    Decrypts an AES-256-GCM vault file to a temporary file with its original media extension
+    so HTTP Range requests and FFmpeg HLS can stream/seek without holding the video in RAM.
+    """
+    raw = read_vault_file_decrypted(file_path, token)
+    clean_ext = file_path.with_suffix("").suffix.lower() if file_path.suffix.lower() == ".lvault" else file_path.suffix.lower()
+    if not clean_ext:
+        clean_ext = ".mp4"
+    TEMP_CHUNKS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = TEMP_CHUNKS_DIR / f"vdec_{secrets.token_hex(8)}{clean_ext}"
+    tmp_path.write_bytes(raw)
+    del raw
+    return tmp_path
 
 
 def has_pin() -> bool:

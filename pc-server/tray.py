@@ -75,7 +75,7 @@ def _create_fintech_tray_icon(size: int = 256) -> Image.Image:
 
 
 def _ensure_web_icons():
-    """Creates favicon.ico/png in static/ AND real PNG Home Screen icons in pwa-mobile/public/ if present."""
+    """Creates favicon.ico and favicon.png in static/ for the PC Web UI."""
     try:
         STATIC_DIR.mkdir(parents=True, exist_ok=True)
         icon_img = _create_fintech_tray_icon(512)
@@ -87,16 +87,6 @@ def _ensure_web_icons():
             format="ICO",
             sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
         )
-
-        pwa_public = BASE_DIR.parent / "pwa-mobile" / "public"
-        if pwa_public.exists():
-            icon_img.resize((180, 180), Image.Resampling.LANCZOS).save(
-                str(pwa_public / "apple-touch-icon.png"), format="PNG"
-            )
-            icon_img.resize((192, 192), Image.Resampling.LANCZOS).save(
-                str(pwa_public / "icon-192.png"), format="PNG"
-            )
-            icon_img.save(str(pwa_public / "icon-512.png"), format="PNG")
     except Exception:
         pass
 
@@ -307,7 +297,7 @@ def main():
     def on_ping_phone(icon, item):
         threading.Thread(
             target=push_service.send_push_to_all,
-            args=("LuminaVault Ready", "PC is online. Open PWA or run Shortcut to sync.", "/"),
+            args=("LuminaVault Ready", "PC is online. Open the LuminaVault iOS app to sync.", "/"),
             daemon=True,
         ).start()
 

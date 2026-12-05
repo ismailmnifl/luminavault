@@ -19,6 +19,7 @@ struct LibraryView: View {
     @Binding var externalSearchQuery: String
     @Binding var externalLibraryView: String
 
+    @AppStorage("lv_active_profile_id") private var activeProfileId: Int = 1
     @ObservedObject var config = AppConfig.shared
     @State private var libraryView = "library" // "library" | "favorites" | "recent" | "albums" | "memories" | "trips" | "archive" | "trash"
     @State private var items: [MediaItem] = []
@@ -59,12 +60,45 @@ struct LibraryView: View {
     @State private var showReviewClean = false
     @State private var showCreateAlbum = false
     @State private var showAddToAlbum = false
+    @State private var showBulkMetadata = false
     @State private var showShareSheet = false
     @State private var showYearInReview = false
+    @State private var activeStackItems: [MediaItem]? = nil
     @State private var startSlideshowOnOpen = false
 
     @State private var scrubbingSectionTitle: String? = nil
     @FocusState private var searchFocused: Bool
+
+    // Map stackId -> all items in that stack
+    private var stackMap: [String: [MediaItem]] {
+        var map: [String: [MediaItem]] = [:]
+        for it in items {
+            if let sid = it.stackId, !sid.isEmpty {
+                map[sid, default: []].append(it)
+            }
+        }
+        return map
+    }
+
+    // Collapsed list for the grid (shows stack head only when viewing main library without text search)
+    private var displayItems: [MediaItem] {
+        guard libraryView == "library" && searchText.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return items
+        }
+        var seenStacks = Set<String>()
+        var list: [MediaItem] = []
+        for it in items {
+            if let sid = it.stackId, !sid.isEmpty {
+                if !seenStacks.contains(sid) {
+                    seenStacks.insert(sid)
+                    list.append(it)
+                }
+            } else {
+                list.append(it)
+            }
+        }
+        return list
+    }
 
     private var useTimelineGrouping: Bool {
         (libraryView == "library" || libraryView == "favorites")
@@ -74,7 +108,7 @@ struct LibraryView: View {
     }
 
     private var groupedSections: [DateMediaSection] {
-        Self.buildDateSections(from: items)
+        Self.buildDateSections(from: displayItems)
     }
 
     var body: some View {
@@ -83,12 +117,13 @@ struct LibraryView: View {
                 topHeaderBar
 
                 if !pcOnline {
-                    offlineBanner
+                    OfflinePCView(subtitle: "Connect Tailscale and wake your Windows PC to browse your library.")
                 } else {
                     controlsHeader
                     mainContentBody
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .bottom) {
                 if let msg = toastMessage {
                     Text(msg)
@@ -127,7 +162,7 @@ struct LibraryView: View {
             }
             .fullScreenCover(item: $lightboxItem) { item in
                 MediaLightboxView(
-                    items: items,
+                    items: displayItems,
                     initialItem: item,
                     startSlideshow: startSlideshowOnOpen,
                     onDeleted: { deletedId in
@@ -166,6 +201,20 @@ struct LibraryView: View {
                     Task { await loadAlbums() }
                 }
             }
+            .sheet(isPresented: $showBulkMetadata) {
+                BulkMetadataSheet(mediaIds: Array(selectedIds)) {
+                    showToast("Metadata updated!")
+                    selectMode = false
+                    selectedIds.removeAll()
+                    Task { await loadPage(reset: true) }
+                }
+            }
+            .sheet(item: $activeStackItems) { stackItems in
+                PhotoStackSheet(items: stackItems) { target in
+                    activeStackItems = nil
+                    lightboxItem = target
+                }
+            }
             .sheet(isPresented: $showShareSheet) {
                 ShareCreateSheet(
                     albumId: activeAlbum?.id,
@@ -181,6 +230,9 @@ struct LibraryView: View {
                 await loadMemories()
                 await loadAlbums()
                 await loadPage(reset: true)
+            }
+            .onChange(of: activeProfileId) { _, _ in
+                Task { await loadPage(reset: true) }
             }
             .onChange(of: externalSearchQuery) { _, newVal in
                 guard !newVal.isEmpty else { return }
@@ -306,6 +358,16 @@ struct LibraryView: View {
                     }
 
                     Button {
+                        Task {
+                            try? await APIClient.shared.rebuildStacks()
+                            showToast("Rebuilding burst & RAW stacks...")
+                            await loadPage(reset: true)
+                        }
+                    } label: {
+                        Label("Rebuild Photo Stacks", systemImage: "square.stack.3d.up")
+                    }
+
+                    Button {
                         libraryView = "trips"
                         activeAlbum = nil
                         activeTripIds = nil
@@ -319,10 +381,10 @@ struct LibraryView: View {
                         Label("Year in Review", systemImage: "star.circle")
                     }
 
-                    if !items.isEmpty {
+                    if !displayItems.isEmpty {
                         Button {
                             startSlideshowOnOpen = true
-                            lightboxItem = items.first
+                            lightboxItem = displayItems.first
                         } label: {
                             Label("Slideshow", systemImage: "play.tv")
                         }
@@ -358,25 +420,7 @@ struct LibraryView: View {
         .padding(.bottom, 8)
     }
 
-    private var offlineBanner: some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: "wifi.slash")
-                .font(.system(size: 40))
-                .foregroundStyle(Color.lvMuted)
-            Text("PC is Offline")
-                .font(.headline)
-                .foregroundStyle(Color.lvText)
-            Text("Connect Tailscale and wake your Windows PC to browse your library.")
-                .font(.caption)
-                .foregroundStyle(Color.lvMuted)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-            Spacer()
-        }
-    }
-
-    // MARK: - Controls Header (Search, Sub-Tabs, Folder Filter, Action Bar)
+    // MARK: - Controls Header
     private var controlsHeader: some View {
         VStack(spacing: 10) {
             if searchOpen {
@@ -430,7 +474,6 @@ struct LibraryView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Desktop-parity Sub-Tabs: All Photos | Favorites | Recent | Albums | Memories
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach([
@@ -483,7 +526,6 @@ struct LibraryView: View {
                 .padding(.horizontal, 16)
             }
 
-            // Folder + Type + Sort + Share Action Row
             if libraryView != "albums" && libraryView != "memories" && !(libraryView == "trips" && activeTripIds == nil) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -589,9 +631,9 @@ struct LibraryView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Color.lvPrimary)
 
-                        Button(selectedIds.count == items.count ? "Deselect All" : "Select All") {
-                            if selectedIds.count == items.count { selectedIds.removeAll() }
-                            else { selectedIds = Set(items.map { $0.id }) }
+                        Button(selectedIds.count == displayItems.count ? "Deselect All" : "Select All") {
+                            if selectedIds.count == displayItems.count { selectedIds.removeAll() }
+                            else { selectedIds = Set(displayItems.map { $0.id }) }
                         }
                         .font(.caption.weight(.semibold))
 
@@ -612,6 +654,12 @@ struct LibraryView: View {
                         } else {
                             Button("Add to Album") {
                                 showAddToAlbum = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(selectedIds.isEmpty)
+
+                            Button("Date / GPS") {
+                                showBulkMetadata = true
                             }
                             .font(.caption.weight(.semibold))
                             .disabled(selectedIds.isEmpty)
@@ -1027,7 +1075,7 @@ struct LibraryView: View {
                             }
                         }
                         .padding(.horizontal, 14)
-                    } else if items.isEmpty {
+                    } else if displayItems.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "photo.on.rectangle.angled")
                                 .font(.system(size: 36))
@@ -1036,6 +1084,7 @@ struct LibraryView: View {
                                 .font(.subheadline)
                                 .foregroundStyle(Color.lvMuted)
                         }
+                        .frame(maxWidth: .infinity)
                         .padding(.top, 80)
                     } else if useTimelineGrouping {
                         let sections = groupedSections
@@ -1045,7 +1094,7 @@ struct LibraryView: View {
                                     ForEach(section.items) { item in
                                         gridCell(item)
                                             .onAppear {
-                                                if item.id == items.last?.id, hasMore, !isLoadingMore {
+                                                if item.id == displayItems.last?.id, hasMore, !isLoadingMore {
                                                     Task { await loadPage(reset: false) }
                                                 }
                                             }
@@ -1074,10 +1123,10 @@ struct LibraryView: View {
                         }
                     } else {
                         LazyVGrid(columns: cols, spacing: gridSpacing) {
-                            ForEach(items) { item in
+                            ForEach(displayItems) { item in
                                 gridCell(item)
                                     .onAppear {
-                                        if item.id == items.last?.id, hasMore, !isLoadingMore {
+                                        if item.id == displayItems.last?.id, hasMore, !isLoadingMore {
                                             Task { await loadPage(reset: false) }
                                         }
                                     }
@@ -1162,6 +1211,9 @@ struct LibraryView: View {
     private func gridCell(_ item: MediaItem) -> some View {
         let checked = selectedIds.contains(item.id)
         let corner: CGFloat = gridColumns >= 4 ? 8 : 11
+        let stackItems = (item.stackId != nil) ? stackMap[item.stackId!] : nil
+        let stackCount = stackItems?.count ?? 0
+
         return Rectangle()
             .fill(Color.lvSurface)
             .aspectRatio(1, contentMode: .fit)
@@ -1214,6 +1266,23 @@ struct LibraryView: View {
                         .foregroundStyle(Color.lvCyan)
                         .clipShape(Capsule())
                         .padding(5)
+                } else if stackCount > 1 && !selectMode {
+                    Button {
+                        activeStackItems = stackItems
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "square.stack.3d.up")
+                            Text("\(stackCount)")
+                        }
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(.black.opacity(0.75))
+                        .foregroundStyle(.white)
+                        .clipShape(Capsule())
+                        .padding(5)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -1310,6 +1379,7 @@ struct LibraryView: View {
                 sort: config.librarySort,
                 view: libraryView == "trips" ? "library" : libraryView,
                 mediaIds: activeTripIds,
+                profileId: activeProfileId,
                 limit: 120,
                 offset: isSemantic ? 0 : offset
             )
@@ -1532,7 +1602,96 @@ struct LibraryView: View {
     }
 }
 
-// MARK: - Helper Sheets (Create Album, Add to Album, Share, Year in Review)
+// MARK: - Helper Sheets
+private struct PhotoStackSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let items: [MediaItem]
+    let onSelect: (MediaItem) -> Void
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                    ForEach(items) { item in
+                        Rectangle()
+                            .fill(Color.lvSurface)
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                dismiss()
+                                onSelect(item)
+                            }
+                    }
+                }
+                .padding(16)
+            }
+            .navigationTitle("Photo Stack (\(items.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+        }
+    }
+}
+
+private struct BulkMetadataSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let mediaIds: [Int]
+    let onUpdated: () -> Void
+
+    @State private var takenAt = ""
+    @State private var locationName = ""
+    @State private var latitude = ""
+    @State private var longitude = ""
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Update Date & Location (\(mediaIds.count) items)") {
+                    TextField("Date (e.g. 2026-07-15T14:30:00)", text: $takenAt)
+                    TextField("Location Name (e.g. Marrakech)", text: $locationName)
+                    TextField("Latitude (optional)", text: $latitude)
+                        .keyboardType(.decimalPad)
+                    TextField("Longitude (optional)", text: $longitude)
+                        .keyboardType(.decimalPad)
+                }
+            }
+            .navigationTitle("Edit Date & GPS")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Apply") {
+                        Task {
+                            isSaving = true
+                            try? await APIClient.shared.bulkMetadata(
+                                ids: mediaIds,
+                                takenAt: takenAt.isEmpty ? nil : takenAt,
+                                latitude: Double(latitude),
+                                longitude: Double(longitude),
+                                locationName: locationName.isEmpty ? nil : locationName
+                            )
+                            isSaving = false
+                            onUpdated()
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(isSaving)
+                }
+            }
+        }
+    }
+}
+
 private struct CreateAlbumSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onCreated: () -> Void
@@ -1643,6 +1802,7 @@ private struct ShareCreateSheet: View {
     @State private var title = "Shared Photos"
     @State private var password = ""
     @State private var expiresHours = 72
+    @State private var isPhotoRequest = false
     @State private var generatedUrl: String? = nil
     @State private var isCreating = false
 
@@ -1653,6 +1813,7 @@ private struct ShareCreateSheet: View {
                     TextField("Title", text: $title)
                     SecureField("Optional Password", text: $password)
                     Stepper("Expires in \(expiresHours) hours", value: $expiresHours, in: 1...720, step: 12)
+                    Toggle("Guest Photo Request (Accepts Uploads)", isOn: $isPhotoRequest)
                 }
 
                 if let url = generatedUrl {
@@ -1673,7 +1834,8 @@ private struct ShareCreateSheet: View {
                                 albumId: albumId,
                                 mediaIds: albumId == nil ? mediaIds : nil,
                                 password: password.isEmpty ? nil : password,
-                                expiresHours: expiresHours
+                                expiresHours: expiresHours,
+                                isPhotoRequest: isPhotoRequest
                             ), let base = try? APIClient.shared.baseURL() {
                                 let full = "\(base)/share/\(res.token)"
                                 generatedUrl = full
@@ -1734,8 +1896,10 @@ private struct YearInReviewSheet: View {
                 } else {
                     ProgressView("Generating recap...")
                         .padding(.top, 80)
+                        .frame(maxWidth: .infinity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle(data != nil ? "\(data!.year) Year in Review" : "Year in Review")
             .navigationBarTitleDisplayMode(.inline)
@@ -1815,6 +1979,8 @@ struct PlacesMapSheet: View {
                     .mapStyle(.standard(elevation: .realistic))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Places (\(placeItems.count))")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1839,7 +2005,7 @@ struct PlacesMapSheet: View {
     }
 }
 
-// MARK: - iOS Review & Clean Sheet (Screenshots, Low-Res, Blurry, Damaged, Bad Faces, Similar pHash)
+// MARK: - iOS Review & Clean Sheet
 struct ReviewCleanSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onChanged: () -> Void
@@ -2057,6 +2223,7 @@ struct ReviewCleanSheet: View {
                 }
             }
             .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Review & Clean")
             .navigationBarTitleDisplayMode(.inline)
@@ -2205,6 +2372,7 @@ struct DuplicatesCleanerSheet: View {
                 }
             }
             .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Duplicates Cleaner")
             .navigationBarTitleDisplayMode(.inline)
@@ -2260,7 +2428,7 @@ struct DuplicatesCleanerSheet: View {
     }
 }
 
-// MARK: - Native Full-Screen Lightbox (with Favorite, Editor, Slideshow & Live Photo)
+// MARK: - Native Full-Screen Lightbox
 struct MediaLightboxView: View {
     let items: [MediaItem]
     let initialItem: MediaItem
@@ -2273,6 +2441,8 @@ struct MediaLightboxView: View {
     @State private var currentId: Int
     @State private var playingLive = false
     @State private var useHLS = false
+    @State private var panoMode = false
+    @State private var panoOffset: Double = 0.5
     @State private var slideshowOn = false
     @State private var showEditor = false
     @State private var showDeleteAlert = false
@@ -2319,6 +2489,8 @@ struct MediaLightboxView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .onChange(of: currentId) { _, _ in
                 playingLive = false
+                panoMode = false
+                panoOffset = 0.5
                 useHLS = Self.needsHLSByExtension(currentItem.filename)
             }
             .onAppear {
@@ -2355,6 +2527,20 @@ struct MediaLightboxView: View {
                                 .padding(10)
                                 .background(.ultraThinMaterial)
                                 .clipShape(Circle())
+                        }
+
+                        if currentItem.mediaType == "photo" && (currentItem.is360 == true || currentItem.isPanorama == true) {
+                            Button {
+                                panoMode.toggle()
+                            } label: {
+                                Text(currentItem.is360 == true ? "360°" : "PANO")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(panoMode ? Color.lvCyan : Color.white.opacity(0.18))
+                                    .foregroundStyle(panoMode ? .black : Color.lvCyan)
+                                    .clipShape(Capsule())
+                            }
                         }
 
                         if currentItem.mediaType == "photo" {
@@ -2564,6 +2750,10 @@ struct MediaLightboxView: View {
                 vaultToken: vaultToken
             )
             .padding(.vertical, 64)
+        } else if panoMode, isCurrent {
+            let baseFile = editedUrlOverride[item.id] ?? item.editedFileUrl ?? item.fileUrl ?? ""
+            let sep = baseFile.contains("?") ? "&" : "?"
+            PanoramicPanViewer(pathOrURL: "\(baseFile)\(sep)web=1", vaultToken: vaultToken, offset: $panoOffset)
         } else {
             let baseFile = editedUrlOverride[item.id] ?? item.editedFileUrl ?? item.fileUrl ?? ""
             let sep = baseFile.contains("?") ? "&" : "?"
@@ -2630,6 +2820,55 @@ struct MediaLightboxView: View {
     }
 }
 
+// MARK: - Interactive Panoramic Pan Viewer
+private struct PanoramicPanViewer: View {
+    let pathOrURL: String
+    var vaultToken: String? = nil
+    @Binding var offset: Double
+
+    @State private var image: UIImage? = nil
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width * 2.8, height: geo.size.height)
+                        .offset(x: -CGFloat(offset) * (geo.size.width * 1.8))
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { val in
+                                    let delta = val.translation.width / (geo.size.width * 1.8)
+                                    offset = min(1.0, max(0.0, offset - Double(delta * 0.05)))
+                                }
+                        )
+                } else {
+                    ProgressView().tint(.white)
+                }
+
+                HStack(spacing: 12) {
+                    Text("Pan 360°")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.lvCyan)
+                    Slider(value: $offset, in: 0.0...1.0)
+                        .tint(Color.lvCyan)
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+                .padding(.horizontal, 32)
+                .padding(.bottom, 80)
+            }
+        }
+        .task(id: pathOrURL) {
+            image = await APIClient.shared.loadImage(pathOrURL: pathOrURL, vaultToken: vaultToken)
+        }
+    }
+}
+
 // MARK: - Non-Destructive Photo Editor Sheet
 private struct PhotoEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -2639,12 +2878,19 @@ private struct PhotoEditorSheet: View {
     @State private var edit = PhotoEditRequest()
     @State private var isSaving = false
 
+    private let cropPresets: [(label: String, crop: [String: Double]?)] = [
+        ("Full", nil),
+        ("1:1 Square", ["x": 0.125, "y": 0.125, "w": 0.75, "h": 0.75]),
+        ("16:9 Wide", ["x": 0.0, "y": 0.22, "w": 1.0, "h": 0.56]),
+        ("Center 70%", ["x": 0.15, "y": 0.15, "w": 0.7, "h": 0.7])
+    ]
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
                 let sep = (item.fileUrl ?? "").contains("?") ? "&" : "?"
                 AuthAsyncImage(pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1", contentMode: .fit)
-                    .frame(maxHeight: 280)
+                    .frame(maxHeight: 260)
                     .rotationEffect(.degrees(Double(edit.rotate)))
                     .scaleEffect(x: edit.flipH ? -1 : 1, y: 1)
                     .brightness(edit.brightness - 1.0)
@@ -2654,6 +2900,28 @@ private struct PhotoEditorSheet: View {
                     .padding(.horizontal, 16)
 
                 Form {
+                    Section("Crop Presets") {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(cropPresets, id: \.label) { cp in
+                                    let active = (edit.crop == nil && cp.crop == nil) || (edit.crop != nil && cp.crop != nil && edit.crop == cp.crop)
+                                    Button {
+                                        edit.crop = cp.crop
+                                    } label: {
+                                        Text(cp.label)
+                                            .font(.caption.weight(.semibold))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
+                                            .background(active ? Color.lvPrimary : Color.lvCard)
+                                            .foregroundStyle(active ? .white : Color.lvText)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
                     Section("Transform") {
                         HStack {
                             Button("Rotate 90° (\(edit.rotate)°)") {
@@ -2975,5 +3243,3 @@ struct AuthenticatedVideoView: View {
         await stopActiveHLSIfNeeded()
     }
 }
-
-

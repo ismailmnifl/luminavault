@@ -19,6 +19,7 @@ struct ActivePlaybackItem: Identifiable {
 struct WatchView: View {
     let pcOnline: Bool
 
+    @AppStorage("lv_active_profile_id") private var activeProfileId: Int = 1
     @ObservedObject private var offlineManager = OfflineManager.shared
     @State private var subTab = "movies" // "movies" | "series" | "anime"
     @State private var movies: [MovieItem] = []
@@ -48,6 +49,7 @@ struct WatchView: View {
                     contentScroll
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .toolbar {
@@ -145,6 +147,9 @@ struct WatchView: View {
             .task {
                 await loadMovies()
             }
+            .onChange(of: activeProfileId) { _, _ in
+                Task { await loadMovies() }
+            }
         }
     }
 
@@ -203,21 +208,7 @@ struct WatchView: View {
     @ViewBuilder
     private var offlineModeView: some View {
         if offlineManager.items.isEmpty {
-            VStack(spacing: 12) {
-                Spacer()
-                Image(systemName: "wifi.slash")
-                    .font(.system(size: 38))
-                    .foregroundStyle(Color.lvMuted)
-                Text("PC is Offline")
-                    .font(.headline)
-                    .foregroundStyle(Color.lvText)
-                Text("Connect Tailscale to stream Movies, TV Series & Anime, or download items while online for Travel Mode.")
-                    .font(.caption)
-                    .foregroundStyle(Color.lvMuted)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-                Spacer()
-            }
+            OfflinePCView(subtitle: "Connect Tailscale to stream Movies, TV Series & Anime, or download items while online for Travel Mode.")
         } else {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -287,6 +278,7 @@ struct WatchView: View {
                 }
                 .padding(16)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -606,7 +598,7 @@ struct WatchView: View {
     private func loadMovies() async {
         guard pcOnline else { return }
         isLoading = true
-        if let res = try? await APIClient.shared.listMovies(query: query) {
+        if let res = try? await APIClient.shared.listMovies(query: query, profileId: activeProfileId) {
             movies = res.movies
             seriesList = res.series
             animeList = res.anime
@@ -1256,20 +1248,28 @@ struct WatchPlayerView: View {
     let onSwitchEpisode: (ActivePlaybackItem) -> Void
     let onDismissed: () -> Void
 
+    @AppStorage("lv_active_profile_id") private var activeProfileId: Int = 1
     @State private var player: AVPlayer? = nil
     @State private var transcode = false
-    @State private var hlsMode = "auto"
+    @State private var hlsMode = "full_transcode"
     @State private var quality = "original"
     @State private var selectedAudioTrack = 0
     @State private var toneMap = false
     @State private var tracksInfo: MovieTracksResponse? = nil
+    @State private var hasAttemptedFullTranscodeFallback = false
+
+    @State private var introStartState: Double? = nil
+    @State private var introEndState: Double? = nil
 
     @State private var isPlayingOffline = false
     @State private var activeHLSPlaylist: String? = nil
     @State private var timeObserver: Any? = nil
     @State private var statusObserver: NSKeyValueObservation? = nil
+    @State private var rateObserver: NSKeyValueObservation? = nil
+    @State private var failedObserver: NSObjectProtocol? = nil
     @State private var currentSec: Double = 0
     @State private var lastProgressSaveAt: Date = .distantPast
+    @State private var isApplyingSyncPlayUpdate = false
     @State private var errorMsg: String? = nil
 
     @State private var subtitleCues: [SubtitleCue] = []
@@ -1278,6 +1278,10 @@ struct WatchPlayerView: View {
     @State private var syncPlayRoom: SyncPlayRoom? = nil
     @State private var showJoinSyncPlay = false
     @State private var joinCodeInput = ""
+
+    private var effectiveResumeSec: Double {
+        currentSec > 5 ? currentSec : item.resumeAt
+    }
 
     private var nextEpisode: (EpisodeItem, String)? {
         guard let series = item.seriesContext, let sKey = item.seasonKey else { return nil }
@@ -1301,7 +1305,7 @@ struct WatchPlayerView: View {
     }
 
     private var showSkipIntro: Bool {
-        guard let s = item.introStart, let e = item.introEnd else { return false }
+        guard let s = introStartState, let e = introEndState else { return false }
         return currentSec >= s && currentSec < e
     }
 
@@ -1321,9 +1325,10 @@ struct WatchPlayerView: View {
                         .padding(.horizontal, 28)
                     if !isPlayingOffline {
                         HStack(spacing: 10) {
-                            Button("Retry HLS") {
+                            Button("Retry Full Transcode") {
+                                hlsMode = "full_transcode"
                                 transcode = true
-                                Task { await setupPlayer(startAt: currentSec) }
+                                Task { await setupPlayer(startAt: effectiveResumeSec) }
                             }
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
@@ -1334,7 +1339,7 @@ struct WatchPlayerView: View {
 
                             Button("Try Direct") {
                                 transcode = false
-                                Task { await setupPlayer(startAt: currentSec) }
+                                Task { await setupPlayer(startAt: effectiveResumeSec) }
                             }
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
@@ -1371,7 +1376,7 @@ struct WatchPlayerView: View {
                 .allowsHitTesting(false)
             }
 
-            if showSkipIntro, let introEnd = item.introEnd {
+            if showSkipIntro, let introEnd = introEndState {
                 VStack {
                     Spacer()
                     HStack {
@@ -1406,7 +1411,7 @@ struct WatchPlayerView: View {
                     Button {
                         Task {
                             await saveProgress()
-                            cleanupPlayer()
+                            await cleanupPlayerAsync()
                             onDismissed()
                         }
                     } label: {
@@ -1455,12 +1460,23 @@ struct WatchPlayerView: View {
                                 ForEach(["original", "1080p", "720p", "480p"], id: \.self) { q in
                                     Button {
                                         quality = q
-                                        if q != "original" { transcode = true }
-                                        Task { await setupPlayer(startAt: currentSec) }
+                                        if q != "original" {
+                                            hlsMode = "full_transcode"
+                                            transcode = true
+                                        }
+                                        Task { await setupPlayer(startAt: effectiveResumeSec) }
                                     } label: {
                                         Label(q, systemImage: quality == q ? "checkmark" : "film")
                                     }
                                 }
+                            }
+
+                            Button {
+                                hlsMode = "full_transcode"
+                                transcode = true
+                                Task { await setupPlayer(startAt: effectiveResumeSec) }
+                            } label: {
+                                Label("Compatibility Mode (Full Transcode)", systemImage: hlsMode == "full_transcode" && transcode ? "checkmark.circle.fill" : "wrench.and.screwdriver")
                             }
 
                             if let audios = tracksInfo?.audioTracks, audios.count > 1 {
@@ -1468,8 +1484,9 @@ struct WatchPlayerView: View {
                                     ForEach(audios) { tr in
                                         Button {
                                             selectedAudioTrack = tr.index
+                                            hlsMode = "full_transcode"
                                             transcode = true
-                                            Task { await setupPlayer(startAt: currentSec) }
+                                            Task { await setupPlayer(startAt: effectiveResumeSec) }
                                         } label: {
                                             Label(tr.title, systemImage: selectedAudioTrack == tr.index ? "checkmark" : "speaker.wave.2")
                                         }
@@ -1494,17 +1511,31 @@ struct WatchPlayerView: View {
 
                             Button {
                                 toneMap.toggle()
+                                hlsMode = "full_transcode"
                                 transcode = true
-                                Task { await setupPlayer(startAt: currentSec) }
+                                Task { await setupPlayer(startAt: effectiveResumeSec) }
                             } label: {
                                 Label(toneMap ? "HDR → SDR: ON" : "HDR → SDR: OFF", systemImage: "sun.max")
+                            }
+
+                            if introEndState == nil && currentSec > 10 && currentSec < 300 {
+                                Button {
+                                    let endSec = round(currentSec)
+                                    Task {
+                                        try? await APIClient.shared.setMovieIntro(movieId: item.id, introStart: 0, introEnd: endSec)
+                                        introStartState = 0
+                                        introEndState = endSec
+                                    }
+                                } label: {
+                                    Label("Mark Intro End (\(formatWatchTime(currentSec)))", systemImage: "forward.frame")
+                                }
                             }
 
                             Divider()
 
                             Button {
                                 Task {
-                                    syncPlayRoom = try? await APIClient.shared.createSyncPlay(movieId: item.id)
+                                    syncPlayRoom = try? await APIClient.shared.createSyncPlay(movieId: item.id, hostName: AppConfig.shared.deviceName)
                                 }
                             } label: {
                                 Label("Start SyncPlay Room", systemImage: "person.2.wave.2")
@@ -1536,7 +1567,10 @@ struct WatchPlayerView: View {
                     } else {
                         Button(transcode ? "HLS: ON" : "Direct") {
                             transcode.toggle()
-                            Task { await setupPlayer(startAt: currentSec) }
+                            if transcode && (hlsMode == "remux" || hlsMode == "auto") {
+                                hlsMode = "full_transcode"
+                            }
+                            Task { await setupPlayer(startAt: effectiveResumeSec) }
                         }
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 10)
@@ -1550,7 +1584,7 @@ struct WatchPlayerView: View {
                         Button {
                             Task {
                                 await saveProgress(completed: true)
-                                cleanupPlayer()
+                                await cleanupPlayerAsync()
                                 onSwitchEpisode(
                                     ActivePlaybackItem(
                                         id: nextEp.id,
@@ -1594,7 +1628,7 @@ struct WatchPlayerView: View {
                 let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !code.isEmpty else { return }
                 Task {
-                    syncPlayRoom = try? await APIClient.shared.getSyncPlay(code: code)
+                    syncPlayRoom = try? await APIClient.shared.getSyncPlay(code: code, participant: AppConfig.shared.deviceName)
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -1603,30 +1637,39 @@ struct WatchPlayerView: View {
             guard let code = syncPlayRoom?.code else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
-                if let room = try? await APIClient.shared.getSyncPlay(code: code) {
+                if let room = try? await APIClient.shared.getSyncPlay(code: code, participant: AppConfig.shared.deviceName) {
                     syncPlayRoom = room
                     if let p = player {
+                        isApplyingSyncPlayUpdate = true
                         let livePos = room.livePosition ?? room.position
                         if !transcode && abs(currentSec - livePos) > 2.5 {
                             await p.seek(to: CMTime(seconds: livePos, preferredTimescale: 1))
                         }
                         if room.playing && p.timeControlStatus == .paused { p.play() }
                         if !room.playing && p.timeControlStatus != .paused { p.pause() }
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        isApplyingSyncPlayUpdate = false
                     }
                 }
             }
         }
         .task(id: item.id) {
+            hasAttemptedFullTranscodeFallback = false
+            currentSec = item.resumeAt
+            introStartState = item.introStart
+            introEndState = item.introEnd
             isPlayingOffline = OfflineManager.shared.localVideoURL(for: item.id) != nil
             if !isPlayingOffline {
                 tracksInfo = try? await APIClient.shared.getMovieTracks(movieId: item.id)
                 if let rec = tracksInfo?.recommendedMode, rec != "direct" {
-                    hlsMode = rec
+                    hlsMode = (item.resumeAt > 5 && rec == "remux") ? "full_transcode" : rec
                     transcode = true
                 } else {
-                    transcode = ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
+                    let needsHls = ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
                         item.fileHint.lowercased().hasSuffix(".\($0)")
                     }
+                    hlsMode = "full_transcode"
+                    transcode = needsHls
                 }
             } else {
                 transcode = false
@@ -1643,12 +1686,12 @@ struct WatchPlayerView: View {
             await setupPlayer(startAt: item.resumeAt)
         }
         .onDisappear {
-            cleanupPlayer()
+            cleanupPlayerSync()
         }
     }
 
     private func setupPlayer(startAt: Double) async {
-        cleanupPlayer()
+        await cleanupPlayerAsync()
         errorMsg = nil
 
         do {
@@ -1693,13 +1736,33 @@ struct WatchPlayerView: View {
             statusObserver = playerItem.observe(\.status, options: [.new]) { pItem, _ in
                 if pItem.status == .failed {
                     Task { @MainActor in
-                        if !self.isPlayingOffline && !self.transcode {
-                            self.transcode = true
-                            await self.setupPlayer(startAt: startAt)
-                        } else {
-                            self.errorMsg = pItem.error?.localizedDescription ?? "Playback failed."
-                        }
+                        await handlePlaybackFailure(error: pItem.error, startAt: startAt)
                     }
+                }
+            }
+
+            rateObserver = avPlayer.observe(\.rate, options: [.new]) { p, _ in
+                Task { @MainActor in
+                    guard !self.isApplyingSyncPlayUpdate, let code = self.syncPlayRoom?.code else { return }
+                    let isPlaying = p.rate > 0
+                    let pos = self.currentSec
+                    _ = try? await APIClient.shared.updateSyncPlay(
+                        code: code,
+                        playing: isPlaying,
+                        position: pos,
+                        participant: AppConfig.shared.deviceName
+                    )
+                }
+            }
+
+            failedObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: playerItem,
+                queue: .main
+            ) { notif in
+                let err = notif.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+                Task { @MainActor in
+                    await handlePlaybackFailure(error: err, startAt: startAt)
                 }
             }
 
@@ -1710,20 +1773,23 @@ struct WatchPlayerView: View {
             let interval = CMTime(seconds: 0.4, preferredTimescale: 10)
             timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { time in
                 let sec = time.seconds + ((!isPlayingOffline && transcode) ? startAt : 0)
-                self.currentSec = sec
+                if sec.isFinite && sec >= 0 {
+                    self.currentSec = sec
+                }
                 let now = Date()
                 if now.timeIntervalSince(self.lastProgressSaveAt) >= 5.0 {
                     self.lastProgressSaveAt = now
                     let dur = avPlayer.currentItem?.duration.seconds ?? 0
                     let validDur = dur.isFinite ? dur : 0
                     if self.isPlayingOffline {
-                        OfflineManager.shared.updateOfflineProgress(id: item.id, progress: sec, duration: validDur)
+                        OfflineManager.shared.updateOfflineProgress(id: item.id, progress: self.currentSec, duration: validDur)
                     }
                     Task {
                         try? await APIClient.shared.saveMovieProgress(
                             movieId: item.id,
-                            progress: sec,
-                            duration: validDur
+                            progress: self.currentSec,
+                            duration: validDur,
+                            profileId: self.activeProfileId
                         )
                     }
                 }
@@ -1731,7 +1797,25 @@ struct WatchPlayerView: View {
 
             avPlayer.play()
         } catch {
-            errorMsg = error.localizedDescription
+            await handlePlaybackFailure(error: error, startAt: startAt)
+        }
+    }
+
+    private func handlePlaybackFailure(error: Error?, startAt: Double) async {
+        guard !isPlayingOffline else {
+            errorMsg = error?.localizedDescription ?? "Offline playback failed."
+            return
+        }
+        if !transcode {
+            hlsMode = "full_transcode"
+            transcode = true
+            await setupPlayer(startAt: startAt)
+        } else if hlsMode != "full_transcode" && !hasAttemptedFullTranscodeFallback {
+            hasAttemptedFullTranscodeFallback = true
+            hlsMode = "full_transcode"
+            await setupPlayer(startAt: startAt)
+        } else {
+            errorMsg = error?.localizedDescription ?? "Playback failed."
         }
     }
 
@@ -1750,13 +1834,20 @@ struct WatchPlayerView: View {
             movieId: item.id,
             progress: currentSec,
             duration: validDur,
-            completed: completed
+            completed: completed,
+            profileId: activeProfileId
         )
     }
 
-    private func cleanupPlayer() {
+    private func cleanupPlayerSync() {
         statusObserver?.invalidate()
         statusObserver = nil
+        rateObserver?.invalidate()
+        rateObserver = nil
+        if let fObs = failedObserver {
+            NotificationCenter.default.removeObserver(fObs)
+            failedObserver = nil
+        }
         if let obs = timeObserver, let p = player {
             p.removeTimeObserver(obs)
         }
@@ -1766,6 +1857,27 @@ struct WatchPlayerView: View {
         if let playlist = activeHLSPlaylist {
             activeHLSPlaylist = nil
             Task { await APIClient.shared.stopHLS(playlistUrl: playlist) }
+        }
+    }
+
+    private func cleanupPlayerAsync() async {
+        statusObserver?.invalidate()
+        statusObserver = nil
+        rateObserver?.invalidate()
+        rateObserver = nil
+        if let fObs = failedObserver {
+            NotificationCenter.default.removeObserver(fObs)
+            failedObserver = nil
+        }
+        if let obs = timeObserver, let p = player {
+            p.removeTimeObserver(obs)
+        }
+        timeObserver = nil
+        player?.pause()
+        player = nil
+        if let playlist = activeHLSPlaylist {
+            activeHLSPlaylist = nil
+            await APIClient.shared.stopHLS(playlistUrl: playlist)
         }
     }
 }

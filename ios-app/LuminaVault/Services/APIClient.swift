@@ -357,7 +357,7 @@ final class APIClient: @unchecked Sendable {
         return req
     }
 
-    // MARK: - Media Library, Albums, Memories, Places, Trips, Favorites, Archive, Trash & Duplicates
+    // MARK: - Media Library, Albums, Memories, Places, Trips, Stacks, Favorites, Archive, Trash & Duplicates
     func listSources() async throws -> SourcesResponse {
         let res: SourcesResponse = try await request("/api/sources")
         var merged: [String: Int] = [:]
@@ -421,6 +421,26 @@ final class APIClient: @unchecked Sendable {
         try await request("/api/media/similar?max_distance=\(maxDistance)", timeout: 45)
     }
 
+    func rebuildStacks() async throws {
+        try await requestVoid("/api/media/stacks/rebuild", method: "POST", body: Data("{}".utf8))
+    }
+
+    func bulkMetadata(
+        ids: [Int],
+        takenAt: String? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        locationName: String? = nil
+    ) async throws {
+        var dict: [String: Any] = ["ids": ids]
+        if let takenAt, !takenAt.isEmpty { dict["taken_at"] = takenAt }
+        if let latitude { dict["latitude"] = latitude }
+        if let longitude { dict["longitude"] = longitude }
+        if let locationName, !locationName.isEmpty { dict["location_name"] = locationName }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        try await requestVoid("/api/media/bulk-metadata", method: "POST", body: data)
+    }
+
     func cleanupCategories(category: String = "screenshots", limit: Int = 250) async throws -> CleanupCategoriesResponse {
         let enc = HeaderCoding.encode(category)
         return try await request("/api/media/cleanup-categories?category=\(enc)&limit=\(limit)", timeout: 45)
@@ -435,6 +455,7 @@ final class APIClient: @unchecked Sendable {
         sort: MediaSort = .newest,
         view: String = "library",
         mediaIds: [Int]? = nil,
+        profileId: Int? = nil,
         limit: Int = 120,
         offset: Int = 0
     ) async throws -> MediaListResponse {
@@ -455,6 +476,9 @@ final class APIClient: @unchecked Sendable {
         if let mids = mediaIds, !mids.isEmpty {
             items.append(URLQueryItem(name: "media_ids", value: mids.map(String.init).joined(separator: ",")))
         }
+        if let profId = profileId, profId > 1 {
+            items.append(URLQueryItem(name: "profile_id", value: "\(profId)"))
+        }
         if let q = query, !q.isEmpty {
             items.append(URLQueryItem(name: "q", value: q))
             items.append(URLQueryItem(name: "semantic", value: semantic ? "true" : "false"))
@@ -469,13 +493,34 @@ final class APIClient: @unchecked Sendable {
         return try await request("/api/media/\(mediaId)/edit", method: "POST", body: data)
     }
 
-    func createShare(title: String, albumId: Int? = nil, mediaIds: [Int]? = nil, password: String? = nil, expiresHours: Int = 72) async throws -> ShareCreateResponse {
-        var dict: [String: Any] = ["title": title, "expires_hours": expiresHours]
+    func createShare(
+        title: String,
+        albumId: Int? = nil,
+        mediaIds: [Int]? = nil,
+        password: String? = nil,
+        expiresHours: Int = 72,
+        isPhotoRequest: Bool = false,
+        targetFolder: String? = nil
+    ) async throws -> ShareCreateResponse {
+        var dict: [String: Any] = [
+            "title": title,
+            "expires_hours": expiresHours,
+            "is_photo_request": isPhotoRequest
+        ]
         if let albumId { dict["album_id"] = albumId }
         if let mediaIds, !mediaIds.isEmpty { dict["media_ids"] = mediaIds }
         if let password, !password.isEmpty { dict["password"] = password }
+        if let targetFolder, !targetFolder.isEmpty { dict["target_folder"] = targetFolder }
         let data = try JSONSerialization.data(withJSONObject: dict)
         return try await request("/api/shares", method: "POST", body: data)
+    }
+
+    func listShares() async throws -> SharesResponse {
+        try await request("/api/shares")
+    }
+
+    func deleteShare(id: Int) async throws {
+        try await requestVoid("/api/shares/\(id)", method: "DELETE")
     }
 
     func favoriteMedia(ids: [Int], favorite: Bool) async throws {
@@ -512,9 +557,164 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/vault/media/\(id)/hide", method: "POST")
     }
 
-    // MARK: - People
+    // MARK: - Family Profiles, Workflows & Excluded Folders
+    func listProfiles() async throws -> ProfilesResponse {
+        try await request("/api/profiles")
+    }
+
+    func createProfile(name: String, avatarColor: String = "#3B82F6") async throws -> CreateProfileResponse {
+        let dict: [String: Any] = ["name": name, "avatar_color": avatarColor]
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/profiles", method: "POST", body: data)
+    }
+
+    func deleteProfile(id: Int) async throws {
+        try await requestVoid("/api/profiles/\(id)", method: "DELETE")
+    }
+
+    func listWorkflows() async throws -> WorkflowsResponse {
+        try await request("/api/workflows")
+    }
+
+    func createWorkflow(name: String, filenameContains: String, actionType: String) async throws {
+        let dict: [String: Any] = [
+            "name": name,
+            "trigger_type": "on_index",
+            "condition": ["filename_contains": filenameContains],
+            "action": ["type": actionType]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        try await requestVoid("/api/workflows", method: "POST", body: data)
+    }
+
+    func deleteWorkflow(id: Int) async throws {
+        try await requestVoid("/api/workflows/\(id)", method: "DELETE")
+    }
+
+    func listExcludedFolders() async throws -> ExcludedFoldersResponse {
+        try await request("/api/excluded-folders")
+    }
+
+    func addExcludedFolder(path: String, label: String? = nil, createIfMissing: Bool = false) async throws {
+        var dict: [String: Any] = ["path": path, "create_if_missing": createIfMissing]
+        if let label, !label.isEmpty { dict["label"] = label }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        try await requestVoid("/api/excluded-folders", method: "POST", body: data)
+    }
+
+    func removeExcludedFolder(id: Int) async throws {
+        try await requestVoid("/api/excluded-folders/\(id)", method: "DELETE")
+    }
+
+    // MARK: - Documents
+    func listDocuments(
+        category: String = "all",
+        sourceLabel: String? = nil,
+        query: String? = nil,
+        sort: DocumentSort = .newest,
+        view: String = "library",
+        limit: Int = 200,
+        offset: Int = 0
+    ) async throws -> DocumentListResponse {
+        var comps = URLComponents()
+        var items = [
+            URLQueryItem(name: "category", value: category),
+            URLQueryItem(name: "sort", value: sort.rawValue),
+            URLQueryItem(name: "view", value: view),
+            URLQueryItem(name: "limit", value: "\(limit)"),
+            URLQueryItem(name: "offset", value: "\(offset)")
+        ]
+        if let s = sourceLabel, s != "All", !s.isEmpty {
+            items.append(URLQueryItem(name: "source_label", value: s))
+        }
+        if let q = query, !q.isEmpty {
+            items.append(URLQueryItem(name: "q", value: q))
+        }
+        comps.queryItems = items
+        let qs = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
+        return try await request("/api/documents?\(qs)")
+    }
+
+    func listDocumentSources() async throws -> SourcesResponse {
+        try await request("/api/documents/sources")
+    }
+
+    func documentsStatus() async throws -> DocumentStatusResponse {
+        try await request("/api/documents/status")
+    }
+
+    func scourDocuments() async throws {
+        try await requestVoid("/api/documents/scour", method: "POST", body: Data("{}".utf8))
+    }
+
+    func favoriteDocuments(ids: [Int], favorite: Bool) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/documents/favorite?favorite=\(favorite ? "true" : "false")", method: "POST", body: data)
+    }
+
+    func archiveDocuments(ids: [Int], archived: Bool) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/documents/archive?archived=\(archived ? "true" : "false")", method: "POST", body: data)
+    }
+
+    func trashDocuments(ids: [Int]) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/documents/trash", method: "POST", body: data)
+    }
+
+    func restoreDocuments(ids: [Int]) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/documents/restore", method: "POST", body: data)
+    }
+
+    func deleteDocuments(ids: [Int], deleteFromDisk: Bool) async throws {
+        let dict: [String: Any] = ["ids": ids, "delete_from_disk": deleteFromDisk]
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        try await requestVoid("/api/documents/delete", method: "POST", body: data)
+    }
+
+    func uploadDocument(fileURL: URL, folderName: String = "Documents") async throws {
+        let base = try baseURL()
+        guard let url = URL(string: "\(base)/api/documents/upload") else {
+            throw APIError.invalidURL
+        }
+        let fileData = try Data(contentsOf: fileURL)
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        let filename = fileURL.lastPathComponent
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"folder_name\"\r\n\r\n".data(using: .utf8)!)
+        body.append("\(folderName)\r\n".data(using: .utf8)!)
+
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"files\"; filename=\"\(filename)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(fileData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300
+        for (k, v) in authHeaders(contentType: "multipart/form-data; boundary=\(boundary)") {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.httpBody = body
+
+        let (_, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw APIError.serverError(code, "Document upload failed")
+        }
+    }
+
+    // MARK: - People & AI
     func listPeople() async throws -> PeopleResponse {
         try await request("/api/people")
+    }
+
+    func reclusterPeople() async throws {
+        try await requestVoid("/api/ai/recluster", method: "POST", body: Data("{}".utf8))
     }
 
     func renamePerson(id: Int, name: String) async throws {
@@ -545,16 +745,29 @@ final class APIClient: @unchecked Sendable {
     }
 
     // MARK: - Watch (Movies, Series, Anime, SyncPlay)
-    func listMovies(query: String = "") async throws -> MoviesResponse {
-        var path = "/api/movies"
-        if !query.isEmpty, let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
-            path += "?q=\(encoded)"
+    func listMovies(query: String = "", profileId: Int? = nil) async throws -> MoviesResponse {
+        var comps = URLComponents()
+        var items: [URLQueryItem] = []
+        if !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
         }
+        if let profId = profileId, profId > 1 {
+            items.append(URLQueryItem(name: "profile_id", value: "\(profId)"))
+        }
+        comps.queryItems = items.isEmpty ? nil : items
+        let qs = comps.percentEncodedQuery ?? ""
+        let path = qs.isEmpty ? "/api/movies" : "/api/movies?\(qs)"
         return try await request(path)
     }
 
     func getMovieTracks(movieId: Int) async throws -> MovieTracksResponse {
         try await request("/api/movies/\(movieId)/tracks")
+    }
+
+    func setMovieIntro(movieId: Int, introStart: Double, introEnd: Double) async throws {
+        let dict: [String: Any] = ["intro_start": introStart, "intro_end": introEnd]
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        try await requestVoid("/api/movies/\(movieId)/intro", method: "POST", body: data)
     }
 
     func setMovieKind(movieId: Int, kind: String) async throws {
@@ -567,9 +780,10 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/movies/exclude-folder", method: "POST", body: data)
     }
 
-    func saveMovieProgress(movieId: Int, progress: Double, duration: Double, completed: Bool? = nil) async throws {
+    func saveMovieProgress(movieId: Int, progress: Double, duration: Double, completed: Bool? = nil, profileId: Int? = nil) async throws {
         var dict: [String: Any] = ["progress": progress, "duration": duration]
         if let c = completed { dict["completed"] = c }
+        if let profId = profileId, profId > 1 { dict["profile_id"] = profId }
         let data = try JSONSerialization.data(withJSONObject: dict)
         try await requestVoid("/api/movies/\(movieId)/progress", method: "POST", body: data)
     }
@@ -674,7 +888,7 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/vault/review/\(id)", method: "POST", body: data, vaultToken: token)
     }
 
-    // MARK: - Downloads (save to iPhone Photos)
+    // MARK: - Downloads (save to iPhone Photos / open docs)
     func downloadToTemp(pathOrURL: String, vaultToken: String? = nil, fileExtension: String) async throws -> URL {
         guard let url = authenticatedURL(for: pathOrURL, vaultToken: vaultToken) else {
             throw APIError.invalidURL

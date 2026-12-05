@@ -157,6 +157,31 @@ def init_db() -> None:
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_hash TEXT,
+                filename TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                current_path TEXT UNIQUE NOT NULL,
+                drive_root TEXT NOT NULL,
+                source_folder_id INTEGER REFERENCES watched_folders(id) ON DELETE SET NULL,
+                source_label TEXT NOT NULL DEFAULT 'Documents',
+                doc_category TEXT NOT NULL DEFAULT 'other',
+                extension TEXT NOT NULL DEFAULT '',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                extracted_text TEXT,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT,
+                modified_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_docs_cat ON documents(doc_category, deleted_at);
+            CREATE INDEX IF NOT EXISTS idx_docs_source ON documents(source_label);
+            CREATE INDEX IF NOT EXISTS idx_docs_fav ON documents(is_favorite, deleted_at);
+            CREATE INDEX IF NOT EXISTS idx_docs_hash ON documents(file_hash);
+
             CREATE TABLE IF NOT EXISTS albums (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,

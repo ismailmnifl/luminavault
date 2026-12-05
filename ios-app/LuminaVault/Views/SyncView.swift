@@ -100,6 +100,7 @@ struct SyncView: View {
                 await syncManager.scanLibraryAndDiff(autoStartSync: false, forceVerifyDisk: true)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.lvBg.ignoresSafeArea())
         .task {
             await loadDashboardData()
@@ -221,33 +222,30 @@ struct SyncView: View {
     // MARK: - Scenic Hero Backup Card
     private var heroBackupCard: some View {
         ZStack(alignment: .leading) {
-            // Scenic background layer on the right side
             GeometryReader { geo in
-                ZStack(alignment: .trailing) {
+                ZStack {
                     Color.lvCard
                     if UIImage(named: "HeroWallpaper") != nil {
                         Image("HeroWallpaper")
                             .resizable()
                             .scaledToFill()
-                            .frame(width: geo.size.width * 0.74, height: geo.size.height)
-                            .opacity(0.84)
+                            .frame(width: geo.size.width, height: geo.size.height)
                             .clipped()
                     } else if let thumb = heroThumbPath {
                         AuthAsyncImage(pathOrURL: thumb)
-                            .frame(width: geo.size.width * 0.65, height: geo.size.height)
-                            .opacity(0.45)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .opacity(0.55)
                             .clipped()
                     } else {
                         LinearGradient.lvBackup
-                            .frame(width: geo.size.width * 0.6, height: geo.size.height)
-                            .opacity(0.22)
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .opacity(0.28)
                     }
                     LinearGradient(
                         stops: [
-                            .init(color: Color.lvCard, location: 0.0),
-                            .init(color: Color.lvCard.opacity(0.95), location: 0.40),
-                            .init(color: Color.lvCard.opacity(0.55), location: 0.68),
-                            .init(color: .clear, location: 1.0)
+                            .init(color: Color.lvCard.opacity(0.78), location: 0.0),
+                            .init(color: Color.lvCard.opacity(0.52), location: 0.45),
+                            .init(color: Color.lvCard.opacity(0.18), location: 1.0)
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
@@ -279,12 +277,11 @@ struct SyncView: View {
                                 : (pendingCount > 0 ? "\(pendingCount) item(s) ready to sync" : "All photos backed up")
                         )
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.lvText.opacity(0.88))
+                        .foregroundStyle(Color.lvText.opacity(0.92))
                     }
                     Spacer()
                 }
 
-                // Gradient progress bar
                 GeometryReader { barGeo in
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.lvSurface)
@@ -302,7 +299,7 @@ struct SyncView: View {
                         : syncManager.statusMessage
                 )
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(Color.lvMuted)
+                .foregroundStyle(Color.lvText.opacity(0.8))
                 .lineLimit(1)
 
                 HStack(spacing: 10) {
@@ -372,7 +369,7 @@ struct SyncView: View {
         )
     }
 
-    // MARK: - Storage Ring + Backup Protected Row
+    // MARK: - Storage Ring + Backup Details Row
     private var storageAndProtectionRow: some View {
         let drive = primaryDrive
         let pct = drive.map { min(1.0, max(0.0, $0.usedPercent / 100.0)) } ?? 0.0
@@ -434,7 +431,7 @@ struct SyncView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(syncManager.syncDirectlyToVault ? "Vault Direct" : "Backup Protected")
+                        Text(syncManager.syncDirectlyToVault ? "Vault Direct" : "Backup Details")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Color.lvText)
                             .lineLimit(1)
@@ -1006,6 +1003,7 @@ struct PendingQueueSheet: View {
                 .scrollContentBackground(.hidden)
             }
             .padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Upload Queue")
             .navigationBarTitleDisplayMode(.inline)

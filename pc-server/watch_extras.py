@@ -65,6 +65,8 @@ def probe_media_tracks(ffmpeg_bin: Optional[str], file_path: Path) -> Dict[str, 
     audio_tracks: List[Dict[str, Any]] = []
     subtitle_tracks: List[Dict[str, Any]] = []
     video_codec = ""
+    video_pix_fmt = ""
+    video_profile = ""
     ext = file_path.suffix.lower()
 
     ffprobe_bin = find_ffprobe(ffmpeg_bin)
@@ -95,6 +97,8 @@ def probe_media_tracks(ffmpeg_bin: Optional[str], file_path: Path) -> Dict[str, 
                     title = tags.get("title") or ""
                     if ctype == "video" and not video_codec:
                         video_codec = cname
+                        video_pix_fmt = (st.get("pix_fmt") or "").lower()
+                        video_profile = (st.get("profile") or "").lower()
                     elif ctype == "audio":
                         audio_tracks.append(
                             {
@@ -137,6 +141,8 @@ def probe_media_tracks(ffmpeg_bin: Optional[str], file_path: Path) -> Dict[str, 
                         m = re.search(r"Video:\s*([a-zA-Z0-9_]+)", line)
                         if m:
                             video_codec = m.group(1).lower()
+                        if "10le" in line or "10be" in line or "high 10" in line.lower():
+                            video_pix_fmt = "yuv420p10le"
                     elif "Audio:" in line:
                         m = re.search(r"Audio:\s*([a-zA-Z0-9_]+)", line)
                         cname = m.group(1).lower() if m else "audio"
@@ -164,22 +170,24 @@ def probe_media_tracks(ffmpeg_bin: Optional[str], file_path: Path) -> Dict[str, 
         except Exception:
             pass
 
-    # Smart playback recommendation
-    direct_video_codecs = {"h264", "hevc", "h265"}
-    direct_audio_codecs = {"aac", "mp3", "ac3", "eac3", "alac", "flac"}
+    # iOS AVPlayer cannot hardware-decode 10-bit H.264 (Hi10P) or non-standard pixel formats in HLS TS
+    is_10bit_or_weird = ("10" in video_pix_fmt) or ("12" in video_pix_fmt) or ("high 10" in video_profile)
+    ios_safe_video = (video_codec in {"h264", "hevc", "h265"}) and not is_10bit_or_weird
     first_audio = audio_tracks[0]["codec"] if audio_tracks else "aac"
+    ios_safe_hls_audio = first_audio in {"aac", "mp3"}
 
-    if ext in {".mp4", ".mov", ".m4v"} and (not video_codec or video_codec in direct_video_codecs):
+    if ext in {".mp4", ".mov", ".m4v"} and ios_safe_video and first_audio in {"aac", "mp3", "alac", "ac3", "eac3"}:
         recommended = "direct"
-    elif video_codec in direct_video_codecs and first_audio in direct_audio_codecs:
+    elif ios_safe_video and ios_safe_hls_audio:
         recommended = "remux"
-    elif video_codec in direct_video_codecs:
+    elif ios_safe_video:
         recommended = "audio_transcode"
     else:
         recommended = "full_transcode"
 
     return {
         "video_codec": video_codec or "unknown",
+        "pix_fmt": video_pix_fmt or "unknown",
         "audio_tracks": audio_tracks,
         "subtitle_tracks": subtitle_tracks,
         "recommended_mode": recommended,
@@ -241,6 +249,7 @@ def build_smart_hls_command(
         vf_parts.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
         if tone_map:
             vf_parts.append("eq=gamma=1.15:saturation=1.12")
+        vf_parts.append("format=yuv420p")
         cmd.extend(["-vf", ",".join(vf_parts)])
 
         avail = detect_hw_encoders(ffmpeg_bin)
@@ -265,9 +274,11 @@ def build_smart_hls_command(
         cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ac", "2"])
 
     cmd.extend([
+        "-avoid_negative_ts", "make_zero",
         "-f", "hls",
-        "-hls_time", "4",
+        "-hls_time", "3",
         "-hls_list_size", "0",
+        "-hls_flags", "independent_segments",
         "-hls_playlist_type", "event",
         "-hls_segment_filename", seg_pattern,
         str(playlist_path),

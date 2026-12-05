@@ -7,6 +7,7 @@ struct PeopleView: View {
     @ObservedObject var config = AppConfig.shared
     @State private var people: [PersonCluster] = []
     @State private var isLoading = false
+    @State private var isReclustering = false
 
     @State private var renamingPerson: PersonCluster? = nil
     @State private var newNameText = ""
@@ -35,21 +36,10 @@ struct PeopleView: View {
             VStack(spacing: 0) {
                 topHeaderBar
 
-                ScrollView {
-                    if !pcOnline {
-                        VStack(spacing: 12) {
-                            Image(systemName: "wifi.slash")
-                                .font(.system(size: 38))
-                                .foregroundStyle(Color.lvMuted)
-                            Text("PC is Offline")
-                                .font(.headline)
-                                .foregroundStyle(Color.lvText)
-                            Text("Connect Tailscale to browse People & Smart AI Folders.")
-                                .font(.caption)
-                                .foregroundStyle(Color.lvMuted)
-                        }
-                        .padding(.top, 100)
-                    } else {
+                if !pcOnline {
+                    OfflinePCView(subtitle: "Connect Tailscale to browse People & Smart AI Folders.")
+                } else {
+                    ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
                             quickActionButtons
 
@@ -200,11 +190,12 @@ struct PeopleView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 28)
                     }
-                }
-                .refreshable {
-                    await loadPeople()
+                    .refreshable {
+                        await loadPeople()
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
             .task {
@@ -283,16 +274,15 @@ struct PeopleView: View {
                     mergeMode.toggle()
                     if !mergeMode { mergeSource = nil }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.merge")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvPrimary)
-                        Text(mergeMode ? "Cancel Merge" : "Merge Faces")
+                        Text(mergeMode ? "Cancel" : "Merge")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.lvText)
-                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
                     .background(mergeMode ? Color.lvPrimary.opacity(0.16) : Color.lvCard.opacity(0.65))
@@ -301,6 +291,37 @@ struct PeopleView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                Task {
+                    isReclustering = true
+                    try? await APIClient.shared.reclusterPeople()
+                    await loadPeople()
+                    isReclustering = false
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isReclustering {
+                        ProgressView().scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvPrimary)
+                    }
+                    Text("Re-cluster")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.lvText)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .background(Color.lvCard.opacity(0.65))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .disabled(isReclustering)
 
             Menu {
                 ForEach(PeopleSort.allCases) { option in
@@ -311,7 +332,7 @@ struct PeopleView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: "line.3.horizontal.decrease")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.lvPrimary)
@@ -319,9 +340,8 @@ struct PeopleView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.lvText)
                         .lineLimit(1)
-                    Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .frame(maxWidth: .infinity)
                 .background(Color.lvCard.opacity(0.65))
@@ -493,21 +513,27 @@ struct PersonDetailView: View {
                 .background(Color.lvPrimary.opacity(0.14))
             }
 
-            ScrollView {
-                if isLoading {
+            if isLoading {
+                VStack {
+                    Spacer()
                     ProgressView()
-                        .padding(.top, 60)
-                } else if items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo")
-                            .font(.largeTitle)
-                            .foregroundStyle(Color.lvMuted)
-                        Text("No photos remaining")
-                            .font(.subheadline)
-                            .foregroundStyle(Color.lvMuted)
-                    }
-                    .padding(.top, 80)
-                } else {
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if items.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer()
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.lvMuted)
+                    Text("No photos remaining")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.lvMuted)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
                         ForEach(items) { item in
                             let checked = selectedIds.contains(item.id)
@@ -588,6 +614,7 @@ struct PersonDetailView: View {
                     .padding(.bottom, 16)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.lvBg.ignoresSafeArea())
         .navigationTitle(person.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -735,35 +762,78 @@ private struct TagPersonPhotoSheet: View {
     let onTagged: () -> Void
 
     @State private var photos: [MediaItem] = []
+    @State private var searchQuery = ""
     @State private var isLoading = true
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                if isLoading {
-                    ProgressView("Loading photos...")
-                        .padding(.top, 60)
-                } else {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                        ForEach(photos) { item in
-                            Rectangle()
-                                .fill(Color.lvSurface)
-                                .aspectRatio(1, contentMode: .fit)
-                                .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    Task {
-                                        try? await APIClient.shared.tagFace(personId: person.id, mediaId: item.id)
-                                        onTagged()
-                                        dismiss()
-                                    }
-                                }
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(Color.lvMuted)
+                    TextField("Search library to tag...", text: $searchQuery)
+                        .font(.subheadline)
+                        .submitLabel(.search)
+                        .onSubmit {
+                            Task { await searchPhotos() }
+                        }
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                            Task { await searchPhotos() }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.lvMuted)
                         }
                     }
-                    .padding(14)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.lvCard)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .padding(14)
+
+                ScrollView {
+                    if isLoading {
+                        ProgressView("Loading photos...")
+                            .padding(.top, 60)
+                            .frame(maxWidth: .infinity)
+                    } else if photos.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "photo")
+                                .font(.title)
+                                .foregroundStyle(Color.lvMuted)
+                            Text("No photos found")
+                                .font(.subheadline)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                        .padding(.top, 60)
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            ForEach(photos) { item in
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        Task {
+                                            try? await APIClient.shared.tagFace(personId: person.id, mediaId: item.id)
+                                            onTagged()
+                                            dismiss()
+                                        }
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 14)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Tag \(person.name)")
             .navigationBarTitleDisplayMode(.inline)
@@ -773,12 +843,22 @@ private struct TagPersonPhotoSheet: View {
                 }
             }
             .task {
-                if let res = try? await APIClient.shared.listMedia(mediaType: "photo", limit: 90) {
-                    photos = res.items
-                }
-                isLoading = false
+                await searchPhotos()
             }
         }
+    }
+
+    private func searchPhotos() async {
+        isLoading = true
+        let q = searchQuery.trimmingCharacters(in: .whitespaces)
+        if let res = try? await APIClient.shared.listMedia(
+            mediaType: "photo",
+            query: q.isEmpty ? nil : q,
+            limit: 120
+        ) {
+            photos = res.items
+        }
+        isLoading = false
     }
 }
 

@@ -6,6 +6,8 @@ struct VaultView: View {
     @Binding var vaultToken: String?
 
     @ObservedObject var config = AppConfig.shared
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var status = VaultStatus(
         hasPin: true,
         hasDecoyPin: false,
@@ -35,6 +37,10 @@ struct VaultView: View {
     @State private var showDecoyPin = false
     @FocusState private var searchFocused: Bool
 
+    // Inactivity Auto-Lock
+    @State private var lastActivityDate = Date()
+    private let autoLockInactivitySeconds: TimeInterval = 300 // 5 minutes
+
     private var pendingItems: [MediaItem] {
         filteredAndSorted(items.filter { $0.vaultReviewStatus == "pending" })
     }
@@ -49,7 +55,7 @@ struct VaultView: View {
                 topHeaderBar
 
                 if !pcOnline {
-                    offlineBanner
+                    OfflinePCView(subtitle: "Connect Tailscale and wake your Windows PC to unlock your Private Vault.")
                 } else if let token = vaultToken {
                     unlockedContent(token: token)
                 } else {
@@ -74,9 +80,11 @@ struct VaultView: View {
                 titleVisibility: .visible
             ) {
                 Button("Delete Permanently from PC Disk", role: .destructive) {
+                    touchActivity()
                     Task { await deleteSelected(fromDisk: true) }
                 }
                 Button("Remove from App Only (Keep on PC)") {
+                    touchActivity()
                     Task { await deleteSelected(fromDisk: false) }
                 }
                 Button("Cancel", role: .cancel) {}
@@ -97,9 +105,11 @@ struct VaultView: View {
                     initialItem: item,
                     vaultToken: vaultToken,
                     onDeleted: { deletedId in
+                        touchActivity()
                         items.removeAll { $0.id == deletedId }
                     },
                     onVaultReviewed: { mediaId, decision in
+                        touchActivity()
                         if let tok = vaultToken {
                             Task { await review(mediaId, decision: decision, token: tok) }
                         }
@@ -112,7 +122,27 @@ struct VaultView: View {
                     await unlockWithFaceID()
                 }
             }
+            .task(id: vaultToken) {
+                guard vaultToken != nil else { return }
+                touchActivity()
+                while vaultToken != nil && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 10_000_000_000) // check every 10s
+                    if let _ = vaultToken, Date().timeIntervalSince(lastActivityDate) >= autoLockInactivitySeconds {
+                        await lockNow()
+                        break
+                    }
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background && vaultToken != nil {
+                    Task { await lockNow() }
+                }
+            }
         }
+    }
+
+    private func touchActivity() {
+        lastActivityDate = Date()
     }
 
     private var topHeaderBar: some View {
@@ -136,6 +166,7 @@ struct VaultView: View {
 
             if pcOnline && vaultToken != nil {
                 Button {
+                    touchActivity()
                     withAnimation(.spring(response: 0.28)) {
                         searchOpen.toggle()
                         if searchOpen {
@@ -153,6 +184,7 @@ struct VaultView: View {
                 }
 
                 Button {
+                    touchActivity()
                     searchFocused = false
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     selectMode.toggle()
@@ -165,6 +197,7 @@ struct VaultView: View {
 
                 Menu {
                     Button {
+                        touchActivity()
                         withAnimation(.spring(response: 0.25)) {
                             gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
                         }
@@ -173,6 +206,7 @@ struct VaultView: View {
                     }
 
                     Button {
+                        touchActivity()
                         Task {
                             let next = !(status.encryptFiles == true)
                             try? await APIClient.shared.setVaultEncryption(enabled: next)
@@ -186,12 +220,14 @@ struct VaultView: View {
                     }
 
                     Button {
+                        touchActivity()
                         showDecoyPin = true
                     } label: {
                         Label(status.hasDecoyPin == true ? "Manage Decoy PIN" : "Set Decoy PIN", systemImage: "person.crop.circle.badge.questionmark")
                     }
 
                     Button {
+                        touchActivity()
                         showChangePin = true
                     } label: {
                         Label("Change Vault PIN", systemImage: "key.fill")
@@ -230,24 +266,6 @@ struct VaultView: View {
             return "Unlocked • \(items.count) items\(encLabel)"
         }
         return status.hasPin ? "Locked • \(status.privateCount) protected" : "Setup PIN"
-    }
-
-    private var offlineBanner: some View {
-        VStack(spacing: 12) {
-            Spacer()
-            Image(systemName: "wifi.slash")
-                .font(.system(size: 40))
-                .foregroundStyle(Color.lvMuted)
-            Text("PC is Offline")
-                .font(.headline)
-                .foregroundStyle(Color.lvText)
-            Text("Connect Tailscale and wake your Windows PC to unlock your Private Vault.")
-                .font(.caption)
-                .foregroundStyle(Color.lvMuted)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-            Spacer()
-        }
     }
 
     private var lockedView: some View {
@@ -475,6 +493,7 @@ struct VaultView: View {
                                             )
                                             .contentShape(Rectangle())
                                             .onTapGesture {
+                                                touchActivity()
                                                 searchFocused = false
                                                 if selectMode {
                                                     if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
@@ -485,6 +504,7 @@ struct VaultView: View {
 
                                         HStack(spacing: 6) {
                                             Button {
+                                                touchActivity()
                                                 Task { await review(item.id, decision: "confirm_private", token: token) }
                                             } label: {
                                                 Text("Keep")
@@ -497,6 +517,7 @@ struct VaultView: View {
                                             }
 
                                             Button {
+                                                touchActivity()
                                                 Task { await review(item.id, decision: "mark_safe", token: token) }
                                             } label: {
                                                 Text("Safe")
@@ -566,9 +587,11 @@ struct VaultView: View {
             }
             .scrollDismissesKeyboard(.immediately)
             .onTapGesture {
+                touchActivity()
                 if searchFocused { searchFocused = false }
             }
             .refreshable {
+                touchActivity()
                 await loadVaultItems(token: token)
             }
             .task(id: token) {
@@ -588,9 +611,13 @@ struct VaultView: View {
                         .foregroundStyle(Color.lvText)
                         .focused($searchFocused)
                         .submitLabel(.done)
-                        .onSubmit { searchFocused = false }
+                        .onSubmit {
+                            touchActivity()
+                            searchFocused = false
+                        }
                     if !searchText.isEmpty {
                         Button {
+                            touchActivity()
                             searchText = ""
                             searchFocused = false
                         } label: {
@@ -633,6 +660,7 @@ struct VaultView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    touchActivity()
                     searchFocused = false
                     showChangePin = true
                 } label: {
@@ -660,6 +688,7 @@ struct VaultView: View {
                 HStack(spacing: 8) {
                     ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
                         Button {
+                            touchActivity()
                             searchFocused = false
                             mediaFilter = val
                         } label: {
@@ -679,6 +708,7 @@ struct VaultView: View {
                     Menu {
                         ForEach(MediaSort.allCases) { option in
                             Button {
+                                touchActivity()
                                 sortOrder = option
                             } label: {
                                 Label(option.label, systemImage: sortOrder == option ? "checkmark" : option.icon)
@@ -700,6 +730,7 @@ struct VaultView: View {
                     }
 
                     Button {
+                        touchActivity()
                         withAnimation(.spring(response: 0.25)) {
                             gridColumns = gridColumns == 3 ? 4 : (gridColumns == 4 ? 2 : 3)
                         }
@@ -729,6 +760,7 @@ struct VaultView: View {
                     Spacer()
 
                     Button(selectedIds.count == items.count ? "Deselect" : "All") {
+                        touchActivity()
                         if selectedIds.count == items.count {
                             selectedIds.removeAll()
                         } else {
@@ -738,6 +770,7 @@ struct VaultView: View {
                     .font(.caption.weight(.semibold))
 
                     Button("Mark Safe") {
+                        touchActivity()
                         Task { await markSelectedSafe() }
                     }
                     .font(.caption.weight(.semibold))
@@ -746,6 +779,7 @@ struct VaultView: View {
                     .padding(.leading, 10)
 
                     Button("Delete") {
+                        touchActivity()
                         showDeleteConfirm = true
                     }
                     .font(.caption.weight(.bold))
@@ -815,6 +849,7 @@ struct VaultView: View {
             )
             .contentShape(Rectangle())
             .onTapGesture {
+                touchActivity()
                 searchFocused = false
                 if selectMode {
                     if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
@@ -889,6 +924,7 @@ struct VaultView: View {
             vaultToken = res.token
             pinInput = ""
             confirmPinInput = ""
+            touchActivity()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             pinError = error.localizedDescription
@@ -902,6 +938,7 @@ struct VaultView: View {
             vaultToken = res.token
             pinInput = ""
             pinError = nil
+            touchActivity()
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             pinError = "Incorrect PIN"
@@ -945,6 +982,7 @@ struct VaultView: View {
         isLoading = true
         if let res = try? await APIClient.shared.listVaultItems(token: token) {
             items = res.items
+            touchActivity()
         } else {
             vaultToken = nil
         }

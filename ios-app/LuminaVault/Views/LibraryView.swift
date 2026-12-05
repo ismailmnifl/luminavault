@@ -111,41 +111,48 @@ struct LibraryView: View {
         Self.buildDateSections(from: displayItems)
     }
 
+    @ViewBuilder
+    private var toastOverlay: some View {
+        if let msg = toastMessage {
+            Text(msg)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(.ultraThinMaterial)
+                .background(Color.lvPrimary.opacity(0.85))
+                .clipShape(Capsule())
+                .padding(.bottom, 14)
+        }
+    }
+
+    private var rootContent: some View {
+        VStack(spacing: 0) {
+            topHeaderBar
+
+            if !pcOnline {
+                OfflinePCView(subtitle: "Connect Tailscale and wake your Windows PC to browse your library.")
+            } else {
+                controlsHeader
+                mainContentBody
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .bottom) { toastOverlay }
+        .background(Color.lvBg.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { searchFocused = false }
+                    .fontWeight(.semibold)
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                topHeaderBar
-
-                if !pcOnline {
-                    OfflinePCView(subtitle: "Connect Tailscale and wake your Windows PC to browse your library.")
-                } else {
-                    controlsHeader
-                    mainContentBody
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .bottom) {
-                if let msg = toastMessage {
-                    Text(msg)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(.ultraThinMaterial)
-                        .background(Color.lvPrimary.opacity(0.85))
-                        .clipShape(Capsule())
-                        .padding(.bottom, 14)
-                }
-            }
-            .background(Color.lvBg.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    Spacer()
-                    Button("Done") { searchFocused = false }
-                        .fontWeight(.semibold)
-                }
-            }
+            rootContent
             .photosPicker(isPresented: $showPhotosPicker, selection: $pickedItems, maxSelectionCount: 25, matching: .any(of: [.images, .videos]))
             .onChange(of: pickedItems) { _, newItems in
                 guard !newItems.isEmpty else { return }

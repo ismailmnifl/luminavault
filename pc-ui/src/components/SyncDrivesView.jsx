@@ -6,6 +6,7 @@ import {
   FolderOpen,
   Trash2,
   RefreshCw,
+  RotateCcw,
   Cpu,
   Play,
   Pause,
@@ -170,6 +171,9 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
   const [dupLoading, setDupLoading] = useState(false);
   const [dupScanned, setDupScanned] = useState(false);
   const [dupConfirm, setDupConfirm] = useState(null);
+
+  const [verifyingDisk, setVerifyingDisk] = useState(false);
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerMode, setPickerMode] = useState("watched");
@@ -349,6 +353,45 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       onToast?.("Display preference updated", "success");
     } catch (err) {
       onToast?.(err.message, "error");
+    }
+  };
+
+  const handleVerifyBackupsOnDisk = async () => {
+    setVerifyingDisk(true);
+    try {
+      const res = await api.verifySyncDisk(null, true);
+      await loadAll();
+      onRefreshAll?.();
+      if (res.removed_media > 0 || res.removed_history > 0) {
+        onToast?.(
+          `Verified PC disk: removed ${res.removed_media.toLocaleString()} missing file(s). Open iPhone app to re-backup!`,
+          "info"
+        );
+      } else {
+        onToast?.("Verified PC disk: all backed-up files exist on disk.", "success");
+      }
+    } catch (err) {
+      onToast?.(err.message, "error");
+    } finally {
+      setVerifyingDisk(false);
+    }
+  };
+
+  const handleResetSyncState = async () => {
+    setResetConfirmOpen(false);
+    setVerifyingDisk(true);
+    try {
+      const res = await api.resetSyncState(null);
+      await loadAll();
+      onRefreshAll?.();
+      onToast?.(
+        `Sync state reset (${res.removed_media.toLocaleString()} missing record(s) cleared). Tap Scan/Sync on your iPhone to re-backup!`,
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
+    } finally {
+      setVerifyingDisk(false);
     }
   };
 
@@ -582,6 +625,38 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
           </div>
         </div>
       )}
+
+      {/* Verify Disk & Re-Backup Recovery Card */}
+      <div className="glass-card p-5 space-y-3 border-[#06B6D4]/30">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#06B6D4]/15 text-[#06B6D4] flex items-center justify-center"><ShieldCheck className="w-4 h-4" /></div>
+            <div>
+              <h3 className="text-sm font-semibold">Backup Verification &amp; Re-Sync Recovery</h3>
+              <p className="text-[11px] text-[#94A3B8]">
+                Deleted your backup folder, lost a drive, or switched PCs? Verify which files actually exist on disk and re-sync missing items from your iPhone.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleVerifyBackupsOnDisk}
+              disabled={verifyingDisk}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl lv-btn-primary text-xs font-semibold"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${verifyingDisk ? "animate-spin" : ""}`} />
+              {verifyingDisk ? "Verifying Disk..." : "Verify Backups on Disk"}
+            </button>
+            <button
+              onClick={() => setResetConfirmOpen(true)}
+              disabled={verifyingDisk}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl border border-[#F59E0B]/40 bg-[#F59E0B]/15 text-[#F59E0B] text-xs font-semibold hover:bg-[#F59E0B]/25"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Reset Sync &amp; Re-Backup All
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Library Display Preferences */}
       <div className="glass-card p-5 space-y-3">
@@ -1048,6 +1123,23 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
           </button>
         </form>
       </div>
+
+      {resetConfirmOpen &&
+        createPortal(
+          <div onClick={() => setResetConfirmOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+            <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+              <h3 className="text-sm font-bold text-[#F59E0B]">Reset Sync State &amp; Re-Verify All Backups?</h3>
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                This removes missing/deleted file records from the database and clears sync history so your iPhone re-verifies every photo &amp; video against what actually exists on your PC disk. Files already present on disk will not be deleted.
+              </p>
+              <div className="flex gap-2">
+                <button onClick={() => setResetConfirmOpen(false)} className="flex-1 py-2.5 rounded-xl border border-[#374151] text-xs font-semibold">Cancel</button>
+                <button onClick={handleResetSyncState} className="flex-1 py-2.5 rounded-xl bg-[#F59E0B] text-black text-xs font-semibold">Reset &amp; Re-Verify</button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {dupConfirm &&
         createPortal(

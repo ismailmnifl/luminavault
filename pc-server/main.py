@@ -1,4 +1,4 @@
- 
+
 import hashlib
 import io
 import json
@@ -215,6 +215,59 @@ def _touch_sync_session(
     _sync_session["session_skipped"] += skipped_inc
     _sync_session["updated_epoch"] = now
     _sync_session["last_error"] = error
+
+
+def _find_existing_backed_up_on_disk(
+    conn,
+    file_hash: Optional[str],
+    filename: str,
+    file_size: int,
+) -> bool:
+    """
+    Checks whether a file truly exists on PC disk before treating an incoming upload as a duplicate.
+    If stale DB rows exist for a deleted file, removes them so re-backup succeeds cleanly.
+    """
+    if file_hash:
+        for r in conn.execute(
+            "SELECT id, current_path, thumb_path FROM media_items WHERE file_hash = ?",
+            (file_hash,),
+        ).fetchall():
+            if r["current_path"] and os.path.exists(r["current_path"]):
+                return True
+            if r["thumb_path"]:
+                Path(r["thumb_path"]).unlink(missing_ok=True)
+            conn.execute("DELETE FROM media_items WHERE id = ?", (r["id"],))
+
+    if filename and file_size > 0:
+        for r in conn.execute(
+            "SELECT id, current_path, thumb_path FROM media_items WHERE filename = ? AND file_size = ?",
+            (filename, file_size),
+        ).fetchall():
+            if r["current_path"] and os.path.exists(r["current_path"]):
+                return True
+            if r["thumb_path"]:
+                Path(r["thumb_path"]).unlink(missing_ok=True)
+            conn.execute("DELETE FROM media_items WHERE id = ?", (r["id"],))
+
+    if file_hash:
+        for hr in conn.execute(
+            "SELECT id, target_path FROM sync_history WHERE file_hash = ?",
+            (file_hash,),
+        ).fetchall():
+            if hr["target_path"] and os.path.exists(hr["target_path"]):
+                return True
+            conn.execute("DELETE FROM sync_history WHERE id = ?", (hr["id"],))
+
+    if filename and file_size > 0:
+        for hr in conn.execute(
+            "SELECT id, target_path FROM sync_history WHERE filename = ? AND file_size = ?",
+            (filename, file_size),
+        ).fetchall():
+            if hr["target_path"] and os.path.exists(hr["target_path"]):
+                return True
+            conn.execute("DELETE FROM sync_history WHERE id = ?", (hr["id"],))
+
+    return False
 
 
 def _merge_plus_encoded_phone_folders() -> None:
@@ -647,6 +700,27 @@ class SyncCheckItem(BaseModel):
 
 class SyncCheckReq(BaseModel):
     items: List[SyncCheckItem]
+
+
+class SyncVerifyReq(BaseModel):
+    folder_name: Optional[str] = None
+    force_all: bool = True
+
+
+class SyncResetReq(BaseModel):
+    folder_name: Optional[str] = None
+
+
+class SyncMetadataItem(BaseModel):
+    filename: str
+    file_size: int = 0
+    file_hash: Optional[str] = None
+    albums: List[str] = []
+    is_favorite: bool = False
+
+
+class SyncMetadataReq(BaseModel):
+    items: List[SyncMetadataItem]
 
 
 class PhoneReportReq(BaseModel):
@@ -1314,6 +1388,25 @@ def health(x_client_device: Optional[str] = Header(None)):
 
     current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     assigned_name = _clean_label(get_setting("phone_display_name", ""), "")
+
+    # Fast check: if the phone backup folder on PC disk was deleted or emptied, reconcile immediately
+    default_drv = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
+    safe_phone_dir = "".join(c for c in current_phone if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
+    backup_dir = Path(default_drv) / "LuminaVaultBackups" / safe_phone_dir
+    if os.path.exists(default_drv):
+        folder_empty_or_missing = (not backup_dir.exists()) or (next(os.scandir(backup_dir), None) is None)
+        if folder_empty_or_missing:
+            with db_session() as conn:
+                has_stale_pub = conn.execute(
+                    "SELECT 1 FROM media_items WHERE is_private = 0 AND deleted_at IS NULL AND source_label = ? LIMIT 1",
+                    (current_phone,),
+                ).fetchone()
+                has_stale_ps = conn.execute(
+                    "SELECT 1 FROM phone_sync_state WHERE (folder_name = ? OR device_name = ?) AND COALESCE(synced_count, 0) > 0 LIMIT 1",
+                    (current_phone, current_phone),
+                ).fetchone()
+            if has_stale_pub or has_stale_ps:
+                scanner.reconcile_missing_files_on_disk(folder_name=current_phone)
 
     with db_session() as conn:
         media_count = conn.execute(
@@ -2042,7 +2135,15 @@ def rebuild_stacks_api():
 
 @app.post("/api/media/favorite")
 def favorite_media_api(req: MediaIdsReq, favorite: bool = Query(True)):
-    updated = media_extras.set_favorite_status(req.ids, favorite)
+    if not req.ids:
+        return {"updated": 0, "favorite": favorite}
+    ph_str = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(
+            f"UPDATE media_items SET is_favorite = ? WHERE id IN ({ph_str})",
+            [1 if favorite else 0] + req.ids,
+        )
+        updated = cur.rowcount
     return {"updated": updated, "favorite": favorite}
 
 
@@ -3554,6 +3655,118 @@ def save_sync_config(req: SyncConfigReq):
     return get_sync_config()
 
 
+@app.post("/api/sync/verify-disk")
+def verify_sync_disk(req: Optional[SyncVerifyReq] = None):
+    """
+    Scans indexed database records and sync history against real files on PC disk.
+    Removes ghost records if a backup folder/drive was deleted so the iPhone can re-backup everything.
+    """
+    folder = _clean_label(req.folder_name, "") if (req and req.folder_name) else None
+    force_all = req.force_all if req else True
+    res = scanner.reconcile_missing_files_on_disk(folder_name=folder, force_all=force_all)
+    _touch_sync_session(
+        stage="idle",
+        message=f"Verified PC disk: removed {res['removed_media']} missing record(s)",
+        reset_counts=True,
+    )
+    return {"verified": True, **res}
+
+
+@app.post("/api/sync/reset")
+def reset_sync_state(req: Optional[SyncResetReq] = None):
+    """
+    Clears sync history/aliases and reconciles missing files on disk so the phone
+    performs a fresh full verification and re-backs up any missing items (e.g. new PC, deleted folder, or lost drive).
+    """
+    folder = _clean_label(req.folder_name, "") if (req and req.folder_name) else None
+    res = scanner.reconcile_missing_files_on_disk(folder_name=folder, force_all=True)
+
+    with db_session() as conn:
+        if folder:
+            conn.execute(
+                "DELETE FROM sync_history WHERE device_name = ? OR target_path LIKE ?",
+                (folder, f"%\\{folder}\\%"),
+            )
+            conn.execute("DELETE FROM sync_aliases")
+            conn.execute(
+                """
+                UPDATE phone_sync_state
+                SET synced_count = ?, pending_count = CASE WHEN phone_total > ? THEN phone_total - ? ELSE 0 END,
+                    reported_at = datetime('now')
+                WHERE folder_name = ? OR device_name = ?
+                """,
+                (res["remaining_media"], res["remaining_media"], res["remaining_media"], folder, folder),
+            )
+        else:
+            conn.execute("DELETE FROM sync_history")
+            conn.execute("DELETE FROM sync_aliases")
+            conn.execute(
+                """
+                UPDATE phone_sync_state
+                SET synced_count = 0, pending_count = phone_total, reported_at = datetime('now')
+                """
+            )
+
+    _touch_sync_session(
+        stage="idle",
+        message="Sync state reset — ready for full re-check & re-backup",
+        reset_counts=True,
+    )
+    return {"reset": True, **res}
+
+
+@app.post("/api/sync/sync-metadata")
+def sync_metadata_from_phone(req: SyncMetadataReq):
+    """Applies Apple Photos albums & favorites synced from iPhone to existing PC media items."""
+    if not req.items:
+        return {"synced": 0}
+    updated = 0
+    with db_session() as conn:
+        for item in req.items:
+            row = None
+            if item.file_hash:
+                row = conn.execute(
+                    "SELECT id FROM media_items WHERE file_hash = ? AND deleted_at IS NULL LIMIT 1",
+                    (item.file_hash,),
+                ).fetchone()
+            if not row and item.filename:
+                if item.file_size > 0:
+                    row = conn.execute(
+                        "SELECT id FROM media_items WHERE lower(filename) = lower(?) AND file_size = ? AND deleted_at IS NULL LIMIT 1",
+                        (item.filename, item.file_size),
+                    ).fetchone()
+                if not row:
+                    row = conn.execute(
+                        "SELECT id FROM media_items WHERE lower(filename) = lower(?) AND deleted_at IS NULL LIMIT 1",
+                        (item.filename,),
+                    ).fetchone()
+            if not row:
+                continue
+
+            mid = row["id"]
+            if item.is_favorite:
+                conn.execute("UPDATE media_items SET is_favorite = 1 WHERE id = ?", (mid,))
+            for alb_name in item.albums:
+                clean_alb = (alb_name or "").strip()
+                if not clean_alb:
+                    continue
+                alb_row = conn.execute(
+                    "SELECT id FROM albums WHERE lower(name) = lower(?) AND is_smart = 0 LIMIT 1",
+                    (clean_alb,),
+                ).fetchone()
+                if alb_row:
+                    aid = alb_row["id"]
+                else:
+                    cur = conn.execute(
+                        "INSERT INTO albums (name, description, is_smart) VALUES (?, 'Synced from Apple Photos', 0)",
+                        (clean_alb,),
+                    )
+                    aid = cur.lastrowid
+                conn.execute("INSERT OR IGNORE INTO album_items (album_id, media_id) VALUES (?, ?)", (aid, mid))
+            updated += 1
+    return {"synced": updated}
+
+
 @app.post("/api/sync/phone-report")
 def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Header(None)):
     _phone_presence["last_seen_epoch"] = time.time()
@@ -3704,22 +3917,28 @@ def list_large_videos():
         ).fetchall()
         known_names = set()
         known_stems = set()
+        active_hashes = set()
         for r in conn.execute(
-            "SELECT filename FROM media_items WHERE source_label = ? OR is_private = 1",
+            "SELECT filename, current_path, file_hash FROM media_items WHERE (source_label = ? OR is_private = 1) AND deleted_at IS NULL",
             (current_phone,),
         ).fetchall():
-            if r["filename"]:
-                known_names.add(r["filename"].lower())
-                known_stems.add(Path(r["filename"]).stem.lower())
-        for r in conn.execute("SELECT filename FROM sync_history").fetchall():
-            if r["filename"]:
-                known_names.add(r["filename"].lower())
-                known_stems.add(Path(r["filename"]).stem.lower())
-        for r in conn.execute("SELECT filename, stem FROM sync_aliases").fetchall():
-            if r["filename"]:
-                known_names.add(r["filename"].lower())
-            if r["stem"]:
-                known_stems.add(r["stem"].lower())
+            if r["current_path"] and os.path.exists(r["current_path"]):
+                if r["file_hash"]:
+                    active_hashes.add(r["file_hash"])
+                if r["filename"]:
+                    known_names.add(r["filename"].lower())
+                    known_stems.add(Path(r["filename"]).stem.lower())
+        for r in conn.execute("SELECT filename, target_path, file_hash FROM sync_history").fetchall():
+            if (r["target_path"] and os.path.exists(r["target_path"])) or (r["file_hash"] and r["file_hash"] in active_hashes):
+                if r["filename"]:
+                    known_names.add(r["filename"].lower())
+                    known_stems.add(Path(r["filename"]).stem.lower())
+        for r in conn.execute("SELECT filename, stem, file_hash FROM sync_aliases").fetchall():
+            if r["file_hash"] in active_hashes:
+                if r["filename"]:
+                    known_names.add(r["filename"].lower())
+                if r["stem"]:
+                    known_stems.add(r["stem"].lower())
 
     items = []
     for r in rows:
@@ -3757,8 +3976,13 @@ def delete_large_video_entry(video_id: int):
 def get_synced_names(folder_name: Optional[str] = Query(None)):
     _phone_presence["last_seen_epoch"] = time.time()
     target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
+
+    # Prune any ghost records whose files were deleted from PC disk before reporting synced names
+    scanner.reconcile_missing_files_on_disk(folder_name=target_folder)
+
     names_set = set()
     stems_set = set()
+    active_hashes = set()
 
     def _add_name(fname: Optional[str], stem: Optional[str] = None):
         if fname and fname.strip():
@@ -3770,14 +3994,21 @@ def get_synced_names(folder_name: Optional[str] = Query(None)):
 
     with db_session() as conn:
         for row in conn.execute(
-            "SELECT filename FROM media_items WHERE source_label = ? OR is_private = 1",
+            "SELECT filename, current_path, file_hash FROM media_items WHERE (source_label = ? OR is_private = 1) AND deleted_at IS NULL",
             (target_folder,),
         ).fetchall():
-            _add_name(row["filename"])
-        for row in conn.execute("SELECT filename FROM sync_history").fetchall():
-            _add_name(row["filename"])
-        for row in conn.execute("SELECT filename, stem FROM sync_aliases").fetchall():
-            _add_name(row["filename"], row["stem"])
+            if row["current_path"] and os.path.exists(row["current_path"]):
+                _add_name(row["filename"])
+                if row["file_hash"]:
+                    active_hashes.add(row["file_hash"])
+
+        for row in conn.execute("SELECT filename, target_path, file_hash FROM sync_history").fetchall():
+            if (row["target_path"] and os.path.exists(row["target_path"])) or (row["file_hash"] and row["file_hash"] in active_hashes):
+                _add_name(row["filename"])
+
+        for row in conn.execute("SELECT filename, stem, file_hash FROM sync_aliases").fetchall():
+            if row["file_hash"] and row["file_hash"] in active_hashes:
+                _add_name(row["filename"], row["stem"])
 
     sorted_names = sorted(names_set)
     sorted_stems = sorted(stems_set)
@@ -3785,7 +4016,7 @@ def get_synced_names(folder_name: Optional[str] = Query(None)):
 
     _touch_sync_session(
         stage="checking",
-        message=f"Checked {len(sorted_names):,} synced items — waiting for new photos...",
+        message=f"Verified {len(sorted_names):,} on-disk synced items — checking for missing or new photos...",
     )
 
     return {
@@ -3818,8 +4049,10 @@ def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None))
 
     with db_session() as conn:
         for r in conn.execute(
-            "SELECT file_hash, filename, file_size, media_type, source_label, is_private, taken_at FROM media_items"
+            "SELECT file_hash, filename, file_size, media_type, source_label, is_private, taken_at, current_path FROM media_items WHERE deleted_at IS NULL"
         ).fetchall():
+            if not (r["current_path"] and os.path.exists(r["current_path"])):
+                continue
             if r["file_hash"]:
                 known_hashes.add(r["file_hash"])
             if r["filename"]:
@@ -3837,16 +4070,18 @@ def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None))
                     len(stem_l) >= 5 and stem_l not in generic_stems
                 ):
                     known_stems.add((stem_l, r["media_type"]))
-        for r in conn.execute("SELECT file_hash, filename, file_size FROM sync_history").fetchall():
+        for r in conn.execute("SELECT file_hash, filename, file_size, target_path FROM sync_history").fetchall():
+            on_disk = (r["target_path"] and os.path.exists(r["target_path"])) or (r["file_hash"] and r["file_hash"] in known_hashes)
+            if not on_disk:
+                continue
             if r["file_hash"]:
                 known_hashes.add(r["file_hash"])
             if r["filename"] and int(r["file_size"] or 0) > 0:
                 known_name_size.add((r["filename"].lower(), int(r["file_size"])))
         for r in conn.execute("SELECT filename, file_hash FROM sync_aliases").fetchall():
-            if r["filename"]:
-                known_aliases.add(r["filename"].lower())
-            if r["file_hash"]:
-                known_hashes.add(r["file_hash"])
+            if r["file_hash"] and r["file_hash"] in known_hashes:
+                if r["filename"]:
+                    known_aliases.add(r["filename"].lower())
 
     results = []
     for item in req.items:
@@ -4009,6 +4244,8 @@ async def stream_upload_file(
     x_folder_name: Optional[str] = Header(None),
     x_taken_at: Optional[str] = Header(None),
     x_make_private: Optional[str] = Header(None),
+    x_albums: Optional[str] = Header(None),
+    x_is_favorite: Optional[str] = Header(None),
 ):
     _phone_presence["last_seen_epoch"] = time.time()
     safe_id = "".join(c for c in _decode_header(x_upload_id) if c.isalnum() or c in "-_")
@@ -4085,15 +4322,7 @@ async def stream_upload_file(
     fhash = scanner.compute_file_hash(part_file)
 
     with db_session() as conn:
-        dup = conn.execute("SELECT id FROM media_items WHERE file_hash = ? LIMIT 1", (fhash,)).fetchone()
-        if not dup:
-            dup = conn.execute("SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1", (fhash,)).fetchone()
-        if not dup:
-            dup = conn.execute(
-                "SELECT id FROM media_items WHERE filename = ? AND file_size = ? LIMIT 1",
-                (orig_name, actual_size),
-            ).fetchone()
-        if dup:
+        if _find_existing_backed_up_on_disk(conn, fhash, orig_name, actual_size):
             conn.execute(
                 "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
                 (orig_name, Path(orig_name).stem, fhash),
@@ -4135,6 +4364,28 @@ async def stream_upload_file(
     res = _finalize_uploaded_file(
         dest_path, base_folder_dir, safe_folder, device_name, x_taken_at, background_tasks, make_private=make_private
     )
+
+    if res.get("media_id") and ((x_is_favorite or "").strip() == "1" or x_albums):
+        albums_list: List[str] = []
+        if x_albums:
+            try:
+                albums_list = json.loads(_decode_header(x_albums))
+            except Exception:
+                albums_list = []
+        sync_metadata_from_phone(
+            SyncMetadataReq(
+                items=[
+                    SyncMetadataItem(
+                        filename=dest_path.name,
+                        file_size=actual_size,
+                        file_hash=fhash,
+                        albums=albums_list if isinstance(albums_list, list) else [],
+                        is_favorite=(x_is_favorite or "").strip() == "1",
+                    )
+                ]
+            )
+        )
+
     return {
         "received": actual_size,
         "complete": True,
@@ -4218,26 +4469,7 @@ async def upload_media_universal(
 
         file_hash = _compute_bytes_hash(raw_bytes)
         with db_session() as conn:
-            dup = conn.execute(
-                "SELECT id FROM media_items WHERE file_hash = ? LIMIT 1",
-                (file_hash,),
-            ).fetchone()
-            if not dup:
-                dup = conn.execute(
-                    "SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1",
-                    (file_hash,),
-                ).fetchone()
-            if not dup:
-                dup = conn.execute(
-                    "SELECT id FROM sync_history WHERE filename = ? AND file_size = ? LIMIT 1",
-                    (orig_name, len(raw_bytes)),
-                ).fetchone()
-            if not dup:
-                dup = conn.execute(
-                    "SELECT id FROM media_items WHERE filename = ? AND file_size = ? LIMIT 1",
-                    (orig_name, len(raw_bytes)),
-                ).fetchone()
-            if dup:
+            if _find_existing_backed_up_on_disk(conn, file_hash, orig_name, len(raw_bytes)):
                 conn.execute(
                     "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
                     (orig_name, Path(orig_name).stem, file_hash),
@@ -4402,14 +4634,7 @@ def complete_chunk_upload(
     fhash = scanner.compute_file_hash(dest_path)
     clean_dev = _clean_device_name(device_name) or safe_folder
     with db_session() as conn:
-        dup = conn.execute(
-            "SELECT id FROM media_items WHERE file_hash = ? LIMIT 1", (fhash,)
-        ).fetchone()
-        if not dup:
-            dup = conn.execute(
-                "SELECT id FROM sync_history WHERE file_hash = ? LIMIT 1", (fhash,)
-            ).fetchone()
-        if dup:
+        if _find_existing_backed_up_on_disk(conn, fhash, meta["filename"], dest_path.stat().st_size):
             conn.execute(
                 "INSERT OR IGNORE INTO sync_aliases (filename, stem, file_hash) VALUES (?, ?, ?)",
                 (meta["filename"], Path(meta["filename"]).stem, fhash),
@@ -4480,4 +4705,3 @@ if (STATIC_DIR / "index.html").exists():
             return FileResponse(str(candidate))
         return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 
- 

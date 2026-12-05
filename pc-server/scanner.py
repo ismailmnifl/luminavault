@@ -179,6 +179,160 @@ def _load_known_paths() -> Tuple[Set[str], Set[str]]:
     return known_media, known_movies
 
 
+def reconcile_missing_files_on_disk(
+    folder_name: Optional[str] = None,
+    force_all: bool = False,
+) -> Dict[str, Any]:
+    """
+    Verifies whether indexed media and sync history entries actually exist on PC disk.
+    Removes ghost records when a backup folder or file has been deleted (or drive lost with force_all=True),
+    and updates phone_sync_state so sync percentages reflect real files on disk.
+    """
+    removed_media = 0
+    removed_history = 0
+    affected_sources: Set[str] = set()
+    if folder_name:
+        affected_sources.add(folder_name)
+
+    with db_session() as conn:
+        if folder_name:
+            rows = conn.execute(
+                """
+                SELECT id, filename, file_size, file_hash, current_path, drive_root,
+                       thumb_path, source_label, is_live_companion
+                FROM media_items
+                WHERE source_label = ?
+                """,
+                (folder_name,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, filename, file_size, file_hash, current_path, drive_root,
+                       thumb_path, source_label, is_live_companion
+                FROM media_items
+                """
+            ).fetchall()
+
+        drive_exists_cache: Dict[str, bool] = {}
+
+        def _drive_ready(drv: Optional[str]) -> bool:
+            if force_all:
+                return True
+            key = drv or ""
+            if not key:
+                return True
+            if key not in drive_exists_cache:
+                drive_exists_cache[key] = os.path.exists(key)
+            return drive_exists_cache[key]
+
+        missing_ids: List[int] = []
+        for r in rows:
+            cur_path = r["current_path"] or ""
+            if cur_path and os.path.exists(cur_path):
+                continue
+            if not _drive_ready(r["drive_root"]):
+                continue
+
+            missing_ids.append(r["id"])
+            if r["source_label"]:
+                affected_sources.add(r["source_label"])
+            if r["thumb_path"]:
+                Path(r["thumb_path"]).unlink(missing_ok=True)
+
+        chunk_size = 400
+        for i in range(0, len(missing_ids), chunk_size):
+            batch = missing_ids[i : i + chunk_size]
+            ph = ",".join("?" * len(batch))
+            for fr in conn.execute(
+                f"SELECT crop_path FROM faces WHERE media_id IN ({ph})",
+                batch,
+            ).fetchall():
+                if fr["crop_path"]:
+                    Path(fr["crop_path"]).unlink(missing_ok=True)
+            conn.execute(f"DELETE FROM media_items WHERE id IN ({ph})", batch)
+            removed_media += len(batch)
+
+        if missing_ids:
+            conn.execute(
+                "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)"
+            )
+
+        active_hashes = {
+            r["file_hash"]
+            for r in conn.execute("SELECT file_hash FROM media_items WHERE file_hash IS NOT NULL").fetchall()
+            if r["file_hash"]
+        }
+
+        # Prune sync_history rows whose target_path no longer exists on disk (and aren't active in Private Vault)
+        hist_rows = conn.execute("SELECT id, file_hash, target_path FROM sync_history").fetchall()
+        missing_hist_ids: List[int] = []
+        for hr in hist_rows:
+            tpath = hr["target_path"] or ""
+            if tpath and os.path.exists(tpath):
+                continue
+            fhash = hr["file_hash"]
+            if fhash and fhash in active_hashes:
+                continue
+            drv = _get_drive_root(Path(tpath)) if tpath else ""
+            if not _drive_ready(drv):
+                continue
+            missing_hist_ids.append(hr["id"])
+
+        for i in range(0, len(missing_hist_ids), chunk_size):
+            batch = missing_hist_ids[i : i + chunk_size]
+            ph = ",".join("?" * len(batch))
+            conn.execute(f"DELETE FROM sync_history WHERE id IN ({ph})", batch)
+            removed_history += len(batch)
+
+        # Clean orphaned sync_aliases whose hash is no longer on disk
+        conn.execute(
+            """
+            DELETE FROM sync_aliases
+            WHERE file_hash NOT IN (SELECT file_hash FROM media_items WHERE file_hash IS NOT NULL)
+              AND file_hash NOT IN (SELECT file_hash FROM sync_history WHERE file_hash IS NOT NULL)
+            """
+        )
+
+        # Recalculate phone_sync_state counts for affected folders (or all if global check)
+        if not folder_name:
+            for ps in conn.execute("SELECT folder_name FROM phone_sync_state").fetchall():
+                if ps["folder_name"]:
+                    affected_sources.add(ps["folder_name"])
+
+        for src_label in affected_sources:
+            remaining_in_db = conn.execute(
+                "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND source_label = ?",
+                (src_label,),
+            ).fetchone()[0]
+            ps_rows = conn.execute(
+                "SELECT device_name, phone_total FROM phone_sync_state WHERE folder_name = ? OR device_name = ?",
+                (src_label, src_label),
+            ).fetchall()
+            for ps in ps_rows:
+                p_total = int(ps["phone_total"] or 0)
+                new_synced = min(p_total, remaining_in_db) if p_total > 0 else remaining_in_db
+                new_pending = max(0, p_total - new_synced) if p_total > 0 else 0
+                conn.execute(
+                    """
+                    UPDATE phone_sync_state
+                    SET synced_count = ?, pending_count = ?, reported_at = datetime('now')
+                    WHERE device_name = ?
+                    """,
+                    (new_synced, new_pending, ps["device_name"]),
+                )
+
+        remaining_total = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL"
+        ).fetchone()[0]
+
+    return {
+        "removed_media": removed_media,
+        "removed_history": removed_history,
+        "remaining_media": remaining_total,
+    }
+
+
 def _dms_to_decimal(dms: Any, ref: Optional[str]) -> Optional[float]:
     try:
         vals = [float(x) for x in dms]
@@ -940,14 +1094,22 @@ def index_single_media_file(
         return None
 
     resolved_str = str(file_path.resolve())
-    if not skip_db_check:
-        with db_session() as conn:
-            existing = conn.execute(
-                "SELECT id FROM media_items WHERE current_path = ? OR original_path = ?",
-                (resolved_str, resolved_str),
-            ).fetchone()
-            if existing:
-                return None
+    with db_session() as conn:
+        existing_rows = conn.execute(
+            "SELECT id, current_path, original_path, thumb_path FROM media_items WHERE current_path = ? OR original_path = ?",
+            (resolved_str, resolved_str),
+        ).fetchall()
+        for ex in existing_rows:
+            if ex["current_path"] and os.path.exists(ex["current_path"]):
+                # If the file already exists at this exact path and wasn't newly replaced, skip re-indexing
+                if not skip_db_check and ex["current_path"].lower() == resolved_str.lower():
+                    return None
+                if skip_db_check:
+                    return None
+            else:
+                if ex["thumb_path"]:
+                    Path(ex["thumb_path"]).unlink(missing_ok=True)
+                conn.execute("DELETE FROM media_items WHERE id = ?", (ex["id"],))
 
     file_size = file_path.stat().st_size
     if file_size == 0:
@@ -1158,6 +1320,13 @@ def scan_watched_folder(folder_id: int) -> Dict[str, int]:
             }
         )
         try:
+            folder_label = None
+            with db_session() as conn:
+                row = conn.execute("SELECT label FROM watched_folders WHERE id = ?", (folder_id,)).fetchone()
+                if row:
+                    folder_label = row["label"]
+            reconcile_missing_files_on_disk(folder_name=folder_label)
+
             known_media, known_movies = _load_known_paths()
             excluded_prefixes = _get_excluded_prefixes()
             res = _scan_folder_internal(folder_id, known_media, known_movies, excluded_prefixes)
@@ -1198,6 +1367,7 @@ def scan_all_watched_folders() -> Dict[str, Any]:
             }
         )
         try:
+            reconcile_missing_files_on_disk()
             known_media, known_movies = _load_known_paths()
             excluded_prefixes = _get_excluded_prefixes()
             with db_session() as conn:

@@ -1,5 +1,6 @@
 import SwiftUI
 import Photos
+import UIKit
 
 struct SyncView: View {
     @ObservedObject var config = AppConfig.shared
@@ -29,13 +30,17 @@ struct SyncView: View {
     }
 
     private var syncedCount: Int {
-        if syncManager.totalOnPhone > 0 { return syncManager.alreadySyncedCount }
+        if syncManager.hasCompletedDiffThisSession {
+            return syncManager.alreadySyncedCount
+        }
         return health?.phoneSync?.totalBackedUp ?? health?.counts?.currentPhone ?? 0
     }
 
     private var pendingCount: Int {
-        if syncManager.totalOnPhone > 0 { return syncManager.pendingAssets.count }
-        return health?.phoneSync?.remaining ?? 0
+        if syncManager.hasCompletedDiffThisSession {
+            return syncManager.pendingAssets.count
+        }
+        return health?.phoneSync?.remaining ?? max(0, totalCount - syncedCount)
     }
 
     private var progressFraction: Double {
@@ -92,7 +97,7 @@ struct SyncView: View {
             .refreshable {
                 onRefreshHealth()
                 await loadDashboardData()
-                await syncManager.refreshPhoneStatsOnly()
+                await syncManager.scanLibraryAndDiff(autoStartSync: false, forceVerifyDisk: true)
             }
         }
         .background(Color.lvBg.ignoresSafeArea())
@@ -113,7 +118,7 @@ struct SyncView: View {
             StatsView(pcOnline: pcOnline)
         }
         .sheet(isPresented: $showDestinationSheet) {
-            BackupDestinationSheet(drives: drives)
+            BackupDestinationSheet(drives: drives, onRefreshHealth: onRefreshHealth)
         }
         .fullScreenCover(item: $memoriesLightboxItem) { item in
             MediaLightboxView(items: memories, initialItem: item) { deletedId in
@@ -220,7 +225,14 @@ struct SyncView: View {
             GeometryReader { geo in
                 ZStack(alignment: .trailing) {
                     Color.lvCard
-                    if let thumb = heroThumbPath {
+                    if UIImage(named: "HeroWallpaper") != nil {
+                        Image("HeroWallpaper")
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: geo.size.width * 0.74, height: geo.size.height)
+                            .opacity(0.84)
+                            .clipped()
+                    } else if let thumb = heroThumbPath {
                         AuthAsyncImage(pathOrURL: thumb)
                             .frame(width: geo.size.width * 0.65, height: geo.size.height)
                             .opacity(0.45)
@@ -231,7 +243,12 @@ struct SyncView: View {
                             .opacity(0.22)
                     }
                     LinearGradient(
-                        colors: [Color.lvCard, Color.lvCard.opacity(0.94), Color.lvCard.opacity(0.45), .clear],
+                        stops: [
+                            .init(color: Color.lvCard, location: 0.0),
+                            .init(color: Color.lvCard.opacity(0.95), location: 0.40),
+                            .init(color: Color.lvCard.opacity(0.55), location: 0.68),
+                            .init(color: .clear, location: 1.0)
+                        ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
@@ -255,12 +272,14 @@ struct SyncView: View {
                             .font(.system(size: 30, weight: .bold).monospacedDigit())
                             .foregroundStyle(Color.lvText)
                         Text(
-                            syncManager.isSyncing
+                            syncManager.isScanningLibrary
+                                ? "Checking PC backups..."
+                                : syncManager.isSyncing
                                 ? "Backing up your photos..."
                                 : (pendingCount > 0 ? "\(pendingCount) item(s) ready to sync" : "All photos backed up")
                         )
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.lvText.opacity(0.85))
+                        .foregroundStyle(Color.lvText.opacity(0.88))
                     }
                     Spacer()
                 }
@@ -292,14 +311,28 @@ struct SyncView: View {
                         if syncManager.isSyncing {
                             syncManager.stopSync()
                         } else if syncManager.pendingAssets.isEmpty {
-                            Task { await syncManager.scanLibraryAndDiff(autoStartSync: true) }
+                            Task {
+                                await syncManager.scanLibraryAndDiff(autoStartSync: true, forceVerifyDisk: true)
+                            }
                         } else {
                             syncManager.startSync()
                         }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: syncManager.isSyncing ? "pause.fill" : "arrow.triangle.2.circlepath")
-                            Text(syncManager.isSyncing ? "Pause" : (pendingCount > 0 ? "Sync Now" : "Scan"))
+                            if syncManager.isScanningLibrary {
+                                ProgressView()
+                                    .scaleEffect(0.7)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: syncManager.isSyncing ? "pause.fill" : "arrow.triangle.2.circlepath")
+                            }
+                            Text(
+                                syncManager.isScanningLibrary
+                                    ? "Checking..."
+                                    : syncManager.isSyncing
+                                    ? "Pause"
+                                    : (pendingCount > 0 ? "Sync Now" : "Scan")
+                            )
                         }
                         .font(.caption.weight(.bold))
                         .padding(.horizontal, 16)
@@ -725,6 +758,9 @@ private struct BackupDestinationSheet: View {
     @ObservedObject var config = AppConfig.shared
     @ObservedObject var syncManager = PhotoSyncManager.shared
     let drives: [DriveInfo]
+    let onRefreshHealth: () -> Void
+
+    @State private var showResetConfirm = false
 
     private var folderValidationError: String? {
         let trimmed = config.targetFolder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -786,6 +822,25 @@ private struct BackupDestinationSheet: View {
                     }
                     .tint(Color.lvAmber)
                 }
+
+                Section("Verify & Recovery") {
+                    Button {
+                        dismiss()
+                        Task {
+                            await syncManager.verifyPCBackupsAndResync(autoStartSync: true)
+                            onRefreshHealth()
+                        }
+                    } label: {
+                        Label("Verify PC Backups on Disk & Re-Sync", systemImage: "checkmark.shield.fill")
+                            .foregroundStyle(Color.lvPrimary)
+                    }
+
+                    Button(role: .destructive) {
+                        showResetConfirm = true
+                    } label: {
+                        Label("Reset Sync & Re-Backup Everything", systemImage: "arrow.counterclockwise.circle.fill")
+                    }
+                }
             }
             .navigationTitle("Backup Details")
             .navigationBarTitleDisplayMode(.inline)
@@ -803,6 +858,20 @@ private struct BackupDestinationSheet: View {
                     }
                     .fontWeight(.bold)
                 }
+            }
+            .confirmationDialog(
+                "Reset sync history and verify every photo & video against your PC disk?",
+                isPresented: $showResetConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Verify Disk & Re-Backup Missing Files", role: .destructive) {
+                    dismiss()
+                    Task {
+                        await syncManager.resetPCAndForceFullRebackup(autoStartSync: true)
+                        onRefreshHealth()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
             }
         }
     }

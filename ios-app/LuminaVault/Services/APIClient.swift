@@ -22,6 +22,21 @@ enum APIError: LocalizedError {
     }
 }
 
+struct SyncDiskReconcileResponse: Codable {
+    let verified: Bool?
+    let reset: Bool?
+    let removedMedia: Int
+    let removedHistory: Int
+    let remainingMedia: Int
+
+    enum CodingKeys: String, CodingKey {
+        case verified, reset
+        case removedMedia = "removed_media"
+        case removedHistory = "removed_history"
+        case remainingMedia = "remaining_media"
+    }
+}
+
 /// HTTP headers can only carry plain ASCII. Names like "Ali’s iPhone" or files
 /// with accents are percent-encoded here and decoded again by the PC server.
 enum HeaderCoding {
@@ -220,6 +235,20 @@ final class APIClient: @unchecked Sendable {
     }
 
     // MARK: - Sync endpoints
+    func verifySyncDisk(folderName: String? = nil, forceAll: Bool = true) async throws -> SyncDiskReconcileResponse {
+        var dict: [String: Any] = ["force_all": forceAll]
+        if let f = folderName, !f.isEmpty { dict["folder_name"] = f }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/sync/verify-disk", method: "POST", body: data, timeout: 45)
+    }
+
+    func resetSyncState(folderName: String? = nil) async throws -> SyncDiskReconcileResponse {
+        var dict: [String: Any] = [:]
+        if let f = folderName, !f.isEmpty { dict["folder_name"] = f }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/sync/reset", method: "POST", body: data, timeout: 45)
+    }
+
     func reportPhone(
         total: Int,
         synced: Int?,

@@ -242,6 +242,7 @@ export default function PhotosView({
   const [hasMore, setHasMore] = useState(true);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [verifyingDisk, setVerifyingDisk] = useState(false);
   const [uploadingBrowser, setUploadingBrowser] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(null);
   const [playingLive, setPlayingLive] = useState(false);
@@ -829,6 +830,27 @@ export default function PhotosView({
     }
   };
 
+  const handleVerifyAndRefresh = async () => {
+    setVerifyingDisk(true);
+    try {
+      const res = await api.verifySyncDisk(currentPhoneOnly ? currentPhoneFolder : null, true);
+      if (res.removed_media > 0) {
+        onToast?.(
+          `Verified PC disk: removed ${res.removed_media.toLocaleString()} missing record(s). Ready to re-backup from iPhone!`,
+          "info"
+        );
+      } else {
+        onToast?.("Verified PC disk: all backed-up files exist.", "success");
+      }
+      onMediaChanged?.();
+      onScanTrigger?.();
+    } catch (err) {
+      onToast?.(err.message, "error");
+    } finally {
+      setVerifyingDisk(false);
+    }
+  };
+
   const handleToolbarDownload = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) {
@@ -1267,7 +1289,6 @@ export default function PhotosView({
           </div>
         )}
 
-        {/* Subtle corner hover actions (no dark overlay covering the photo!) */}
         {!selectMode && (
           <div className="absolute bottom-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
             <button
@@ -1297,23 +1318,22 @@ export default function PhotosView({
 
   return (
     <div className="space-y-5 relative">
-      {/* Wide Hero Backup Banner (matches Desktop Mockup) */}
+      {/* Wide Hero Backup Banner with Scenic Mountain/Lake Wallpaper */}
       {!searchQuery && (libraryView === "library" || currentPhoneOnly) && (
         <div className="relative overflow-hidden rounded-[20px] border border-slate-200 dark:border-[#374151] bg-white dark:bg-[#1E293B] shadow-sm">
-          {/* Right-side scenic landscape layer */}
-          {heroLandscapeThumb ? (
-            <img
-              src={heroLandscapeThumb}
-              alt=""
-              className="absolute right-0 inset-y-0 w-3/5 object-cover opacity-35 dark:opacity-30 pointer-events-none"
-            />
-          ) : (
-            <div
-              className="absolute right-0 inset-y-0 w-3/5 opacity-25 pointer-events-none"
-              style={{ background: "var(--gradient-backup)" }}
-            />
-          )}
-          <div className="absolute inset-0 bg-gradient-to-r from-white via-white/95 to-transparent dark:from-[#1E293B] dark:via-[#1E293B]/92 dark:to-transparent pointer-events-none" />
+          <img
+            src="/hero-wallpaper.jpg"
+            alt=""
+            onError={(e) => {
+              if (heroLandscapeThumb && !e.currentTarget.src.endsWith(heroLandscapeThumb)) {
+                e.currentTarget.src = heroLandscapeThumb;
+              } else {
+                e.currentTarget.style.display = "none";
+              }
+            }}
+            className="absolute right-0 inset-y-0 w-3/4 sm:w-2/3 h-full object-cover object-center opacity-85 dark:opacity-75 pointer-events-none"
+          />
+          <div className="absolute inset-0 bg-gradient-to-r from-white via-white/95 via-45% to-transparent dark:from-[#1E293B] dark:via-[#1E293B]/92 dark:via-45% dark:to-transparent pointer-events-none" />
 
           <div className="relative z-10 px-6 py-5 flex flex-wrap items-center justify-between gap-5">
             <div className="flex items-center gap-5 min-w-[260px] flex-1">
@@ -1328,7 +1348,7 @@ export default function PhotosView({
                     ? `${phoneRemaining.toLocaleString()} item(s) waiting to back up`
                     : "Your memories are safely backed up"}
                 </h2>
-                <p className="text-xs text-[#94A3B8]">
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
                   {phoneReportedTotal
                     ? `${totalBackedUp.toLocaleString()} of ${phoneReportedTotal.toLocaleString()} items • ${
                         phoneRemaining === 0 ? "100% Protected" : `${phoneRemaining.toLocaleString()} remaining`
@@ -1349,17 +1369,25 @@ export default function PhotosView({
 
             <div className="flex items-center gap-2.5">
               {currentPhoneOnly && (
-                <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#10B981]/15 text-[#10B981] text-xs font-semibold">
+                <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#10B981]/20 backdrop-blur-md text-[#10B981] text-xs font-semibold">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   {health?.phone?.live ? "Connected" : "Standby"}
                 </span>
               )}
               <button
-                onClick={() => onScanTrigger?.()}
-                className="px-4 py-2 rounded-xl bg-white/90 dark:bg-[#0F172A]/90 border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center gap-1.5 shadow-sm"
+                onClick={handleVerifyAndRefresh}
+                disabled={verifyingDisk}
+                title="Verify backed-up files on PC disk & refresh"
+                className="px-4 py-2 rounded-xl bg-white/90 dark:bg-[#0F172A]/90 backdrop-blur-md border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center gap-1.5 shadow-sm"
               >
-                {syncActive ? <Pause className="w-3.5 h-3.5 text-[#3B82F6]" /> : <Sparkles className="w-3.5 h-3.5 text-[#3B82F6]" />}
-                {syncActive ? "Syncing" : "Refresh"}
+                {verifyingDisk ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" />
+                ) : syncActive ? (
+                  <Pause className="w-3.5 h-3.5 text-[#3B82F6]" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5 text-[#3B82F6]" />
+                )}
+                {verifyingDisk ? "Verifying..." : syncActive ? "Syncing" : "Refresh"}
               </button>
             </div>
           </div>
@@ -1597,7 +1625,6 @@ export default function PhotosView({
             </button>
           )}
 
-          {/* Photo/Video Filter Pill */}
           <div className="hidden sm:flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] rounded-xl p-0.5 text-[11px]">
             {[
               { id: "all", label: "All" },
@@ -1616,7 +1643,6 @@ export default function PhotosView({
             ))}
           </div>
 
-          {/* Grid / List Toggle */}
           <div className="flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] rounded-xl p-0.5">
             <button
               onClick={() => setViewMode("grid")}
@@ -1634,7 +1660,6 @@ export default function PhotosView({
             </button>
           </div>
 
-          {/* Sort Dropdown */}
           <div className="relative flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] rounded-xl px-3 py-1.5 text-xs">
             <select
               value={sortOrder}
@@ -1785,7 +1810,7 @@ export default function PhotosView({
         </div>
       )}
 
-      {/* Trips Overview (Clickable to open trip photos!) */}
+      {/* Trips Overview */}
       {libraryView === "trips" && !activeTripIds && (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
@@ -2947,4 +2972,3 @@ export default function PhotosView({
     </div>
   );
 }
-

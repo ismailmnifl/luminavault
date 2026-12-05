@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var showSpaceCleanup = false
     @State private var showStats = false
     @State private var showBackupAlbums = false
+    @State private var showResetSyncConfirm = false
 
     var body: some View {
         NavigationStack {
@@ -163,6 +164,52 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    Button {
+                        dismiss()
+                        Task {
+                            await syncManager.verifyPCBackupsAndResync(autoStartSync: true)
+                            onSaved()
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.lvPrimary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Verify PC Backups & Re-Sync")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("Checks if files still exist on PC disk and uploads anything missing")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                    }
+                    .disabled(!config.isConfigured || syncManager.isScanningLibrary)
+
+                    Button(role: .destructive) {
+                        showResetSyncConfirm = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.counterclockwise.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.lvRose)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Reset Sync & Re-Backup Everything")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvRose)
+                                Text("Use if you deleted your PC folder, lost a drive, or switched PCs")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                    }
+                    .disabled(!config.isConfigured || syncManager.isScanningLibrary)
+                } header: {
+                    Text("Backup Recovery")
+                }
+
                 if config.vaultPin != nil {
                     Section("Private Vault Security") {
                         Button("Clear Saved Face ID PIN", role: .destructive) {
@@ -181,6 +228,20 @@ struct SettingsView: View {
                     }
                     .fontWeight(.bold)
                 }
+            }
+            .confirmationDialog(
+                "Reset PC sync state and re-verify your entire library?",
+                isPresented: $showResetSyncConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Verify Disk & Re-Backup Missing Files", role: .destructive) {
+                    dismiss()
+                    Task {
+                        await syncManager.resetPCAndForceFullRebackup(autoStartSync: true)
+                        onSaved()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
             }
             .sheet(isPresented: $showSpaceCleanup) {
                 SpaceCleanupSheet()

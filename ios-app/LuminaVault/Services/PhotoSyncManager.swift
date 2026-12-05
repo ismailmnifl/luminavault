@@ -32,6 +32,7 @@ final class PhotoSyncManager: ObservableObject {
     @Published var authStatus: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     @Published var isScanningLibrary = false
     @Published var isSyncing = false
+    @Published var hasCompletedDiffThisSession = false
     @Published var totalOnPhone = 0
     @Published var alreadySyncedCount = 0
     @Published var pendingAssets: [PendingSyncAsset] = []
@@ -97,7 +98,6 @@ final class PhotoSyncManager: ObservableObject {
     }
 
     private var syncTask: Task<Void, Never>? = nil
-    private var hasCompletedDiffThisSession = false
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.luminavault.netmonitor")
     private let thumbManager = PHCachingImageManager()
@@ -198,6 +198,21 @@ final class PhotoSyncManager: ObservableObject {
         if let task = syncTask {
             await task.value
         }
+    }
+
+    func verifyPCBackupsAndResync(autoStartSync: Bool = true) async {
+        await scanLibraryAndDiff(autoStartSync: autoStartSync, forceVerifyDisk: true, bypassNameCache: true)
+    }
+
+    func resetPCAndForceFullRebackup(autoStartSync: Bool = true) async {
+        guard AppConfig.shared.isConfigured else {
+            statusMessage = "Pair with your Windows PC first."
+            return
+        }
+        if isSyncing { stopSync() }
+        statusMessage = "Resetting PC sync records..."
+        _ = try? await APIClient.shared.resetSyncState(folderName: AppConfig.shared.targetFolder)
+        await scanLibraryAndDiff(autoStartSync: autoStartSync, forceVerifyDisk: false, bypassNameCache: true)
     }
 
     func prioritizeAsset(id: String) {
@@ -636,7 +651,11 @@ final class PhotoSyncManager: ObservableObject {
         }
     }
 
-    func scanLibraryAndDiff(autoStartSync: Bool = false) async {
+    func scanLibraryAndDiff(
+        autoStartSync: Bool = false,
+        forceVerifyDisk: Bool = false,
+        bypassNameCache: Bool = false
+    ) async {
         guard !isScanningLibrary && !isSyncing else { return }
 
         if authStatus != .authorized && authStatus != .limited {
@@ -654,11 +673,20 @@ final class PhotoSyncManager: ObservableObject {
 
         isScanningLibrary = true
         lastError = nil
-        statusMessage = "Scanning iPhone Photo Library..."
+        statusMessage = forceVerifyDisk
+            ? "Verifying files on PC disk..."
+            : "Scanning iPhone Photo Library..."
         refreshDeviceDiskSpace()
         loadUserAlbums()
 
         do {
+            if forceVerifyDisk {
+                _ = try? await APIClient.shared.verifySyncDisk(
+                    folderName: AppConfig.shared.targetFolder,
+                    forceAll: true
+                )
+            }
+
             let selectedAlbums = AppConfig.shared.selectedBackupAlbumIds
             let skipShots = AppConfig.shared.skipScreenshotsOnBackup
             let allAssets = await fetchAllPhotoAndVideoAssets(
@@ -667,22 +695,26 @@ final class PhotoSyncManager: ObservableObject {
             )
             applyAssetMetrics(from: allAssets)
 
-            statusMessage = "Comparing \(allAssets.count) items against PC backups..."
-
-            let syncedNamesRes = try await APIClient.shared.getSyncedNames(folderName: AppConfig.shared.targetFolder)
-            let knownFilenames = Set((syncedNamesRes.filenames ?? []).map { $0.lowercased() })
-            let knownStems = Set((syncedNamesRes.stems ?? []).map { $0.lowercased() })
+            statusMessage = "Comparing \(allAssets.count) items against PC disk..."
 
             var remainingCandidates: [PendingSyncAsset] = []
             var matchedAssets: [PendingSyncAsset] = []
 
-            for item in allAssets {
-                let fnameLower = item.filename.lowercased()
-                let stemLower = item.stem.lowercased()
-                if knownFilenames.contains(fnameLower) || (stemLower.count >= 3 && knownStems.contains(stemLower)) {
-                    matchedAssets.append(item)
-                } else {
-                    remainingCandidates.append(item)
+            if bypassNameCache {
+                remainingCandidates = allAssets
+            } else {
+                let syncedNamesRes = try await APIClient.shared.getSyncedNames(folderName: AppConfig.shared.targetFolder)
+                let knownFilenames = Set((syncedNamesRes.filenames ?? []).map { $0.lowercased() })
+                let knownStems = Set((syncedNamesRes.stems ?? []).map { $0.lowercased() })
+
+                for item in allAssets {
+                    let fnameLower = item.filename.lowercased()
+                    let stemLower = item.stem.lowercased()
+                    if knownFilenames.contains(fnameLower) || (stemLower.count >= 3 && knownStems.contains(stemLower)) {
+                        matchedAssets.append(item)
+                    } else {
+                        remainingCandidates.append(item)
+                    }
                 }
             }
 

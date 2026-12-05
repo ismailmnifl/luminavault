@@ -310,6 +310,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ drive, folder_name }),
     }),
+  verifySyncDisk: (folder_name = null, force_all = true) =>
+    request("/api/sync/verify-disk", {
+      method: "POST",
+      body: JSON.stringify({ folder_name, force_all }),
+    }),
+  resetSyncState: (folder_name = null) =>
+    request("/api/sync/reset", {
+      method: "POST",
+      body: JSON.stringify({ folder_name }),
+    }),
   syncStats: () => request("/api/sync/stats"),
   testPush: () => request("/api/push/test", { method: "POST" }),
 };

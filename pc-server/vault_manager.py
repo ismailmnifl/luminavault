@@ -1,4 +1,6 @@
+import base64
 import ctypes
+import hashlib
 import os
 import secrets
 import shutil
@@ -7,17 +9,19 @@ from pathlib import Path
 from typing import Dict, Optional, Tuple
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from config import VAULT_STORE_FOLDER, VAULT_THUMBS_DIR, THUMBS_DIR
 from database import db_session, get_setting, set_setting
 
 ph = PasswordHasher()
 
-# In-memory vault session tokens: token -> expiry_epoch
-_ACTIVE_VAULT_SESSIONS: Dict[str, float] = {}
+# In-memory vault session tokens: token -> {"exp": float, "is_decoy": bool, "key": Optional[bytes]}
+_ACTIVE_VAULT_SESSIONS: Dict[str, Dict] = {}
+_LAST_MASTER_KEY: Optional[bytes] = None
 VAULT_SESSION_TTL_SECONDS = 900  # 15 minutes auto-lock
 
-# Windows file attribute flags
+ENC_MAGIC = b"LVENC1"
 FILE_ATTRIBUTE_HIDDEN = 0x02
 FILE_ATTRIBUTE_SYSTEM = 0x04
 FILE_ATTRIBUTE_NORMAL = 0x80
@@ -50,16 +54,74 @@ def _get_vault_dir_for_drive(drive_root: str) -> Path:
 
 def _cleanup_expired_sessions() -> None:
     now = time.time()
-    expired = [tok for tok, exp in _ACTIVE_VAULT_SESSIONS.items() if exp < now]
+    expired = [tok for tok, info in _ACTIVE_VAULT_SESSIONS.items() if info["exp"] < now]
     for tok in expired:
         _ACTIVE_VAULT_SESSIONS.pop(tok, None)
+
+
+def _get_or_create_enc_salt() -> bytes:
+    raw = get_setting("vault_enc_salt")
+    if raw:
+        try:
+            return base64.b64decode(raw)
+        except Exception:
+            pass
+    salt = os.urandom(16)
+    set_setting("vault_enc_salt", base64.b64encode(salt).decode("ascii"))
+    return salt
+
+
+def _derive_aes_key(pin: str) -> bytes:
+    salt = _get_or_create_enc_salt()
+    return hashlib.pbkdf2_hmac("sha256", pin.strip().encode("utf-8"), salt, 120_000, dklen=32)
+
+
+def is_encryption_enabled() -> bool:
+    return get_setting("vault_encrypt_files", "0") == "1"
+
+
+def set_encryption_enabled(enabled: bool) -> None:
+    set_setting("vault_encrypt_files", "1" if enabled else "0")
+
+
+def encrypt_file_bytes(raw_bytes: bytes, key: bytes) -> bytes:
+    if raw_bytes.startswith(ENC_MAGIC):
+        return raw_bytes
+    nonce = os.urandom(12)
+    aes = AESGCM(key)
+    ct = aes.encrypt(nonce, raw_bytes, None)
+    return ENC_MAGIC + nonce + ct
+
+
+def decrypt_file_bytes(enc_bytes: bytes, key: bytes) -> bytes:
+    if not enc_bytes.startswith(ENC_MAGIC):
+        return enc_bytes
+    nonce = enc_bytes[len(ENC_MAGIC) : len(ENC_MAGIC) + 12]
+    ct = enc_bytes[len(ENC_MAGIC) + 12 :]
+    aes = AESGCM(key)
+    return aes.decrypt(nonce, ct, None)
+
+
+def read_vault_file_decrypted(file_path: Path, token: Optional[str] = None) -> bytes:
+    data = file_path.read_bytes()
+    if not data.startswith(ENC_MAGIC):
+        return data
+    key = get_session_key(token) or _LAST_MASTER_KEY
+    if not key:
+        raise ValueError("Vault encryption key unavailable. Unlock vault with PIN.")
+    return decrypt_file_bytes(data, key)
 
 
 def has_pin() -> bool:
     return bool(get_setting("vault_pin_hash"))
 
 
+def has_decoy_pin() -> bool:
+    return bool(get_setting("vault_decoy_pin_hash"))
+
+
 def set_pin(new_pin: str, current_pin: Optional[str] = None) -> Tuple[bool, str]:
+    global _LAST_MASTER_KEY
     clean_pin = new_pin.strip()
     if not clean_pin.isdigit() or not (4 <= len(clean_pin) <= 8):
         return False, "PIN must be 4 to 8 digits."
@@ -74,33 +136,94 @@ def set_pin(new_pin: str, current_pin: Optional[str] = None) -> Tuple[bool, str]
             return False, "Current PIN is incorrect."
 
     set_setting("vault_pin_hash", ph.hash(clean_pin))
+    _LAST_MASTER_KEY = _derive_aes_key(clean_pin)
     return True, "PIN updated."
 
 
-def unlock_vault(pin: str) -> Optional[str]:
-    _cleanup_expired_sessions()
+def set_decoy_pin(decoy_pin: Optional[str], current_pin: str) -> Tuple[bool, str]:
     existing_hash = get_setting("vault_pin_hash")
     if not existing_hash:
-        return None
+        return False, "Create a primary Vault PIN first."
     try:
-        ph.verify(existing_hash, pin.strip())
+        ph.verify(existing_hash, current_pin.strip())
     except VerifyMismatchError:
-        return None
+        return False, "Primary PIN is incorrect."
 
-    token = secrets.token_urlsafe(32)
-    _ACTIVE_VAULT_SESSIONS[token] = time.time() + VAULT_SESSION_TTL_SECONDS
-    return token
+    if not decoy_pin or not decoy_pin.strip():
+        set_setting("vault_decoy_pin_hash", "")
+        return True, "Decoy PIN cleared."
+
+    clean_decoy = decoy_pin.strip()
+    if not clean_decoy.isdigit() or not (4 <= len(clean_decoy) <= 8):
+        return False, "Decoy PIN must be 4 to 8 digits."
+    if clean_decoy == current_pin.strip():
+        return False, "Decoy PIN must be different from your primary PIN."
+
+    set_setting("vault_decoy_pin_hash", ph.hash(clean_decoy))
+    return True, "Decoy PIN saved."
+
+
+def unlock_vault(pin: str) -> Optional[str]:
+    global _LAST_MASTER_KEY
+    _cleanup_expired_sessions()
+    clean = pin.strip()
+
+    existing_hash = get_setting("vault_pin_hash")
+    if existing_hash:
+        try:
+            ph.verify(existing_hash, clean)
+            key = _derive_aes_key(clean)
+            _LAST_MASTER_KEY = key
+            token = secrets.token_urlsafe(32)
+            _ACTIVE_VAULT_SESSIONS[token] = {
+                "exp": time.time() + VAULT_SESSION_TTL_SECONDS,
+                "is_decoy": False,
+                "key": key,
+            }
+            return token
+        except VerifyMismatchError:
+            pass
+
+    decoy_hash = get_setting("vault_decoy_pin_hash")
+    if decoy_hash:
+        try:
+            ph.verify(decoy_hash, clean)
+            token = secrets.token_urlsafe(32)
+            _ACTIVE_VAULT_SESSIONS[token] = {
+                "exp": time.time() + VAULT_SESSION_TTL_SECONDS,
+                "is_decoy": True,
+                "key": None,
+            }
+            return token
+        except VerifyMismatchError:
+            pass
+
+    return None
 
 
 def verify_vault_token(token: Optional[str]) -> bool:
     if not token:
         return False
     _cleanup_expired_sessions()
-    exp = _ACTIVE_VAULT_SESSIONS.get(token)
-    if not exp or exp < time.time():
+    info = _ACTIVE_VAULT_SESSIONS.get(token)
+    if not info or info["exp"] < time.time():
         return False
-    _ACTIVE_VAULT_SESSIONS[token] = time.time() + VAULT_SESSION_TTL_SECONDS
+    info["exp"] = time.time() + VAULT_SESSION_TTL_SECONDS
     return True
+
+
+def is_decoy_token(token: Optional[str]) -> bool:
+    if not token:
+        return False
+    info = _ACTIVE_VAULT_SESSIONS.get(token)
+    return bool(info and info.get("is_decoy"))
+
+
+def get_session_key(token: Optional[str]) -> Optional[bytes]:
+    if not token:
+        return None
+    info = _ACTIVE_VAULT_SESSIONS.get(token)
+    return info.get("key") if info else None
 
 
 def lock_vault(token: Optional[str]) -> None:
@@ -140,11 +263,15 @@ def _move_thumb_to_public(thumb_path: Optional[str]) -> Optional[str]:
         return thumb_path
 
 
-def hide_media_item_on_disk(media_id: int, review_status: str = "confirmed_private") -> bool:
-    """Moves file into <drive>/.LuminaVaultStore with Windows hidden+system flags."""
+def hide_media_item_on_disk(
+    media_id: int,
+    review_status: str = "confirmed_private",
+    encrypt: Optional[bool] = None,
+) -> bool:
+    """Moves file into <drive>/.LuminaVaultStore with Windows hidden+system flags and optional AES-256-GCM encryption."""
     with db_session() as conn:
         row = conn.execute(
-            "SELECT id, original_path, current_path, drive_root, thumb_path, is_hidden_on_disk FROM media_items WHERE id = ?",
+            "SELECT id, original_path, current_path, drive_root, thumb_path, is_hidden_on_disk, is_encrypted FROM media_items WHERE id = ?",
             (media_id,),
         ).fetchone()
         if not row:
@@ -154,6 +281,7 @@ def hide_media_item_on_disk(media_id: int, review_status: str = "confirmed_priva
         new_thumb = _move_thumb_to_vault(row["thumb_path"])
         new_path_str = str(current)
         hidden_flag = row["is_hidden_on_disk"]
+        enc_flag = row["is_encrypted"] if "is_encrypted" in row.keys() else 0
 
         if current.exists() and VAULT_STORE_FOLDER not in current.parts:
             vault_dir = _get_vault_dir_for_drive(row["drive_root"])
@@ -163,27 +291,40 @@ def hide_media_item_on_disk(media_id: int, review_status: str = "confirmed_priva
             _set_windows_hidden(target, True)
             new_path_str = str(target)
             hidden_flag = 1
+            current = target
         elif VAULT_STORE_FOLDER in current.parts and current.exists():
             _set_windows_hidden(current, True)
             hidden_flag = 1
+
+        should_encrypt = is_encryption_enabled() if encrypt is None else encrypt
+        if should_encrypt and current.exists() and _LAST_MASTER_KEY and not enc_flag:
+            try:
+                fsize = current.stat().st_size
+                if fsize <= 250 * 1024 * 1024:
+                    raw = current.read_bytes()
+                    enc = encrypt_file_bytes(raw, _LAST_MASTER_KEY)
+                    current.write_bytes(enc)
+                    enc_flag = 1
+            except Exception:
+                pass
 
         conn.execute(
             """
             UPDATE media_items
             SET current_path = ?, thumb_path = ?, is_private = 1,
-                is_hidden_on_disk = ?, vault_review_status = ?
+                is_hidden_on_disk = ?, is_encrypted = ?, vault_review_status = ?
             WHERE id = ?
             """,
-            (new_path_str, new_thumb, hidden_flag, review_status, media_id),
+            (new_path_str, new_thumb, hidden_flag, enc_flag, review_status, media_id),
         )
         return True
 
 
 def reveal_media_item_on_disk(media_id: int, keep_in_private_vault: bool = True) -> bool:
-    """Restores a hidden file back to its original Explorer folder so user can access it on disk."""
+    """Restores a hidden file (and decrypts if encrypted) back to its original Explorer folder."""
     with db_session() as conn:
         row = conn.execute(
-            "SELECT id, original_path, current_path, thumb_path FROM media_items WHERE id = ?",
+            "SELECT id, original_path, current_path, thumb_path, is_encrypted FROM media_items WHERE id = ?",
             (media_id,),
         ).fetchone()
         if not row:
@@ -192,6 +333,16 @@ def reveal_media_item_on_disk(media_id: int, keep_in_private_vault: bool = True)
         current = Path(row["current_path"])
         original = Path(row["original_path"])
         restored_path = str(current)
+        enc_flag = row["is_encrypted"] if "is_encrypted" in row.keys() else 0
+
+        if current.exists() and (enc_flag or current.read_bytes()[:6] == ENC_MAGIC if current.stat().st_size < 260 * 1024 * 1024 else False):
+            if _LAST_MASTER_KEY:
+                try:
+                    raw = read_vault_file_decrypted(current)
+                    current.write_bytes(raw)
+                    enc_flag = 0
+                except Exception:
+                    pass
 
         if current.exists() and VAULT_STORE_FOLDER in current.parts:
             original.parent.mkdir(parents=True, exist_ok=True)
@@ -212,10 +363,10 @@ def reveal_media_item_on_disk(media_id: int, keep_in_private_vault: bool = True)
             """
             UPDATE media_items
             SET current_path = ?, thumb_path = ?, is_private = ?,
-                is_hidden_on_disk = 0, vault_review_status = ?
+                is_hidden_on_disk = 0, is_encrypted = ?, vault_review_status = ?
             WHERE id = ?
             """,
-            (restored_path, new_thumb, is_private, review_status, media_id),
+            (restored_path, new_thumb, is_private, enc_flag, review_status, media_id),
         )
         return True
 

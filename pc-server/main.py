@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -28,9 +29,12 @@ from pillow_heif import register_heif_opener
 from pydantic import BaseModel
 
 import ai_engine
+import backup_takeout
+import media_extras
 import push_service
 import scanner
 import vault_manager
+import watch_extras
 from config import (
     BASE_DIR,
     DATA_DIR,
@@ -55,6 +59,7 @@ register_heif_opener()
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "LuminaVault"
+VALID_STORAGE_TEMPLATES = {"flat", "year", "year_month", "year_date"}
 
 _phone_presence: Dict[str, Any] = {
     "last_seen_epoch": 0.0,
@@ -139,6 +144,49 @@ def _fmt_bytes(num_bytes: int) -> str:
     return f"{max(1, int(kb))} KB"
 
 
+def _normalize_ts_minute(raw_ts: Optional[str]) -> Optional[str]:
+    if not raw_ts:
+        return None
+    s = raw_ts.strip().replace(" ", "T")
+    if len(s) >= 16 and s[4] == "-" and s[7] == "-" and s[10] == "T" and s[13] == ":":
+        return s[:16]
+    return None
+
+
+def _resolve_upload_dest_dir(base_folder_dir: Path, taken_at: Optional[str] = None) -> Path:
+    template = get_setting("storage_template", "flat") or "flat"
+    if template not in VALID_STORAGE_TEMPLATES or template == "flat":
+        base_folder_dir.mkdir(parents=True, exist_ok=True)
+        return base_folder_dir
+
+    dt: Optional[datetime] = None
+    if taken_at:
+        clean_ts = taken_at.strip().replace("Z", "")
+        for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(clean_ts[:19], fmt)
+                break
+            except Exception:
+                continue
+        if dt is None:
+            try:
+                dt = datetime.fromisoformat(clean_ts)
+            except Exception:
+                dt = None
+    if dt is None:
+        dt = datetime.now()
+
+    if template == "year":
+        dest_dir = base_folder_dir / dt.strftime("%Y")
+    elif template == "year_month":
+        dest_dir = base_folder_dir / dt.strftime("%Y") / dt.strftime("%m")
+    else:
+        dest_dir = base_folder_dir / dt.strftime("%Y") / dt.strftime("%Y-%m-%d")
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    return dest_dir
+
+
 def _touch_sync_session(
     stage: str,
     message: str,
@@ -170,7 +218,6 @@ def _touch_sync_session(
 
 
 def _merge_plus_encoded_phone_folders() -> None:
-    """Fixes any old 'iPhone+17+Pro+Max' or '%20' labels and merges them cleanly."""
     cur_folder = _clean_label(get_setting("default_upload_folder", "iPhone"))
     set_setting("default_upload_folder", cur_folder)
 
@@ -375,10 +422,14 @@ async def lifespan(app: FastAPI):
     init_db()
     _merge_plus_encoded_phone_folders()
     push_service.ensure_vapid_keys()
+    backup_takeout.start_backup_scheduler()
+
     if not get_setting("default_upload_folder"):
         set_setting("default_upload_folder", "iPhone")
     if not get_setting("default_upload_drive"):
         set_setting("default_upload_drive", _pick_largest_drive())
+    if not get_setting("storage_template"):
+        set_setting("storage_template", "flat")
     if not get_setting("pwa_url"):
         set_setting("pwa_url", "luminavault://pair")
     if not get_setting("api_pairing_key"):
@@ -387,6 +438,16 @@ async def lifespan(app: FastAPI):
         set_setting("show_timeline_grouping", "1")
     if get_setting("show_memories") is None:
         set_setting("show_memories", "1")
+    if get_setting("db_backup_schedule") is None:
+        set_setting("db_backup_schedule", "daily")
+
+    # Purge >30-day expired trash items automatically on startup
+    try:
+        expired_ids = media_extras.purge_expired_trash(days=30)
+        if expired_ids:
+            delete_media_items(MediaDeleteReq(ids=expired_ids, delete_from_disk=True))
+    except Exception:
+        pass
 
     try:
         push_service.send_push_to_all(
@@ -404,7 +465,7 @@ async def lifespan(app: FastAPI):
         _stop_hls_session(sid)
 
 
-app = FastAPI(title="LuminaVault API", version="2.2.0", lifespan=lifespan)
+app = FastAPI(title="LuminaVault API", version="2.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -417,12 +478,12 @@ app.add_middleware(
 
 @app.middleware("http")
 async def optional_api_key_guard(request: Request, call_next):
-    """If user enables 'require_api_key', requires QR pairing key for remote/Tailscale /api requests."""
     if request.method == "OPTIONS":
         return await call_next(request)
 
     path = request.url.path
-    if path.startswith("/api/") and not path.startswith("/api/hls/") and get_setting("require_api_key", "0") == "1":
+    is_public_share = path.startswith("/api/share/")
+    if path.startswith("/api/") and not path.startswith("/api/hls/") and not is_public_share and get_setting("require_api_key", "0") == "1":
         client_host = request.client.host if request.client else ""
         is_proxied_remote = bool(
             request.headers.get("tailscale-user-login") or request.headers.get("x-forwarded-for")
@@ -471,9 +532,74 @@ class MediaDeleteReq(BaseModel):
     delete_from_disk: bool = False
 
 
+class MediaIdsReq(BaseModel):
+    ids: List[int]
+
+
+class BulkMetadataReq(BaseModel):
+    ids: List[int]
+    taken_at: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    location_name: Optional[str] = None
+
+
+class PhotoEditReq(BaseModel):
+    rotate: int = 0
+    flip_h: bool = False
+    brightness: float = 1.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    grayscale: bool = False
+    crop: Optional[Dict[str, float]] = None
+
+
+class AlbumCreateReq(BaseModel):
+    name: str
+    description: str = ""
+    is_smart: bool = False
+    rules: Optional[Dict[str, Any]] = None
+
+
+class AlbumItemsReq(BaseModel):
+    media_ids: List[int]
+
+
+class WorkflowCreateReq(BaseModel):
+    name: str
+    trigger_type: str = "on_index"
+    condition: Dict[str, Any] = {}
+    action: Dict[str, Any] = {}
+
+
+class ShareCreateReq(BaseModel):
+    title: str = "Shared Media"
+    album_id: Optional[int] = None
+    media_ids: Optional[List[int]] = None
+    password: Optional[str] = None
+    expires_hours: int = 72
+    is_photo_request: bool = False
+    target_folder: Optional[str] = None
+
+
+class ProfileCreateReq(BaseModel):
+    name: str
+    avatar_color: str = "#3B82F6"
+    partner_share_person_ids: Optional[List[int]] = None
+
+
 class PinSetReq(BaseModel):
     new_pin: str
     current_pin: Optional[str] = None
+
+
+class DecoyPinReq(BaseModel):
+    decoy_pin: Optional[str] = None
+    current_pin: str
+
+
+class VaultEncryptionReq(BaseModel):
+    enabled: bool
 
 
 class PinUnlockReq(BaseModel):
@@ -497,6 +623,15 @@ class PersonRenameReq(BaseModel):
     name: str
 
 
+class PersonCoverReq(BaseModel):
+    media_id: int
+
+
+class ManualFaceTagReq(BaseModel):
+    media_id: int
+    bbox: Optional[List[int]] = None
+
+
 class PersonMergeReq(BaseModel):
     source_id: int
     target_id: int
@@ -507,6 +642,7 @@ class SyncCheckItem(BaseModel):
     filename: str
     file_size: int
     file_hash: Optional[str] = None
+    taken_at: Optional[str] = None
 
 
 class SyncCheckReq(BaseModel):
@@ -531,6 +667,7 @@ class PhoneReportReq(BaseModel):
 class SyncConfigReq(BaseModel):
     drive: str
     folder_name: str
+    storage_template: Optional[str] = None
 
 
 class LargeVideoItem(BaseModel):
@@ -547,17 +684,28 @@ class LargeVideosReportReq(BaseModel):
     replace: bool = False
 
 
+class TakeoutImportReq(BaseModel):
+    folder_path: str
+    label: str = "Google Takeout"
+
+
 class SettingsUpdateReq(BaseModel):
     tmdb_api_key: Optional[str] = None
     theme: Optional[str] = None
     default_upload_drive: Optional[str] = None
     default_upload_folder: Optional[str] = None
+    storage_template: Optional[str] = None
     phone_display_name: Optional[str] = None
     pwa_url: Optional[str] = None
     autostart: Optional[bool] = None
     require_api_key: Optional[bool] = None
     show_timeline_grouping: Optional[bool] = None
     show_memories: Optional[bool] = None
+    ollama_url: Optional[str] = None
+    ollama_model: Optional[str] = None
+    db_backup_schedule: Optional[str] = None
+    db_backup_dir: Optional[str] = None
+    hw_accel: Optional[str] = None
 
 
 class PushSubReq(BaseModel):
@@ -585,6 +733,23 @@ class MovieProgressReq(BaseModel):
     progress: float
     duration: Optional[float] = None
     completed: Optional[bool] = None
+    profile_id: Optional[int] = None
+
+
+class MovieIntroReq(BaseModel):
+    intro_start: float
+    intro_end: float
+
+
+class SyncPlayCreateReq(BaseModel):
+    movie_id: int
+    host_name: str = "Host"
+
+
+class SyncPlayUpdateReq(BaseModel):
+    playing: bool
+    position: float
+    participant: Optional[str] = None
 
 
 # ---------------- Helper Functions ----------------
@@ -617,14 +782,23 @@ def _find_subtitle_file(video_path: Path) -> Optional[Path]:
 def _format_media_row(row: Dict[str, Any], vault_token: Optional[str] = None) -> Dict[str, Any]:
     thumb_name = Path(row["thumb_path"]).name if row.get("thumb_path") else None
     has_live = bool(row.get("live_video_path")) and Path(row["live_video_path"]).exists()
+    edit_params = None
+    if row.get("edit_params_json"):
+        try:
+            edit_params = json.loads(row["edit_params_json"])
+        except Exception:
+            edit_params = None
+
     if row["is_private"]:
         thumb_url = f"/api/vault/thumb/{row['id']}?token={vault_token or ''}" if thumb_name else None
         file_url = f"/api/vault/file/{row['id']}?token={vault_token or ''}"
         live_url = None
+        edited_url = None
     else:
         thumb_url = f"/thumbs/{thumb_name}" if thumb_name else None
         file_url = f"/api/media/{row['id']}/file"
         live_url = f"/api/media/{row['id']}/live" if has_live else None
+        edited_url = f"/api/media/{row['id']}/edited" if edit_params else None
 
     return {
         "id": row["id"],
@@ -640,10 +814,23 @@ def _format_media_row(row: Dict[str, Any], vault_token: Optional[str] = None) ->
         "camera_model": row["camera_model"],
         "latitude": row.get("latitude"),
         "longitude": row.get("longitude"),
+        "location_name": row.get("location_name"),
+        "ai_caption": row.get("ai_caption"),
+        "ocr_text": row.get("ocr_text"),
+        "blur_score": row.get("blur_score"),
         "nsfw_score": row["nsfw_score"],
         "ai_processed": bool(row.get("ai_processed", 0)),
         "is_private": bool(row["is_private"]),
         "is_hidden_on_disk": bool(row["is_hidden_on_disk"]),
+        "is_encrypted": bool(row.get("is_encrypted", 0)),
+        "is_archived": bool(row.get("is_archived", 0)),
+        "is_favorite": bool(row.get("is_favorite", 0)),
+        "deleted_at": row.get("deleted_at"),
+        "stack_id": row.get("stack_id"),
+        "edit_params": edit_params,
+        "edited_file_url": edited_url,
+        "is_panorama": bool(row.get("is_panorama", 0)),
+        "is_360": bool(row.get("is_360", 0)),
         "vault_review_status": row["vault_review_status"],
         "original_path": row["original_path"],
         "has_live_video": has_live,
@@ -742,40 +929,6 @@ def _has_nvenc(ffmpeg_bin: str) -> bool:
     return _nvenc_available
 
 
-def _launch_hls_ffmpeg(ffmpeg_bin: str, file_path: Path, start_at: float, playlist_path: Path, seg_pattern: str, use_nvenc: bool):
-    cmd = [ffmpeg_bin, "-y", "-fflags", "+genpts"]
-    if start_at > 0:
-        cmd.extend(["-ss", f"{start_at:.2f}"])
-    cmd.extend([
-        "-i", str(file_path),
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-    ])
-    if use_nvenc:
-        cmd.extend([
-            "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "23", "-pix_fmt", "yuv420p",
-        ])
-    else:
-        cmd.extend([
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        ])
-    cmd.extend([
-        "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-        "-c:a", "aac", "-b:a", "192k", "-ac", "2",
-        "-f", "hls",
-        "-hls_time", "4",
-        "-hls_list_size", "0",
-        "-hls_playlist_type", "event",
-        "-hls_segment_filename", seg_pattern,
-        str(playlist_path),
-    ])
-    return subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-
-
 def _playlist_has_segment(playlist_path: Path, first_seg: Path) -> bool:
     if not playlist_path.exists() or not first_seg.exists():
         return False
@@ -788,7 +941,15 @@ def _playlist_has_segment(playlist_path: Path, first_seg: Path) -> bool:
         return False
 
 
-def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]:
+def _start_hls_session(
+    file_path: Path,
+    start_at: float = 0.0,
+    mode: str = "auto",
+    quality: str = "original",
+    hw_accel: Optional[str] = None,
+    audio_track: int = 0,
+    tone_map: bool = False,
+) -> Dict[str, str]:
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Video file not found on disk.")
     ffmpeg_bin = _find_ffmpeg()
@@ -806,8 +967,25 @@ def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]
     seg_pattern = str(hls_dir / "seg_%05d.ts")
     first_seg = hls_dir / "seg_00000.ts"
 
-    use_nvenc = _has_nvenc(ffmpeg_bin)
-    proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, use_nvenc)
+    chosen_hw = hw_accel or get_setting("hw_accel", "auto") or "auto"
+    cmd = watch_extras.build_smart_hls_command(
+        ffmpeg_bin=ffmpeg_bin,
+        file_path=file_path,
+        playlist_path=playlist_path,
+        seg_pattern=seg_pattern,
+        start_at=start_at,
+        mode=mode,
+        quality=quality,
+        hw_accel=chosen_hw,
+        audio_track=audio_track,
+        tone_map=tone_map,
+    )
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    )
 
     deadline = time.time() + 18.0
     while time.time() < deadline:
@@ -817,14 +995,31 @@ def _start_hls_session(file_path: Path, start_at: float = 0.0) -> Dict[str, str]
             break
         time.sleep(0.25)
 
-    # Automatic fallback to software libx264 if NVENC fails on an unusual pixel format
-    if use_nvenc and not _playlist_has_segment(playlist_path, first_seg):
+    # Fallback to CPU software transcode if HW/remux fails
+    if not _playlist_has_segment(playlist_path, first_seg):
         try:
             if proc.poll() is None:
                 proc.terminate()
         except Exception:
             pass
-        proc = _launch_hls_ffmpeg(ffmpeg_bin, file_path, start_at, playlist_path, seg_pattern, False)
+        fallback_cmd = watch_extras.build_smart_hls_command(
+            ffmpeg_bin=ffmpeg_bin,
+            file_path=file_path,
+            playlist_path=playlist_path,
+            seg_pattern=seg_pattern,
+            start_at=start_at,
+            mode="full_transcode",
+            quality=quality,
+            hw_accel="cpu",
+            audio_track=audio_track,
+            tone_map=tone_map,
+        )
+        proc = subprocess.Popen(
+            fallback_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
         deadline = time.time() + 18.0
         while time.time() < deadline:
             if _playlist_has_segment(playlist_path, first_seg):
@@ -903,27 +1098,26 @@ def _transcode_video_stream(path: Path, t: float = 0.0) -> StreamingResponse:
     )
 
 
-def _serve_range_file(request: Optional[Request], file_path: Path, media_type: str):
-    """Full RFC-compliant HTTP 206 Partial Content byte-range server for iOS AVPlayer."""
+def _serve_range_file(request: Optional[Request], file_path: Path, media_type: str, download: bool = False):
     file_size = file_path.stat().st_size
     range_header = request.headers.get("range") if request else None
+    disp = f'attachment; filename="{file_path.name}"' if download else None
 
     if request and request.method == "HEAD":
-        return Response(
-            status_code=200,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Length": str(file_size),
-                "Content-Type": media_type,
-            },
-        )
+        hdrs = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Content-Type": media_type,
+        }
+        if disp:
+            hdrs["Content-Disposition"] = disp
+        return Response(status_code=200, headers=hdrs)
 
     if not range_header or not range_header.lower().startswith("bytes="):
-        return FileResponse(
-            str(file_path),
-            media_type=media_type,
-            headers={"Accept-Ranges": "bytes"},
-        )
+        hdrs = {"Accept-Ranges": "bytes"}
+        if disp:
+            hdrs["Content-Disposition"] = disp
+        return FileResponse(str(file_path), media_type=media_type, headers=hdrs)
 
     spec = range_header.strip()[6:].split(",")[0].strip()
     if "-" not in spec:
@@ -972,14 +1166,19 @@ def _serve_range_file(request: Optional[Request], file_path: Path, media_type: s
     )
 
 
-def _serve_media_file(file_path: Path, web_friendly: bool = False, request: Optional[Request] = None):
+def _serve_media_file(
+    file_path: Path,
+    web_friendly: bool = False,
+    request: Optional[Request] = None,
+    download: bool = False,
+):
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Media file not found on disk.")
 
     ext = file_path.suffix.lower()
     clean_ext = ext if ext != ".lvault" else file_path.with_suffix("").suffix.lower()
 
-    if web_friendly and clean_ext in {".heic", ".heif", ".dng", ".tiff", ".tif"}:
+    if web_friendly and not download and clean_ext in {".heic", ".heif", ".dng", ".tiff", ".tif"}:
         try:
             with Image.open(file_path) as img:
                 rgb = ImageOps.exif_transpose(img).convert("RGB")
@@ -1008,9 +1207,10 @@ def _serve_media_file(file_path: Path, web_friendly: bool = False, request: Opti
         ".ts": "video/mp2t",
     }
     mtype = media_types.get(clean_ext, "application/octet-stream")
-    if mtype.startswith("video/"):
-        return _serve_range_file(request, file_path, mtype)
-    return FileResponse(str(file_path), media_type=mtype)
+    if mtype.startswith("video/") and not download:
+        return _serve_range_file(request, file_path, mtype, download=False)
+    headers = {"Content-Disposition": f'attachment; filename="{file_path.name}"'} if download else None
+    return FileResponse(str(file_path), media_type=mtype, headers=headers)
 
 
 def _guess_extension_from_bytes(head: bytes, content_type: str = "") -> str:
@@ -1117,9 +1317,14 @@ def health(x_client_device: Optional[str] = Header(None)):
 
     with db_session() as conn:
         media_count = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0"
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND is_archived = 0"
         ).fetchone()[0]
-        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1").fetchone()[0]
+        favorites_count = conn.execute(
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND is_archived = 0 AND is_favorite = 1"
+        ).fetchone()[0]
+        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND deleted_at IS NULL").fetchone()[0]
+        trash_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE deleted_at IS NOT NULL").fetchone()[0]
+        archive_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_archived = 1 AND deleted_at IS NULL AND is_private = 0").fetchone()[0]
         movies_count = conn.execute(
             """
             SELECT COUNT(DISTINCT CASE
@@ -1131,10 +1336,10 @@ def health(x_client_device: Optional[str] = Header(None)):
         ).fetchone()[0]
         people_count = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
         ai_pending = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0 AND deleted_at IS NULL"
         ).fetchone()[0]
         phone_count = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND source_label = ?",
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND source_label = ?",
             (current_phone,),
         ).fetchone()[0]
         phone_live_companions = conn.execute(
@@ -1143,7 +1348,7 @@ def health(x_client_device: Optional[str] = Header(None)):
         ).fetchone()[0]
         aliases_count = conn.execute("SELECT COUNT(*) FROM sync_aliases").fetchone()[0]
         phone_ai_done = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND source_label = ? AND ai_processed = 1",
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND source_label = ? AND ai_processed = 1",
             (current_phone,),
         ).fetchone()[0]
         ps_row = conn.execute(
@@ -1195,7 +1400,10 @@ def health(x_client_device: Optional[str] = Header(None)):
         "current_phone_folder": current_phone,
         "counts": {
             "media": media_count,
+            "favorites": favorites_count,
             "private": private_count,
+            "trash": trash_count,
+            "archive": archive_count,
             "movies": movies_count,
             "people": people_count,
             "current_phone": phone_count,
@@ -1249,22 +1457,21 @@ def health(x_client_device: Optional[str] = Header(None)):
 
 @app.get("/api/stats")
 def get_storage_and_library_stats():
-    """Comprehensive storage and media statistics across both PC and paired iPhone."""
     current_phone = _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone")
     assigned_name = _clean_label(get_setting("phone_display_name", ""), "")
 
     with db_session() as conn:
         pub_photos = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND media_type = 'photo'"
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND media_type = 'photo'"
         ).fetchone()
         pub_videos = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND media_type = 'video'"
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND media_type = 'video'"
         ).fetchone()
         live_comp = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 1"
         ).fetchone()
         priv_stats = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 1"
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_private = 1 AND deleted_at IS NULL"
         ).fetchone()
         mov_stats = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM movies WHERE is_private = 0 AND media_kind = 'movie'"
@@ -1277,14 +1484,14 @@ def get_storage_and_library_stats():
         ).fetchone()
 
         ai_done = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 1 AND is_live_companion = 0"
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 1 AND is_live_companion = 0 AND deleted_at IS NULL"
         ).fetchone()[0]
         ai_pending = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0 AND deleted_at IS NULL"
         ).fetchone()[0]
         people_count = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
         gps_count = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND latitude IS NOT NULL AND longitude IS NOT NULL"
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 0 AND deleted_at IS NULL AND latitude IS NOT NULL AND longitude IS NOT NULL"
         ).fetchone()[0]
 
         src_rows = conn.execute(
@@ -1295,18 +1502,14 @@ def get_storage_and_library_stats():
                    SUM(CASE WHEN is_live_companion = 0 THEN 1 ELSE 0 END) AS total_count,
                    COALESCE(SUM(file_size), 0) AS total_bytes
             FROM media_items
-            WHERE is_private = 0
+            WHERE is_private = 0 AND deleted_at IS NULL
             GROUP BY source_label
             ORDER BY total_bytes DESC
             """
         ).fetchall()
 
         drv_rows = conn.execute(
-            """
-            SELECT drive_root, COALESCE(SUM(file_size), 0) AS media_bytes
-            FROM media_items
-            GROUP BY drive_root
-            """
+            "SELECT drive_root, COALESCE(SUM(file_size), 0) AS media_bytes FROM media_items GROUP BY drive_root"
         ).fetchall()
         drv_map = {str(r["drive_root"]).upper(): int(r["media_bytes"] or 0) for r in drv_rows}
 
@@ -1322,11 +1525,11 @@ def get_storage_and_library_stats():
             ps_row = conn.execute("SELECT * FROM phone_sync_state ORDER BY reported_at DESC LIMIT 1").fetchone()
 
         fb_photos = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND media_type = 'photo' AND source_label = ?",
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND media_type = 'photo' AND source_label = ?",
             (current_phone,),
         ).fetchone()
         fb_videos = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND media_type = 'video' AND source_label = ?",
+            "SELECT COUNT(*), COALESCE(SUM(file_size), 0) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND media_type = 'video' AND source_label = ?",
             (current_phone,),
         ).fetchone()
 
@@ -1539,12 +1742,16 @@ def create_directory(req: MkdirReq):
 def get_settings_api():
     raw = get_all_settings()
     default_drv = _pick_largest_drive()
+    tmpl = raw.get("storage_template", "flat")
+    if tmpl not in VALID_STORAGE_TEMPLATES:
+        tmpl = "flat"
     return {
         "tmdb_api_key_set": bool(raw.get("tmdb_api_key")),
         "tmdb_api_key": raw.get("tmdb_api_key", ""),
         "theme": raw.get("theme", "dark"),
         "default_upload_drive": raw.get("default_upload_drive", default_drv),
         "default_upload_folder": _clean_label(raw.get("default_upload_folder", "iPhone"), "iPhone"),
+        "storage_template": tmpl,
         "phone_display_name": _clean_label(raw.get("phone_display_name", ""), ""),
         "pwa_url": raw.get("pwa_url", "luminavault://pair"),
         "autostart": _is_autostart_enabled(),
@@ -1552,6 +1759,12 @@ def get_settings_api():
         "api_pairing_key": raw.get("api_pairing_key", ""),
         "show_timeline_grouping": raw.get("show_timeline_grouping", "1") == "1",
         "show_memories": raw.get("show_memories", "1") == "1",
+        "ollama_url": raw.get("ollama_url", ""),
+        "ollama_model": raw.get("ollama_model", ""),
+        "db_backup_schedule": raw.get("db_backup_schedule", "daily"),
+        "db_backup_dir": raw.get("db_backup_dir", str(backup_takeout.get_backup_dir())),
+        "last_db_backup_at": raw.get("last_db_backup_at", ""),
+        "hw_accel": raw.get("hw_accel", "auto"),
         "data_dir": str(DATA_DIR),
     }
 
@@ -1568,6 +1781,8 @@ def update_settings_api(req: SettingsUpdateReq, background_tasks: BackgroundTask
         set_setting("default_upload_drive", req.default_upload_drive)
     if req.default_upload_folder is not None:
         set_setting("default_upload_folder", _clean_label(req.default_upload_folder, "iPhone"))
+    if req.storage_template is not None and req.storage_template in VALID_STORAGE_TEMPLATES:
+        set_setting("storage_template", req.storage_template)
     if req.phone_display_name is not None:
         set_setting("phone_display_name", _clean_label(req.phone_display_name, ""))
     if req.pwa_url is not None and req.pwa_url.strip():
@@ -1580,7 +1795,41 @@ def update_settings_api(req: SettingsUpdateReq, background_tasks: BackgroundTask
         set_setting("show_timeline_grouping", "1" if req.show_timeline_grouping else "0")
     if req.show_memories is not None:
         set_setting("show_memories", "1" if req.show_memories else "0")
+    if req.ollama_url is not None:
+        set_setting("ollama_url", req.ollama_url.strip())
+    if req.ollama_model is not None:
+        set_setting("ollama_model", req.ollama_model.strip())
+    if req.db_backup_schedule in ("off", "daily", "weekly"):
+        set_setting("db_backup_schedule", req.db_backup_schedule)
+    if req.db_backup_dir is not None:
+        set_setting("db_backup_dir", req.db_backup_dir.strip())
+    if req.hw_accel in ("auto", "nvenc", "qsv", "amf", "cpu"):
+        set_setting("hw_accel", req.hw_accel)
     return get_settings_api()
+
+
+# ---------------- Automatic DB Backups & Google Takeout Importer ----------------
+@app.get("/api/backups")
+def list_backups_api():
+    return {
+        "backups": backup_takeout.list_db_backups(),
+        "backup_dir": str(backup_takeout.get_backup_dir()),
+        "schedule": get_setting("db_backup_schedule", "daily"),
+        "last_backup_at": get_setting("last_db_backup_at"),
+    }
+
+
+@app.post("/api/backups/create")
+def create_backup_api():
+    return backup_takeout.create_db_backup_snapshot(reason="manual")
+
+
+@app.post("/api/import/takeout")
+def import_takeout_api(req: TakeoutImportReq):
+    try:
+        return backup_takeout.import_takeout_or_icloud_folder(req.folder_path, req.label)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ---------------- Excluded (Adult / Hidden) Folders ----------------
@@ -1615,7 +1864,7 @@ def list_folders():
         rows = conn.execute(
             """
             SELECT wf.*,
-                   (SELECT COUNT(*) FROM media_items m WHERE m.source_folder_id = wf.id) AS item_count
+                   (SELECT COUNT(*) FROM media_items m WHERE m.source_folder_id = wf.id AND m.deleted_at IS NULL) AS item_count
             FROM watched_folders wf
             ORDER BY wf.created_at DESC
             """
@@ -1689,7 +1938,7 @@ def stop_scan_api():
     return scanner.request_scan_stop()
 
 
-# ---------------- Photos, Videos, Memories, Places, Cleanup, Duplicates & People ----------------
+# ---------------- Photos, Videos, Memories, Places, Trips, Cleanup, Duplicates, Stacks, Favorites & Albums ----------------
 @app.get("/api/sources")
 def list_sources():
     with db_session() as conn:
@@ -1697,7 +1946,7 @@ def list_sources():
             """
             SELECT source_label, COUNT(*) as count
             FROM media_items
-            WHERE is_private = 0 AND is_live_companion = 0
+            WHERE is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL AND is_archived = 0
             GROUP BY source_label
             ORDER BY count DESC
             """
@@ -1712,7 +1961,6 @@ def list_sources():
 
 @app.get("/api/memories")
 def get_on_this_day_memories(limit: int = Query(30, ge=1, le=100)):
-    """Returns 'On This Day' photos & videos from previous years."""
     now = datetime.now()
     mm_dd = now.strftime("%m-%d")
     current_year = str(now.year)
@@ -1722,6 +1970,8 @@ def get_on_this_day_memories(limit: int = Query(30, ge=1, le=100)):
             SELECT * FROM media_items
             WHERE is_private = 0
               AND is_live_companion = 0
+              AND deleted_at IS NULL
+              AND is_archived = 0
               AND taken_at IS NOT NULL
               AND substr(taken_at, 6, 5) = ?
               AND substr(taken_at, 1, 4) < ?
@@ -1736,13 +1986,13 @@ def get_on_this_day_memories(limit: int = Query(30, ge=1, le=100)):
 
 @app.get("/api/places")
 def get_places_media(limit: int = Query(500, ge=1, le=2000)):
-    """Returns GPS-tagged photos for the interactive Places Map."""
     with db_session() as conn:
         rows = conn.execute(
             """
             SELECT * FROM media_items
             WHERE is_private = 0
               AND is_live_companion = 0
+              AND deleted_at IS NULL
               AND latitude IS NOT NULL
               AND longitude IS NOT NULL
             ORDER BY COALESCE(taken_at, created_at) DESC
@@ -1754,6 +2004,22 @@ def get_places_media(limit: int = Query(500, ge=1, le=2000)):
     return {"items": items, "total": len(items)}
 
 
+@app.post("/api/places/geocode")
+def backfill_places_geocode(limit: int = Query(40, ge=1, le=200)):
+    updated = media_extras.backfill_location_names(limit=limit)
+    return {"updated": updated}
+
+
+@app.get("/api/trips")
+def get_trips_api():
+    return {"trips": media_extras.build_trip_memories()}
+
+
+@app.get("/api/year-in-review")
+def get_year_in_review_api(year: Optional[int] = Query(None)):
+    return media_extras.build_year_in_review(year=year)
+
+
 @app.get("/api/media/duplicates")
 def list_duplicate_media():
     groups = scanner.find_duplicate_media()
@@ -1761,15 +2027,182 @@ def list_duplicate_media():
     return {"groups": groups, "total_reclaimable_bytes": total_reclaimable}
 
 
+@app.get("/api/media/similar")
+def list_similar_media(max_distance: int = Query(8, ge=1, le=18)):
+    scanner.backfill_phash_and_blur(limit=250)
+    groups = media_extras.find_perceptual_similar_groups(max_distance=max_distance)
+    return {"groups": groups}
+
+
+@app.post("/api/media/stacks/rebuild")
+def rebuild_stacks_api():
+    count = media_extras.compute_and_assign_stacks()
+    return {"stacks_created": count}
+
+
+@app.post("/api/media/favorite")
+def favorite_media_api(req: MediaIdsReq, favorite: bool = Query(True)):
+    updated = media_extras.set_favorite_status(req.ids, favorite)
+    return {"updated": updated, "favorite": favorite}
+
+
+@app.post("/api/media/archive")
+def archive_media_api(req: MediaIdsReq, archived: bool = Query(True)):
+    updated = media_extras.set_archive_status(req.ids, archived)
+    return {"updated": updated, "archived": archived}
+
+
+@app.post("/api/media/trash")
+def trash_media_api(req: MediaIdsReq):
+    updated = media_extras.soft_delete_to_trash(req.ids)
+    return {"trashed": updated}
+
+
+@app.post("/api/media/restore")
+def restore_media_api(req: MediaIdsReq):
+    updated = media_extras.restore_from_trash(req.ids)
+    return {"restored": updated}
+
+
+@app.post("/api/media/trash/empty")
+def empty_trash_api():
+    with db_session() as conn:
+        rows = conn.execute("SELECT id FROM media_items WHERE deleted_at IS NOT NULL").fetchall()
+    ids = [r["id"] for r in rows]
+    if not ids:
+        return {"deleted": 0}
+    return delete_media_items(MediaDeleteReq(ids=ids, delete_from_disk=True))
+
+
+@app.post("/api/media/upload")
+async def upload_media_from_pc_browser(
+    background_tasks: BackgroundTasks,
+    files: List[UploadFile] = File(...),
+    folder_name: Optional[str] = Form(None),
+):
+    default_drv = _pick_largest_drive()
+    chosen_drive = str(get_setting("default_upload_drive", default_drv) or default_drv)
+    chosen_folder = _clean_label(folder_name or "PC Uploads", "PC Uploads")
+    safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "PC Uploads"
+
+    base_folder_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+    base_folder_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir = _resolve_upload_dest_dir(base_folder_dir, None)
+
+    uploaded = []
+    for f in files:
+        orig_name = Path(f.filename or f"upload_{uuid.uuid4().hex[:6]}.jpg").name
+        orig_name = "".join(c for c in orig_name if c not in '<>:"/\\|?*').strip() or f"upload_{uuid.uuid4().hex[:6]}.jpg"
+        dest_path = dest_dir / orig_name
+        if dest_path.exists():
+            dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+        raw = await f.read()
+        if not raw:
+            continue
+        dest_path.write_bytes(raw)
+        res = _finalize_uploaded_file(dest_path, base_folder_dir, safe_folder, "PC Browser", None, background_tasks)
+        uploaded.append(res)
+
+    return {"uploaded": len(uploaded), "items": uploaded}
+
+
+@app.post("/api/media/download-zip")
+def download_media_zip(req: MediaIdsReq):
+    if not req.ids:
+        raise HTTPException(status_code=400, detail="No media IDs provided.")
+    ph_str = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        rows = conn.execute(
+            f"SELECT filename, current_path FROM media_items WHERE id IN ({ph_str}) AND is_private = 0",
+            req.ids,
+        ).fetchall()
+
+    buf = io.BytesIO()
+    used_names: Dict[str, int] = {}
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for r in rows:
+            p = Path(r["current_path"])
+            if not p.exists():
+                continue
+            name = r["filename"] or p.name
+            if name in used_names:
+                used_names[name] += 1
+                stem, ext = os.path.splitext(name)
+                name = f"{stem}_{used_names[name]}{ext}"
+            else:
+                used_names[name] = 0
+            zf.write(str(p), arcname=name)
+
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="LuminaVault_Export.zip"'},
+    )
+
+
+@app.post("/api/media/bulk-metadata")
+def bulk_metadata_api(req: BulkMetadataReq):
+    if not req.ids:
+        return {"updated": 0}
+    loc = req.location_name
+    if not loc and req.latitude is not None and req.longitude is not None:
+        loc = media_extras.reverse_geocode_coords(req.latitude, req.longitude)
+
+    ph_str = ",".join("?" * len(req.ids))
+    with db_session() as conn:
+        cur = conn.execute(
+            f"""
+            UPDATE media_items
+            SET taken_at = COALESCE(?, taken_at),
+                latitude = COALESCE(?, latitude),
+                longitude = COALESCE(?, longitude),
+                location_name = COALESCE(?, location_name)
+            WHERE id IN ({ph_str})
+            """,
+            [req.taken_at, req.latitude, req.longitude, loc] + req.ids,
+        )
+        return {"updated": cur.rowcount}
+
+
+@app.post("/api/media/{media_id}/edit")
+def save_photo_edit_api(media_id: int, req: PhotoEditReq):
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE media_items SET edit_params_json = ? WHERE id = ?",
+            (json.dumps(req.model_dump()), media_id),
+        )
+    return {"saved": True, "edited_file_url": f"/api/media/{media_id}/edited"}
+
+
+@app.get("/api/media/{media_id}/edited")
+def stream_edited_photo_api(media_id: int):
+    with db_session() as conn:
+        row = conn.execute(
+            "SELECT current_path, edit_params_json, is_private FROM media_items WHERE id = ?",
+            (media_id,),
+        ).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Media not found.")
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="File not found on disk.")
+    if not row["edit_params_json"]:
+        return _serve_media_file(path, web_friendly=True)
+    params = json.loads(row["edit_params_json"])
+    img_bytes = media_extras.render_edited_image_bytes(path, params)
+    return Response(content=img_bytes, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/media/cleanup-categories")
 def list_cleanup_categories(
     category: str = Query("screenshots"),
     limit: int = Query(250, ge=1, le=600),
 ):
-    """Categorized review & cleanup: screenshots, low_res (pixelated), damaged, bad_faces."""
     with db_session() as conn:
-        screenshots_where = """
-            is_private = 0 AND is_live_companion = 0 AND (
+        base_filter = "is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL"
+        screenshots_where = f"""
+            {base_filter} AND (
                 lower(filename) LIKE '%screenshot%'
                 OR lower(filename) LIKE '%screen_shot%'
                 OR lower(filename) LIKE '%screen shot%'
@@ -1777,31 +2210,45 @@ def list_cleanup_categories(
                 OR lower(filename) LIKE 'img_%.png'
             )
         """
-        low_res_where = """
-            is_private = 0 AND is_live_companion = 0 AND media_type = 'photo' AND (
+        low_res_where = f"""
+            {base_filter} AND media_type = 'photo' AND (
                 (width > 0 AND height > 0 AND (width < 480 OR height < 480 OR (width * height) < 300000))
                 OR (file_size > 0 AND file_size < 45000)
             )
         """
-        damaged_where = """
-            is_private = 0 AND is_live_companion = 0 AND (
-                file_size <= 0
-                OR thumb_path IS NULL
-                OR thumb_path = ''
-                OR (media_type = 'photo' AND (width <= 0 OR height <= 0))
-            )
+        blurry_where = f"""
+            {base_filter} AND media_type = 'photo' AND blur_score IS NOT NULL AND blur_score < 28.0
         """
 
         screenshots_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {screenshots_where}").fetchone()[0]
         low_res_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {low_res_where}").fetchone()[0]
-        damaged_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {damaged_where}").fetchone()[0]
+        blurry_count = conn.execute(f"SELECT COUNT(*) FROM media_items WHERE {blurry_where}").fetchone()[0]
+
+        all_non_private = conn.execute(
+            f"""
+            SELECT * FROM media_items
+            WHERE {base_filter}
+            ORDER BY COALESCE(taken_at, created_at) DESC
+            """
+        ).fetchall()
+
+        damaged_rows = []
+        for mr in all_non_private:
+            cur_path = mr["current_path"]
+            missing_on_disk = not cur_path or not Path(cur_path).exists()
+            missing_thumb = not mr["thumb_path"] or not Path(mr["thumb_path"]).exists()
+            bad_dims = mr["media_type"] == "photo" and ((mr["width"] or 0) <= 0 or (mr["height"] or 0) <= 0)
+            if missing_on_disk or (mr["file_size"] or 0) <= 0 or missing_thumb or bad_dims:
+                damaged_rows.append(mr)
+
+        damaged_count = len(damaged_rows)
 
         face_rows = conn.execute(
             """
             SELECT f.media_id, f.bbox_json
             FROM faces f
             JOIN media_items m ON m.id = f.media_id
-            WHERE m.is_private = 0 AND m.is_live_companion = 0
+            WHERE m.is_private = 0 AND m.is_live_companion = 0 AND m.deleted_at IS NULL
             ORDER BY f.media_id DESC
             """
         ).fetchall()
@@ -1841,25 +2288,27 @@ def list_cleanup_categories(
                 f"SELECT * FROM media_items WHERE {low_res_where} ORDER BY file_size ASC LIMIT ?",
                 (limit,),
             ).fetchall()
-        elif category == "damaged":
+        elif category == "blurry":
             selected_rows = conn.execute(
-                f"SELECT * FROM media_items WHERE {damaged_where} ORDER BY COALESCE(taken_at, created_at) DESC LIMIT ?",
+                f"SELECT * FROM media_items WHERE {blurry_where} ORDER BY blur_score ASC LIMIT ?",
                 (limit,),
             ).fetchall()
+        elif category == "damaged":
+            selected_rows = damaged_rows[:limit]
         elif category == "bad_faces":
             target_ids = bad_face_media_ids[:limit]
             if target_ids:
                 placeholders = ",".join("?" * len(target_ids))
-                raw_rows = conn.execute(
+                selected_rows = conn.execute(
                     f"SELECT * FROM media_items WHERE id IN ({placeholders}) ORDER BY COALESCE(taken_at, created_at) DESC",
                     target_ids,
                 ).fetchall()
-                selected_rows = raw_rows
 
     return {
         "counts": {
             "screenshots": screenshots_count,
             "low_res": low_res_count,
+            "blurry": blurry_count,
             "damaged": damaged_count,
             "bad_faces": bad_faces_count,
         },
@@ -1876,6 +2325,10 @@ def list_media(
     q: Optional[str] = Query(None),
     semantic: bool = Query(False),
     sort: str = Query("newest"),
+    view: str = Query("library"),  # 'library' | 'favorites' | 'recent' | 'archive' | 'trash'
+    stack_id: Optional[str] = Query(None),
+    media_ids: Optional[str] = Query(None),
+    profile_id: Optional[int] = Query(None),
     limit: int = Query(120, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
@@ -1888,7 +2341,7 @@ def list_media(
         placeholders = ",".join("?" * len(ordered_ids))
         with db_session() as conn:
             rows = conn.execute(
-                f"SELECT * FROM media_items WHERE id IN ({placeholders}) AND is_private = 0 AND is_live_companion = 0",
+                f"SELECT * FROM media_items WHERE id IN ({placeholders}) AND is_private = 0 AND is_live_companion = 0 AND deleted_at IS NULL",
                 ordered_ids,
             ).fetchall()
         row_map = {r["id"]: dict(r) for r in rows}
@@ -1901,8 +2354,28 @@ def list_media(
         return {"items": items, "total": len(items), "mode": "semantic"}
 
     clauses = ["m.is_private = 0", "m.is_live_companion = 0"]
+    if view == "trash":
+        clauses.append("m.deleted_at IS NOT NULL")
+    elif view == "archive":
+        clauses.append("m.deleted_at IS NULL")
+        clauses.append("m.is_archived = 1")
+    elif view == "favorites":
+        clauses.append("m.deleted_at IS NULL")
+        clauses.append("m.is_archived = 0")
+        clauses.append("m.is_favorite = 1")
+    else:
+        clauses.append("m.deleted_at IS NULL")
+        clauses.append("m.is_archived = 0")
+
     params: List[Any] = []
     join_sql = ""
+
+    if media_ids:
+        parsed_ids = [int(x) for x in media_ids.split(",") if x.strip().isdigit()]
+        if parsed_ids:
+            ph = ",".join("?" * len(parsed_ids))
+            clauses.append(f"m.id IN ({ph})")
+            params.extend(parsed_ids)
 
     if media_type in ("photo", "video"):
         clauses.append("m.media_type = ?")
@@ -1915,10 +2388,32 @@ def list_media(
         join_sql = "JOIN faces f ON f.media_id = m.id"
         clauses.append("f.person_id = ?")
         params.append(person_id)
+    if stack_id:
+        clauses.append("m.stack_id = ?")
+        params.append(stack_id)
     if q:
-        clauses.append("(m.filename LIKE ? OR m.source_label LIKE ? OR m.camera_model LIKE ?)")
+        clauses.append("(m.filename LIKE ? OR m.source_label LIKE ? OR m.camera_model LIKE ? OR m.location_name LIKE ? OR m.ai_caption LIKE ? OR m.ocr_text LIKE ?)")
         like = f"%{q.strip()}%"
-        params.extend([like, like, like])
+        params.extend([like, like, like, like, like, like])
+
+    if profile_id and profile_id > 1:
+        with db_session() as conn:
+            prof = conn.execute(
+                "SELECT partner_share_person_ids FROM user_profiles WHERE id = ?",
+                (profile_id,),
+            ).fetchone()
+        if prof and prof["partner_share_person_ids"]:
+            try:
+                shared_pids = [int(x) for x in json.loads(prof["partner_share_person_ids"])]
+            except Exception:
+                shared_pids = []
+            if shared_pids:
+                ph_pids = ",".join("?" * len(shared_pids))
+                clauses.append(
+                    f"(m.profile_id = ? OR m.id IN (SELECT media_id FROM faces WHERE person_id IN ({ph_pids})))"
+                )
+                params.append(profile_id)
+                params.extend(shared_pids)
 
     order_map = {
         "newest": "COALESCE(m.taken_at, m.created_at) DESC, m.id DESC",
@@ -1926,7 +2421,7 @@ def list_media(
         "largest": "m.file_size DESC, m.id DESC",
         "smallest": "m.file_size ASC, m.id ASC",
     }
-    order_sql = order_map.get(sort, order_map["newest"])
+    order_sql = "m.created_at DESC, m.id DESC" if view == "recent" else order_map.get(sort, order_map["newest"])
 
     where_sql = " AND ".join(clauses)
     with db_session() as conn:
@@ -1955,7 +2450,6 @@ def list_media(
 
 @app.post("/api/media/{media_id}/reveal")
 def reveal_media_in_explorer(media_id: int):
-    """Opens Windows File Explorer and highlights the exact file on disk."""
     with db_session() as conn:
         row = conn.execute("SELECT current_path FROM media_items WHERE id = ?", (media_id,)).fetchone()
     if not row or not row["current_path"]:
@@ -1974,13 +2468,19 @@ def delete_media_items(req: MediaDeleteReq):
         return {"deleted": 0}
 
     deleted = 0
+    affected_sources = set()
     chunk_size = 400
     with db_session() as conn:
         for i in range(0, len(req.ids), chunk_size):
             batch_ids = req.ids[i : i + chunk_size]
             placeholders = ",".join("?" * len(batch_ids))
             rows = conn.execute(
-                f"SELECT id, filename, file_size, file_hash, current_path, thumb_path, live_video_path FROM media_items WHERE id IN ({placeholders})",
+                f"""
+                SELECT id, filename, file_size, file_hash, current_path,
+                       thumb_path, live_video_path, source_label, is_live_companion
+                FROM media_items
+                WHERE id IN ({placeholders})
+                """,
                 batch_ids,
             ).fetchall()
 
@@ -1990,6 +2490,8 @@ def delete_media_items(req: MediaDeleteReq):
             ).fetchall()
 
             for r in rows:
+                if r["source_label"] and r["is_live_companion"] == 0:
+                    affected_sources.add(r["source_label"])
                 if r["thumb_path"]:
                     Path(r["thumb_path"]).unlink(missing_ok=True)
                 if req.delete_from_disk and r["current_path"]:
@@ -2016,6 +2518,38 @@ def delete_media_items(req: MediaDeleteReq):
             "DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM faces WHERE person_id IS NOT NULL)"
         )
 
+        for src_label in affected_sources:
+            remaining_in_db = conn.execute(
+                "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND source_label = ?",
+                (src_label,),
+            ).fetchone()[0]
+            ps_rows = conn.execute(
+                "SELECT device_name, phone_total FROM phone_sync_state WHERE folder_name = ? OR device_name = ?",
+                (src_label, src_label),
+            ).fetchall()
+            for ps in ps_rows:
+                p_total = int(ps["phone_total"] or 0)
+                new_synced = min(p_total, remaining_in_db) if p_total > 0 else remaining_in_db
+                if req.delete_from_disk and p_total > 0:
+                    new_pending = max(0, p_total - new_synced)
+                    conn.execute(
+                        """
+                        UPDATE phone_sync_state
+                        SET synced_count = ?, pending_count = ?, reported_at = datetime('now')
+                        WHERE device_name = ?
+                        """,
+                        (new_synced, new_pending, ps["device_name"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE phone_sync_state
+                        SET synced_count = ?, reported_at = datetime('now')
+                        WHERE device_name = ?
+                        """,
+                        (new_synced, ps["device_name"]),
+                    )
+
     return {"deleted": deleted, "deleted_from_disk": req.delete_from_disk}
 
 
@@ -2025,6 +2559,7 @@ def stream_public_media(
     media_id: int,
     web: bool = Query(False),
     transcode: bool = Query(False),
+    download: bool = Query(False),
     t: float = Query(0.0, ge=0.0),
 ):
     with db_session() as conn:
@@ -2038,7 +2573,7 @@ def stream_public_media(
         if not path.exists():
             raise HTTPException(status_code=404, detail="Media file not found on disk.")
         return _transcode_video_stream(path, t=t)
-    return _serve_media_file(path, web_friendly=web, request=request)
+    return _serve_media_file(path, web_friendly=web, request=request, download=download)
 
 
 @app.post("/api/media/{media_id}/hls")
@@ -2063,6 +2598,44 @@ def stream_live_photo_video(request: Request, media_id: int):
     return _serve_media_file(Path(row["live_video_path"]), web_friendly=False, request=request)
 
 
+# ---------------- Virtual & Smart Albums ----------------
+@app.get("/api/albums")
+def list_albums_api():
+    return {"albums": media_extras.list_albums()}
+
+
+@app.post("/api/albums")
+def create_album_api(req: AlbumCreateReq):
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="Album name is required.")
+    return media_extras.create_album(req.name, req.description, req.is_smart, req.rules)
+
+
+@app.get("/api/albums/{album_id}/media")
+def get_album_media_api(album_id: int, limit: int = Query(300, ge=1, le=600)):
+    res = media_extras.get_album_media_rows(album_id, limit=limit)
+    if not res:
+        raise HTTPException(status_code=404, detail="Album not found.")
+    album, rows = res
+    return {"album": album, "items": [_format_media_row(r) for r in rows]}
+
+
+@app.post("/api/albums/{album_id}/items")
+def add_album_items_api(album_id: int, req: AlbumItemsReq):
+    with db_session() as conn:
+        for mid in req.media_ids:
+            conn.execute("INSERT OR IGNORE INTO album_items (album_id, media_id) VALUES (?, ?)", (album_id, mid))
+    return {"added": len(req.media_ids)}
+
+
+@app.delete("/api/albums/{album_id}")
+def delete_album_api(album_id: int):
+    with db_session() as conn:
+        conn.execute("DELETE FROM albums WHERE id = ?", (album_id,))
+    return {"deleted": True}
+
+
+# ---------------- People ----------------
 @app.get("/api/people")
 def list_people():
     with db_session() as conn:
@@ -2073,7 +2646,7 @@ def list_people():
                    fc.crop_path AS cover_crop_path
             FROM people p
             JOIN faces f ON f.person_id = p.id
-            JOIN media_items m ON m.id = f.media_id AND m.is_private = 0
+            JOIN media_items m ON m.id = f.media_id AND m.is_private = 0 AND m.deleted_at IS NULL
             LEFT JOIN faces fc ON fc.id = p.cover_face_id
             GROUP BY p.id
             ORDER BY p.is_named DESC, photo_count DESC
@@ -2105,6 +2678,33 @@ def rename_person(person_id: int, req: PersonRenameReq):
     return {"id": person_id, "name": clean}
 
 
+@app.patch("/api/people/{person_id}/cover")
+def set_person_cover_api(person_id: int, req: PersonCoverReq):
+    with db_session() as conn:
+        face = conn.execute(
+            "SELECT id FROM faces WHERE person_id = ? AND media_id = ? LIMIT 1",
+            (person_id, req.media_id),
+        ).fetchone()
+        if not face:
+            raise HTTPException(status_code=404, detail="Face not found in this photo for this person.")
+        conn.execute("UPDATE people SET cover_face_id = ? WHERE id = ?", (face["id"], person_id))
+    return {"updated": True}
+
+
+@app.post("/api/people/{person_id}/tag-face")
+def manual_tag_face_api(person_id: int, req: ManualFaceTagReq):
+    with db_session() as conn:
+        media = conn.execute("SELECT thumb_path FROM media_items WHERE id = ?", (req.media_id,)).fetchone()
+        if not media:
+            raise HTTPException(status_code=404, detail="Media not found.")
+        bbox = json.dumps(req.bbox or [0, 0, 100, 100])
+        conn.execute(
+            "INSERT INTO faces (media_id, person_id, bbox_json, embedding, crop_path) VALUES (?, ?, ?, ?, ?)",
+            (req.media_id, person_id, bbox, b"\x00" * 512 * 4, media["thumb_path"] or ""),
+        )
+    return {"tagged": True}
+
+
 @app.post("/api/people/merge")
 def merge_people(req: PersonMergeReq):
     if req.source_id == req.target_id:
@@ -2117,7 +2717,6 @@ def merge_people(req: PersonMergeReq):
 
 @app.post("/api/people/{person_id}/delete-media")
 def delete_person_media(person_id: int, delete_from_disk: bool = Query(False)):
-    """Deletes every photo/video associated with a specific person."""
     with db_session() as conn:
         rows = conn.execute(
             "SELECT DISTINCT media_id FROM faces WHERE person_id = ?",
@@ -2129,12 +2728,166 @@ def delete_person_media(person_id: int, delete_from_disk: bool = Query(False)):
     return delete_media_items(MediaDeleteReq(ids=ids, delete_from_disk=delete_from_disk))
 
 
+# ---------------- Automation Workflows ----------------
+@app.get("/api/workflows")
+def list_workflows_api():
+    with db_session() as conn:
+        rows = conn.execute("SELECT * FROM automation_rules ORDER BY id DESC").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["enabled"] = bool(d["enabled"])
+        d["condition"] = json.loads(d.pop("condition_json") or "{}")
+        d["action"] = json.loads(d.pop("action_json") or "{}")
+        out.append(d)
+    return {"workflows": out}
+
+
+@app.post("/api/workflows")
+def create_workflow_api(req: WorkflowCreateReq):
+    with db_session() as conn:
+        cur = conn.execute(
+            "INSERT INTO automation_rules (name, trigger_type, condition_json, action_json) VALUES (?, ?, ?, ?)",
+            (req.name.strip() or "Rule", req.trigger_type, json.dumps(req.condition), json.dumps(req.action)),
+        )
+        return {"id": cur.lastrowid}
+
+
+@app.delete("/api/workflows/{rule_id}")
+def delete_workflow_api(rule_id: int):
+    with db_session() as conn:
+        conn.execute("DELETE FROM automation_rules WHERE id = ?", (rule_id,))
+    return {"deleted": True}
+
+
+# ---------------- Temporary Share Links & Photo Requests ----------------
+@app.get("/api/shares")
+def list_shares_api():
+    with db_session() as conn:
+        rows = conn.execute("SELECT id, token, title, album_id, expires_at, is_photo_request, target_folder, upload_count, created_at FROM share_links ORDER BY id DESC").fetchall()
+    return {"shares": rows_to_dicts(rows)}
+
+
+@app.post("/api/shares")
+def create_share_api(req: ShareCreateReq):
+    return media_extras.create_share_link(
+        title=req.title,
+        album_id=req.album_id,
+        media_ids=req.media_ids,
+        password=req.password,
+        expires_hours=req.expires_hours,
+        is_photo_request=req.is_photo_request,
+        target_folder=req.target_folder,
+    )
+
+
+@app.delete("/api/shares/{share_id}")
+def delete_share_api(share_id: int):
+    with db_session() as conn:
+        conn.execute("DELETE FROM share_links WHERE id = ?", (share_id,))
+    return {"deleted": True}
+
+
+@app.get("/api/share/{token}")
+def access_share_api(token: str, password: Optional[str] = Query(None)):
+    try:
+        res = media_extras.verify_share_access(token, password)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    if res.get("locked"):
+        return res
+
+    link = res["link"]
+    items = []
+    if link.get("album_id"):
+        alb_res = media_extras.get_album_media_rows(link["album_id"])
+        if alb_res:
+            items = [_format_media_row(r) for r in alb_res[1]]
+    else:
+        mids = json.loads(link.get("media_ids_json") or "[]")
+        if mids:
+            ph_str = ",".join("?" * len(mids))
+            with db_session() as conn:
+                rows = conn.execute(f"SELECT * FROM media_items WHERE id IN ({ph_str}) AND is_private = 0", mids).fetchall()
+            items = [_format_media_row(dict(r)) for r in rows]
+
+    return {
+        "locked": False,
+        "title": link["title"],
+        "is_photo_request": bool(link["is_photo_request"]),
+        "upload_count": link["upload_count"],
+        "items": items,
+    }
+
+
+@app.post("/api/share/{token}/upload")
+async def upload_to_photo_request(
+    token: str,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    password: Optional[str] = Form(None),
+):
+    try:
+        res = media_extras.verify_share_access(token, password)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    if res.get("locked"):
+        raise HTTPException(status_code=401, detail="Password required.")
+    link = res["link"]
+    if not link.get("is_photo_request"):
+        raise HTTPException(status_code=400, detail="This link does not accept uploads.")
+
+    default_drv = get_setting("default_upload_drive", _pick_largest_drive()) or _pick_largest_drive()
+    folder_name = link.get("target_folder") or f"Guest_{link['title'][:20]}"
+    safe_folder = "".join(c for c in folder_name if c not in '<>:"/\\|?*').strip() or "GuestUploads"
+    dest_dir = Path(default_drv) / "LuminaVaultBackups" / safe_folder
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    orig_name = Path(file.filename or f"guest_{uuid.uuid4().hex[:6]}.jpg").name
+    dest_path = dest_dir / orig_name
+    if dest_path.exists():
+        dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+    raw = await file.read()
+    dest_path.write_bytes(raw)
+
+    _finalize_uploaded_file(dest_path, dest_dir, safe_folder, "Guest Share", None, background_tasks)
+    with db_session() as conn:
+        conn.execute("UPDATE share_links SET upload_count = upload_count + 1 WHERE token = ?", (token,))
+    return {"uploaded": True, "filename": dest_path.name}
+
+
+# ---------------- Multi-User Family Profiles ----------------
+@app.get("/api/profiles")
+def list_profiles_api():
+    return {"profiles": media_extras.list_profiles()}
+
+
+@app.post("/api/profiles")
+def create_profile_api(req: ProfileCreateReq):
+    with db_session() as conn:
+        cur = conn.execute(
+            "INSERT INTO user_profiles (name, avatar_color, partner_share_person_ids) VALUES (?, ?, ?)",
+            (req.name.strip() or "Family Member", req.avatar_color, json.dumps(req.partner_share_person_ids or [])),
+        )
+        return {"id": cur.lastrowid}
+
+
+@app.delete("/api/profiles/{profile_id}")
+def delete_profile_api(profile_id: int):
+    if profile_id == 1:
+        raise HTTPException(status_code=400, detail="Cannot delete primary Owner profile.")
+    with db_session() as conn:
+        conn.execute("DELETE FROM user_profiles WHERE id = ?", (profile_id,))
+    return {"deleted": True}
+
+
 # ---------------- AI Control ----------------
 @app.get("/api/ai/status")
 def get_ai_status_api():
     with db_session() as conn:
         pending = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0"
+            "SELECT COUNT(*) FROM media_items WHERE ai_processed = 0 AND is_live_companion = 0 AND deleted_at IS NULL"
         ).fetchone()[0]
     status = ai_engine.get_ai_status()
     status["pending_queue"] = pending
@@ -2190,7 +2943,7 @@ def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str
         if not entry["backdrop_url"] and d.get("backdrop_url"):
             entry["backdrop_url"] = d["backdrop_url"]
         if not entry["overview"] and d.get("overview"):
-            entry["overview"] = d.get("overview")
+            entry["overview"] = d["overview"]
 
         s_num = str(d.get("season_number") or 1)
         entry["seasons"].setdefault(s_num, []).append(
@@ -2203,6 +2956,8 @@ def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str
                 "runtime": d.get("runtime") or 0,
                 "watch_progress": d.get("watch_progress") or 0.0,
                 "watch_completed": bool(d.get("watch_completed")),
+                "intro_start": d.get("intro_start"),
+                "intro_end": d.get("intro_end"),
                 "has_subtitles": d["has_subtitles"],
                 "subtitle_url": d["subtitle_url"],
                 "stream_url": d["stream_url"],
@@ -2227,7 +2982,7 @@ def _build_grouped_shows(rows: List[Dict[str, Any]], kind: str) -> List[Dict[str
 
 
 @app.get("/api/movies")
-def list_movies(q: Optional[str] = Query(None)):
+def list_movies(q: Optional[str] = Query(None), profile_id: Optional[int] = Query(None)):
     with db_session() as conn:
         if q:
             like = f"%{q.strip()}%"
@@ -2249,6 +3004,14 @@ def list_movies(q: Optional[str] = Query(None)):
                 """
             ).fetchall()
 
+        prof_prog_map: Dict[int, Dict[str, Any]] = {}
+        if profile_id and profile_id > 1:
+            for pr in conn.execute(
+                "SELECT movie_id, watch_progress, watch_completed, last_watched_at FROM profile_watch_progress WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall():
+                prof_prog_map[pr["movie_id"]] = dict(pr)
+
         cw_rows = conn.execute(
             """
             SELECT * FROM movies
@@ -2264,6 +3027,9 @@ def list_movies(q: Optional[str] = Query(None)):
 
     for r in rows:
         d = dict(r)
+        if d["id"] in prof_prog_map:
+            d["watch_progress"] = prof_prog_map[d["id"]]["watch_progress"]
+            d["watch_completed"] = prof_prog_map[d["id"]]["watch_completed"]
         d["genres"] = json.loads(d.pop("genres_json") or "[]")
         d["cast"] = json.loads(d.pop("cast_json") or "[]")
         d["stream_url"] = f"/api/movies/{d['id']}/stream"
@@ -2312,6 +3078,46 @@ def list_movies(q: Optional[str] = Query(None)):
     }
 
 
+@app.get("/api/movies/{movie_id}/tracks")
+def get_movie_tracks_api(movie_id: int):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
+    if not row or row["is_private"] == 1:
+        raise HTTPException(status_code=404, detail="Movie not found.")
+    return watch_extras.probe_media_tracks(_find_ffmpeg(), Path(row["current_path"]))
+
+
+@app.post("/api/movies/{movie_id}/intro")
+def set_movie_intro_api(movie_id: int, req: MovieIntroReq):
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE movies SET intro_start = ?, intro_end = ? WHERE id = ?",
+            (req.intro_start, req.intro_end, movie_id),
+        )
+    return {"saved": True}
+
+
+@app.post("/api/syncplay/room")
+def create_syncplay_room_api(req: SyncPlayCreateReq):
+    return watch_extras.create_syncplay_room(req.movie_id, req.host_name)
+
+
+@app.get("/api/syncplay/room/{code}")
+def get_syncplay_room_api(code: str, participant: Optional[str] = Query(None)):
+    room = watch_extras.get_syncplay_room(code, participant)
+    if not room:
+        raise HTTPException(status_code=404, detail="SyncPlay room not found.")
+    return room
+
+
+@app.post("/api/syncplay/room/{code}")
+def update_syncplay_room_api(code: str, req: SyncPlayUpdateReq):
+    room = watch_extras.update_syncplay_room(code, req.playing, req.position, req.participant)
+    if not room:
+        raise HTTPException(status_code=404, detail="SyncPlay room not found.")
+    return room
+
+
 @app.post("/api/movies/scour")
 def scour_movies_api(req: ScourMoviesReq, background_tasks: BackgroundTasks):
     background_tasks.add_task(scanner.scour_pc_for_movies, req.drives)
@@ -2333,7 +3139,6 @@ def set_movie_kind_api(movie_id: int, req: MovieKindReq):
         if not row:
             raise HTTPException(status_code=404, detail="Item not found.")
 
-        series_title = None
         if req.media_kind in ("series", "anime"):
             series_title = (req.series_title or row["series_title"] or row["title"] or row["clean_title"]).strip()
             if row["series_title"]:
@@ -2389,27 +3194,47 @@ def save_movie_progress_api(movie_id: int, req: MovieProgressReq):
     dur = req.duration or 0.0
     completed = req.completed if req.completed is not None else (dur > 60 and req.progress >= dur * 0.93)
     with db_session() as conn:
-        conn.execute(
-            """
-            UPDATE movies
-            SET watch_progress = ?,
-                duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
-                watch_completed = ?,
-                last_watched_at = datetime('now')
-            WHERE id = ?
-            """,
-            (max(0.0, req.progress), dur, dur, 1 if completed else 0, movie_id),
-        )
+        if req.profile_id and req.profile_id > 1:
+            conn.execute(
+                """
+                INSERT INTO profile_watch_progress (profile_id, movie_id, watch_progress, watch_completed, last_watched_at)
+                VALUES (?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(profile_id, movie_id) DO UPDATE SET
+                    watch_progress = excluded.watch_progress,
+                    watch_completed = excluded.watch_completed,
+                    last_watched_at = datetime('now')
+                """,
+                (req.profile_id, movie_id, max(0.0, req.progress), 1 if completed else 0),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE movies
+                SET watch_progress = ?,
+                    duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+                    watch_completed = ?,
+                    last_watched_at = datetime('now')
+                WHERE id = ?
+                """,
+                (max(0.0, req.progress), dur, dur, 1 if completed else 0, movie_id),
+            )
     return {"saved": True, "completed": completed}
 
 
 @app.get("/api/movies/{movie_id}/subtitles")
-def get_movie_subtitles(movie_id: int):
+def get_movie_subtitles(movie_id: int, track: Optional[int] = Query(None)):
     with db_session() as conn:
         row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
     if not row or row["is_private"] == 1:
         raise HTTPException(status_code=404, detail="Subtitles not available.")
-    sub_path = _find_subtitle_file(Path(row["current_path"]))
+
+    video_path = Path(row["current_path"])
+    if track is not None:
+        vtt = watch_extras.extract_embedded_subtitle_vtt(_find_ffmpeg(), video_path, sub_index=track)
+        if vtt:
+            return Response(content=vtt, media_type="text/vtt")
+
+    sub_path = _find_subtitle_file(video_path)
     if not sub_path:
         raise HTTPException(status_code=404, detail="No subtitle file found.")
 
@@ -2439,12 +3264,28 @@ def stream_movie(request: Request, movie_id: int, transcode: bool = Query(False)
 
 
 @app.post("/api/movies/{movie_id}/hls")
-def start_movie_hls(movie_id: int, t: float = Query(0.0, ge=0.0)):
+def start_movie_hls(
+    movie_id: int,
+    t: float = Query(0.0, ge=0.0),
+    mode: str = Query("auto"),
+    quality: str = Query("original"),
+    hw_accel: Optional[str] = Query(None),
+    audio_track: int = Query(0),
+    tone_map: bool = Query(False),
+):
     with db_session() as conn:
         row = conn.execute("SELECT current_path, is_private FROM movies WHERE id = ?", (movie_id,)).fetchone()
     if not row or row["is_private"] == 1:
         raise HTTPException(status_code=404, detail="Movie not found.")
-    return _start_hls_session(Path(row["current_path"]), start_at=t)
+    return _start_hls_session(
+        Path(row["current_path"]),
+        start_at=t,
+        mode=mode,
+        quality=quality,
+        hw_accel=hw_accel,
+        audio_track=audio_track,
+        tone_map=tone_map,
+    )
 
 
 @app.get("/api/hls/{session_id}/{file_name}")
@@ -2479,12 +3320,14 @@ def stop_hls_session_api(session_id: str):
 @app.get("/api/vault/status")
 def vault_status(x_vault_token: Optional[str] = Header(None)):
     with db_session() as conn:
-        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1").fetchone()[0]
+        private_count = conn.execute("SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND deleted_at IS NULL").fetchone()[0]
         pending_count = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND vault_review_status = 'pending'"
+            "SELECT COUNT(*) FROM media_items WHERE is_private = 1 AND deleted_at IS NULL AND vault_review_status = 'pending'"
         ).fetchone()[0]
     return {
         "has_pin": vault_manager.has_pin(),
+        "has_decoy_pin": vault_manager.has_decoy_pin(),
+        "encrypt_files": vault_manager.is_encryption_enabled(),
         "unlocked": vault_manager.verify_vault_token(x_vault_token),
         "private_count": private_count,
         "pending_review_count": pending_count,
@@ -2497,6 +3340,20 @@ def set_vault_pin(req: PinSetReq):
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
     return {"message": msg}
+
+
+@app.post("/api/vault/decoy-pin")
+def set_vault_decoy_pin(req: DecoyPinReq):
+    ok, msg = vault_manager.set_decoy_pin(req.decoy_pin, req.current_pin)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"message": msg}
+
+
+@app.post("/api/vault/encryption")
+def set_vault_encryption_api(req: VaultEncryptionReq):
+    vault_manager.set_encryption_enabled(req.enabled)
+    return {"encrypt_files": vault_manager.is_encryption_enabled()}
 
 
 @app.post("/api/vault/unlock")
@@ -2518,11 +3375,14 @@ def lock_vault_api(x_vault_token: Optional[str] = Header(None)):
 @app.get("/api/vault/items")
 def list_vault_items(x_vault_token: Optional[str] = Header(None)):
     tok = _require_vault_token(x_vault_token)
+    if vault_manager.is_decoy_token(tok):
+        return {"items": [], "folders": [], "movies": []}
+
     with db_session() as conn:
         media_rows = conn.execute(
             """
             SELECT * FROM media_items
-            WHERE is_private = 1
+            WHERE is_private = 1 AND deleted_at IS NULL
             ORDER BY COALESCE(taken_at, created_at) DESC
             """
         ).fetchall()
@@ -2550,7 +3410,9 @@ def get_vault_thumb(
     x_vault_token: Optional[str] = Header(None),
     token: Optional[str] = Query(None),
 ):
-    _require_vault_token(x_vault_token, token)
+    tok = _require_vault_token(x_vault_token, token)
+    if vault_manager.is_decoy_token(tok):
+        raise HTTPException(status_code=404, detail="Not found.")
     with db_session() as conn:
         row = conn.execute("SELECT thumb_path FROM media_items WHERE id = ? AND is_private = 1", (media_id,)).fetchone()
     if not row or not row["thumb_path"]:
@@ -2571,18 +3433,37 @@ def stream_vault_file(
     transcode: bool = Query(False),
     t: float = Query(0.0, ge=0.0),
 ):
-    _require_vault_token(x_vault_token, token)
+    tok = _require_vault_token(x_vault_token, token)
+    if vault_manager.is_decoy_token(tok):
+        raise HTTPException(status_code=404, detail="Not found.")
     with db_session() as conn:
         row = conn.execute(
-            "SELECT current_path, media_type FROM media_items WHERE id = ? AND is_private = 1",
+            "SELECT current_path, media_type, is_encrypted FROM media_items WHERE id = ? AND is_private = 1",
             (media_id,),
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Vault file not found.")
     path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Vault file missing on disk.")
+
+    is_enc = bool(row["is_encrypted"]) if "is_encrypted" in row.keys() else False
+    if is_enc:
+        try:
+            raw = vault_manager.read_vault_file_decrypted(path, tok)
+            clean_ext = path.with_suffix("").suffix.lower() if path.suffix.lower() == ".lvault" else path.suffix.lower()
+            if web and clean_ext in {".heic", ".heif", ".dng", ".tiff", ".tif"}:
+                with Image.open(io.BytesIO(raw)) as img:
+                    rgb = ImageOps.exif_transpose(img).convert("RGB")
+                    buf = io.BytesIO()
+                    rgb.save(buf, format="JPEG", quality=92)
+                    return Response(content=buf.getvalue(), media_type="image/jpeg")
+            mtype = "video/mp4" if row["media_type"] == "video" else "image/jpeg"
+            return Response(content=raw, media_type=mtype, headers={"Cache-Control": "no-store"})
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Decryption error: {exc}")
+
     if transcode and row["media_type"] == "video":
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="Vault file not found.")
         return _transcode_video_stream(path, t=t)
     return _serve_media_file(path, web_friendly=web, request=request)
 
@@ -2594,7 +3475,9 @@ def start_vault_hls(
     token: Optional[str] = Query(None),
     t: float = Query(0.0, ge=0.0),
 ):
-    _require_vault_token(x_vault_token, token)
+    tok = _require_vault_token(x_vault_token, token)
+    if vault_manager.is_decoy_token(tok):
+        raise HTTPException(status_code=404, detail="Not found.")
     with db_session() as conn:
         row = conn.execute(
             "SELECT current_path, media_type FROM media_items WHERE id = ? AND is_private = 1",
@@ -2650,9 +3533,13 @@ def review_flagged_media(
 @app.get("/api/sync/config")
 def get_sync_config():
     default_drv = _pick_largest_drive()
+    tmpl = get_setting("storage_template", "flat") or "flat"
+    if tmpl not in VALID_STORAGE_TEMPLATES:
+        tmpl = "flat"
     return {
         "drive": get_setting("default_upload_drive", default_drv),
         "folder_name": _clean_label(get_setting("default_upload_folder", "iPhone"), "iPhone"),
+        "storage_template": tmpl,
     }
 
 
@@ -2662,12 +3549,13 @@ def save_sync_config(req: SyncConfigReq):
         raise HTTPException(status_code=400, detail="Selected drive does not exist on PC.")
     set_setting("default_upload_drive", req.drive)
     set_setting("default_upload_folder", _clean_label(req.folder_name, "iPhone"))
+    if req.storage_template is not None and req.storage_template in VALID_STORAGE_TEMPLATES:
+        set_setting("storage_template", req.storage_template)
     return get_sync_config()
 
 
 @app.post("/api/sync/phone-report")
 def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Header(None)):
-    """Receives live counts and storage metrics from the user's iPhone."""
     _phone_presence["last_seen_epoch"] = time.time()
     folder_name = _clean_label(req.folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
     device_name = (
@@ -2723,7 +3611,7 @@ def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Hea
             ),
         )
         synced_db = conn.execute(
-            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND source_label = ?",
+            "SELECT COUNT(*) FROM media_items WHERE is_live_companion = 0 AND deleted_at IS NULL AND source_label = ?",
             (folder_name,),
         ).fetchone()[0]
         aliases_count = conn.execute("SELECT COUNT(*) FROM sync_aliases").fetchone()[0]
@@ -2745,12 +3633,11 @@ def report_phone_total(req: PhoneReportReq, x_client_device: Optional[str] = Hea
 
 @app.post("/api/sync/verify-backed-up")
 def verify_backed_up_for_cleanup(req: SyncCheckReq):
-    """Strict verification (exact file_hash OR filename + exact file_size + file exists on disk) for 'Free Up iPhone Space'."""
     verified_ids: List[str] = []
     with db_session() as conn:
         by_hash = {}
         by_name_size = {}
-        for r in conn.execute("SELECT file_hash, filename, file_size, current_path FROM media_items").fetchall():
+        for r in conn.execute("SELECT file_hash, filename, file_size, current_path FROM media_items WHERE deleted_at IS NULL").fetchall():
             if r["current_path"] and Path(r["current_path"]).exists():
                 if r["file_hash"]:
                     by_hash[r["file_hash"]] = True
@@ -2868,7 +3755,6 @@ def delete_large_video_entry(video_id: int):
 
 @app.get("/api/sync/synced-names")
 def get_synced_names(folder_name: Optional[str] = Query(None)):
-    """Fast, compact list for the native iOS app."""
     _phone_presence["last_seen_epoch"] = time.time()
     target_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
     names_set = set()
@@ -2925,18 +3811,28 @@ def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None))
 
     known_hashes = set()
     known_name_size = set()
+    known_ts_name = set()
+    known_ts_stem = set()
     known_aliases = set()
     known_stems = set()
 
     with db_session() as conn:
         for r in conn.execute(
-            "SELECT file_hash, filename, file_size, media_type, source_label, is_private FROM media_items"
+            "SELECT file_hash, filename, file_size, media_type, source_label, is_private, taken_at FROM media_items"
         ).fetchall():
             if r["file_hash"]:
                 known_hashes.add(r["file_hash"])
             if r["filename"]:
-                known_name_size.add((r["filename"].lower(), int(r["file_size"] or 0)))
+                fname_l = r["filename"].lower()
+                fsize = int(r["file_size"] or 0)
+                if fsize > 0:
+                    known_name_size.add((fname_l, fsize))
                 stem_l = Path(r["filename"]).stem.lower()
+                ts_min = _normalize_ts_minute(r["taken_at"])
+                if ts_min:
+                    known_ts_name.add((ts_min, fname_l))
+                    if r["media_type"]:
+                        known_ts_stem.add((ts_min, stem_l, r["media_type"]))
                 if r["source_label"] == current_phone or r["is_private"] == 1 or (
                     len(stem_l) >= 5 and stem_l not in generic_stems
                 ):
@@ -2944,8 +3840,8 @@ def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None))
         for r in conn.execute("SELECT file_hash, filename, file_size FROM sync_history").fetchall():
             if r["file_hash"]:
                 known_hashes.add(r["file_hash"])
-            if r["filename"]:
-                known_name_size.add((r["filename"].lower(), int(r["file_size"] or 0)))
+            if r["filename"] and int(r["file_size"] or 0) > 0:
+                known_name_size.add((r["filename"].lower(), int(r["file_size"])))
         for r in conn.execute("SELECT filename, file_hash FROM sync_aliases").fetchall():
             if r["filename"]:
                 known_aliases.add(r["filename"].lower())
@@ -2955,21 +3851,34 @@ def sync_check(req: SyncCheckReq, x_client_device: Optional[str] = Header(None))
     results = []
     for item in req.items:
         synced = False
+        reason = None
+        fname_l = item.filename.lower()
+        ext = Path(item.filename).suffix.lower()
+        stem_lower = Path(item.filename).stem.lower()
+        mtype = "photo" if ext in PHOTO_EXTENSIONS else ("video" if ext in VIDEO_EXTENSIONS else None)
+        ts_min = _normalize_ts_minute(item.taken_at)
+
         if item.file_hash and item.file_hash in known_hashes:
             synced = True
-        elif (item.filename.lower(), int(item.file_size)) in known_name_size:
+            reason = "hash"
+        elif item.file_size > 0 and (fname_l, int(item.file_size)) in known_name_size:
             synced = True
-        elif item.filename.lower() in known_aliases:
+            reason = "name_size"
+        elif ts_min and (ts_min, fname_l) in known_ts_name:
             synced = True
-        else:
-            ext = Path(item.filename).suffix.lower()
-            stem_lower = Path(item.filename).stem.lower()
-            mtype = "photo" if ext in PHOTO_EXTENSIONS else ("video" if ext in VIDEO_EXTENSIONS else None)
-            if mtype and len(stem_lower) >= 5 and stem_lower not in generic_stems:
-                if (stem_lower, mtype) in known_stems:
-                    synced = True
+            reason = "timestamp_name"
+        elif ts_min and mtype and (ts_min, stem_lower, mtype) in known_ts_stem:
+            synced = True
+            reason = "timestamp_stem"
+        elif fname_l in known_aliases:
+            synced = True
+            reason = "alias"
+        elif mtype and len(stem_lower) >= 5 and stem_lower not in generic_stems:
+            if (stem_lower, mtype) in known_stems:
+                synced = True
+                reason = "stem"
 
-        results.append({"client_id": item.client_id, "synced": synced})
+        results.append({"client_id": item.client_id, "synced": synced, "match_reason": reason})
 
     synced_count = sum(1 for r in results if r["synced"])
     _touch_sync_session(
@@ -3101,7 +4010,6 @@ async def stream_upload_file(
     x_taken_at: Optional[str] = Header(None),
     x_make_private: Optional[str] = Header(None),
 ):
-    """Resumable streaming upload endpoint for iOS URLSession background upload tasks."""
     _phone_presence["last_seen_epoch"] = time.time()
     safe_id = "".join(c for c in _decode_header(x_upload_id) if c.isalnum() or c in "-_")
     if not safe_id:
@@ -3172,8 +4080,8 @@ async def stream_upload_file(
         )
         return {"received": actual_size, "complete": False, "synced": False, "filename": orig_name}
 
-    target_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
-    target_dir.mkdir(parents=True, exist_ok=True)
+    base_folder_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+    base_folder_dir.mkdir(parents=True, exist_ok=True)
     fhash = scanner.compute_file_hash(part_file)
 
     with db_session() as conn:
@@ -3207,7 +4115,8 @@ async def stream_upload_file(
                 "filename": orig_name,
             }
 
-    dest_path = target_dir / orig_name
+    dest_dir = _resolve_upload_dest_dir(base_folder_dir, x_taken_at)
+    dest_path = dest_dir / orig_name
     if dest_path.exists():
         if dest_path.stat().st_size == actual_size:
             shutil.rmtree(session_dir, ignore_errors=True)
@@ -3218,13 +4127,13 @@ async def stream_upload_file(
                 "duplicate": True,
                 "filename": orig_name,
             }
-        dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+        dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
 
     shutil.move(str(part_file), str(dest_path))
     shutil.rmtree(session_dir, ignore_errors=True)
 
     res = _finalize_uploaded_file(
-        dest_path, target_dir, safe_folder, device_name, x_taken_at, background_tasks, make_private=make_private
+        dest_path, base_folder_dir, safe_folder, device_name, x_taken_at, background_tasks, make_private=make_private
     )
     return {
         "received": actual_size,
@@ -3246,7 +4155,6 @@ async def upload_media_universal(
     x_drive: Optional[str] = Header(None),
     x_folder_name: Optional[str] = Header(None),
 ):
-    """Accepts BOTH multipart/form-data and raw binary uploads with header metadata."""
     try:
         content_type = (request.headers.get("content-type") or "").lower()
         default_drv = _pick_largest_drive()
@@ -3305,8 +4213,8 @@ async def upload_media_universal(
         chosen_folder = _clean_label(folder_name or get_setting("default_upload_folder", "iPhone"), "iPhone")
         safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
 
-        target_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
-        target_dir.mkdir(parents=True, exist_ok=True)
+        base_folder_dir = Path(chosen_drive) / "LuminaVaultBackups" / safe_folder
+        base_folder_dir.mkdir(parents=True, exist_ok=True)
 
         file_hash = _compute_bytes_hash(raw_bytes)
         with db_session() as conn:
@@ -3344,7 +4252,8 @@ async def upload_media_universal(
                 )
                 return {"synced": True, "duplicate": True, "filename": orig_name}
 
-        dest_path = target_dir / orig_name
+        dest_dir = _resolve_upload_dest_dir(base_folder_dir, taken_at)
+        dest_path = dest_dir / orig_name
         if dest_path.exists():
             if dest_path.stat().st_size == len(raw_bytes):
                 with db_session() as conn:
@@ -3361,10 +4270,10 @@ async def upload_media_universal(
                     skipped_inc=1,
                 )
                 return {"synced": True, "duplicate": True, "filename": orig_name}
-            dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+            dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
 
         dest_path.write_bytes(raw_bytes)
-        return _finalize_uploaded_file(dest_path, target_dir, safe_folder, device_name, taken_at, background_tasks)
+        return _finalize_uploaded_file(dest_path, base_folder_dir, safe_folder, device_name, taken_at, background_tasks)
     except HTTPException as exc:
         _touch_sync_session(stage="checking", message="Upload error", error=str(exc.detail))
         raise
@@ -3467,12 +4376,13 @@ def complete_chunk_upload(
 
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     safe_folder = "".join(c for c in _clean_label(meta["folder_name"], "iPhone") if c not in '<>:"/\\|?*').strip() or "PhoneBackup"
-    target_dir = Path(meta["drive"]) / "LuminaVaultBackups" / safe_folder
-    target_dir.mkdir(parents=True, exist_ok=True)
+    base_folder_dir = Path(meta["drive"]) / "LuminaVaultBackups" / safe_folder
+    base_folder_dir.mkdir(parents=True, exist_ok=True)
 
-    dest_path = target_dir / meta["filename"]
+    dest_dir = _resolve_upload_dest_dir(base_folder_dir, taken_at)
+    dest_path = dest_dir / meta["filename"]
     if dest_path.exists():
-        dest_path = target_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
+        dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
 
     try:
         with open(dest_path, "wb") as out:
@@ -3515,7 +4425,7 @@ def complete_chunk_upload(
             )
             return {"synced": True, "duplicate": True, "filename": meta["filename"]}
 
-    return _finalize_uploaded_file(dest_path, target_dir, safe_folder, clean_dev, taken_at, background_tasks)
+    return _finalize_uploaded_file(dest_path, base_folder_dir, safe_folder, clean_dev, taken_at, background_tasks)
 
 
 @app.get("/api/sync/stats")
@@ -3569,3 +4479,5 @@ if (STATIC_DIR / "index.html").exists():
         if full_path and candidate.exists() and candidate.is_file():
             return FileResponse(str(candidate))
         return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
+
+ 

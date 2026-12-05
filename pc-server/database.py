@@ -56,6 +56,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS media_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_hash TEXT,
+                phash TEXT,
                 filename TEXT NOT NULL,
                 original_path TEXT NOT NULL,
                 current_path TEXT UNIQUE NOT NULL,
@@ -71,15 +72,28 @@ def init_db() -> None:
                 camera_model TEXT,
                 latitude REAL,
                 longitude REAL,
+                location_name TEXT,
                 thumb_path TEXT,
                 clip_embedding BLOB,
+                ai_caption TEXT,
+                ocr_text TEXT,
+                blur_score REAL DEFAULT 100.0,
                 nsfw_score REAL NOT NULL DEFAULT 0.0,
                 is_private INTEGER NOT NULL DEFAULT 0,
                 is_hidden_on_disk INTEGER NOT NULL DEFAULT 0,
+                is_encrypted INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT,
+                stack_id TEXT,
+                edit_params_json TEXT,
+                is_panorama INTEGER NOT NULL DEFAULT 0,
+                is_360 INTEGER NOT NULL DEFAULT 0,
                 vault_review_status TEXT NOT NULL DEFAULT 'none',
                 ai_processed INTEGER NOT NULL DEFAULT 0,
                 live_video_path TEXT,
                 is_live_companion INTEGER NOT NULL DEFAULT 0,
+                profile_id INTEGER DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -136,9 +150,71 @@ def init_db() -> None:
                 watch_progress REAL NOT NULL DEFAULT 0.0,
                 watch_completed INTEGER NOT NULL DEFAULT 0,
                 last_watched_at TEXT,
+                intro_start REAL,
+                intro_end REAL,
                 is_private INTEGER NOT NULL DEFAULT 0,
                 is_hidden_on_disk INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS albums (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                is_smart INTEGER NOT NULL DEFAULT 0,
+                rules_json TEXT DEFAULT '{}',
+                cover_media_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS album_items (
+                album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+                media_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (album_id, media_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS automation_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                trigger_type TEXT NOT NULL DEFAULT 'on_index', -- 'on_upload' | 'on_index'
+                condition_json TEXT NOT NULL DEFAULT '{}',
+                action_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS share_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                token TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL DEFAULT 'Shared Album',
+                album_id INTEGER REFERENCES albums(id) ON DELETE CASCADE,
+                media_ids_json TEXT DEFAULT '[]',
+                password_hash TEXT,
+                expires_at TEXT,
+                is_photo_request INTEGER NOT NULL DEFAULT 0,
+                target_folder TEXT,
+                upload_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                avatar_color TEXT NOT NULL DEFAULT '#3B82F6',
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                pin_hash TEXT,
+                partner_share_person_ids TEXT DEFAULT '[]',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_watch_progress (
+                profile_id INTEGER NOT NULL REFERENCES user_profiles(id) ON DELETE CASCADE,
+                movie_id INTEGER NOT NULL REFERENCES movies(id) ON DELETE CASCADE,
+                watch_progress REAL NOT NULL DEFAULT 0.0,
+                watch_completed INTEGER NOT NULL DEFAULT 0,
+                last_watched_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (profile_id, movie_id)
             );
 
             CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -210,8 +286,24 @@ def init_db() -> None:
             "ALTER TABLE movies ADD COLUMN watch_progress REAL NOT NULL DEFAULT 0.0",
             "ALTER TABLE movies ADD COLUMN watch_completed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE movies ADD COLUMN last_watched_at TEXT",
+            "ALTER TABLE movies ADD COLUMN intro_start REAL",
+            "ALTER TABLE movies ADD COLUMN intro_end REAL",
             "ALTER TABLE media_items ADD COLUMN live_video_path TEXT",
             "ALTER TABLE media_items ADD COLUMN is_live_companion INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN phash TEXT",
+            "ALTER TABLE media_items ADD COLUMN location_name TEXT",
+            "ALTER TABLE media_items ADD COLUMN ai_caption TEXT",
+            "ALTER TABLE media_items ADD COLUMN ocr_text TEXT",
+            "ALTER TABLE media_items ADD COLUMN blur_score REAL DEFAULT 100.0",
+            "ALTER TABLE media_items ADD COLUMN is_encrypted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN deleted_at TEXT",
+            "ALTER TABLE media_items ADD COLUMN stack_id TEXT",
+            "ALTER TABLE media_items ADD COLUMN edit_params_json TEXT",
+            "ALTER TABLE media_items ADD COLUMN is_panorama INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN is_360 INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE media_items ADD COLUMN profile_id INTEGER DEFAULT 1",
             "ALTER TABLE phone_sync_state ADD COLUMN synced_count INTEGER",
             "ALTER TABLE phone_sync_state ADD COLUMN pending_count INTEGER",
             "ALTER TABLE phone_sync_state ADD COLUMN phone_photos_count INTEGER",
@@ -229,10 +321,24 @@ def init_db() -> None:
             except Exception:
                 pass
 
-        try:
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_media_gps ON media_items(latitude, longitude)")
-        except Exception:
-            pass
+        for idx_sql in [
+            "CREATE INDEX IF NOT EXISTS idx_media_gps ON media_items(latitude, longitude)",
+            "CREATE INDEX IF NOT EXISTS idx_media_trash_archive ON media_items(is_archived, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_media_favorite ON media_items(is_favorite, is_private, deleted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_media_stack ON media_items(stack_id)",
+            "CREATE INDEX IF NOT EXISTS idx_media_phash ON media_items(phash)",
+        ]:
+            try:
+                conn.execute(idx_sql)
+            except Exception:
+                pass
+
+        # Ensure default Admin profile exists
+        prof_count = conn.execute("SELECT COUNT(*) FROM user_profiles").fetchone()[0]
+        if prof_count == 0:
+            conn.execute(
+                "INSERT INTO user_profiles (id, name, avatar_color, is_admin) VALUES (1, 'Owner', '#3B82F6', 1)"
+            )
 
 
 def get_setting(key: str, default: Optional[str] = None) -> Optional[str]:

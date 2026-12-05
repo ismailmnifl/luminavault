@@ -272,6 +272,11 @@ def _run_server():
 
 
 def main():
+    if "--wait-restart" in sys.argv:
+        deadline = time.time() + 6.0
+        while time.time() < deadline and _is_port_open("127.0.0.1", PORT, timeout=0.25):
+            time.sleep(0.2)
+
     # Single-instance check: if already running, just open the app window and exit
     if _is_port_open("127.0.0.1", PORT, timeout=0.35):
         if "--silent" not in sys.argv:
@@ -309,6 +314,17 @@ def main():
     def on_shortcut(icon, item):
         ensure_desktop_shortcut()
 
+    def on_restart(icon, item):
+        launcher, script = _get_silent_launcher_command()
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        subprocess.Popen(
+            [launcher, script, "--silent", "--wait-restart"],
+            cwd=str(BASE_DIR),
+            creationflags=flags,
+        )
+        icon.stop()
+        os._exit(0)
+
     def on_quit(icon, item):
         icon.stop()
         os._exit(0)
@@ -321,6 +337,7 @@ def main():
         pystray.MenuItem("Send Online Ping to iPhone", on_ping_phone),
         pystray.MenuItem("Refresh Desktop Shortcut", on_shortcut),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Restart Server", on_restart),
         pystray.MenuItem("Quit LuminaVault", on_quit),
     )
 

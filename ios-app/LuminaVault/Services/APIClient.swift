@@ -210,8 +210,12 @@ final class APIClient: @unchecked Sendable {
         try await request("/api/sync/config")
     }
 
-    func saveSyncConfig(drive: String, folderName: String) async throws -> SyncConfig {
-        let payload = try JSONEncoder().encode(["drive": drive, "folder_name": lvCleanLabel(folderName)])
+    func saveSyncConfig(drive: String, folderName: String, storageTemplate: String? = nil) async throws -> SyncConfig {
+        var dict: [String: String] = ["drive": drive, "folder_name": lvCleanLabel(folderName)]
+        if let tmpl = storageTemplate, !tmpl.isEmpty {
+            dict["storage_template"] = tmpl
+        }
+        let payload = try JSONEncoder().encode(dict)
         return try await request("/api/sync/config", method: "POST", body: payload)
     }
 
@@ -260,6 +264,11 @@ final class APIClient: @unchecked Sendable {
         return try await request("/api/sync/check", method: "POST", body: payload, timeout: 25)
     }
 
+    func syncMetadata(items: [SyncMetadataItem]) async throws -> SyncMetadataResponse {
+        let payload = try JSONEncoder().encode(["items": items])
+        return try await request("/api/sync/sync-metadata", method: "POST", body: payload, timeout: 45)
+    }
+
     func verifyBackedUp(items: [SyncCheckItem]) async throws -> VerifyBackedUpResponse {
         let payload = try JSONEncoder().encode(["items": items])
         return try await request("/api/sync/verify-backed-up", method: "POST", body: payload, timeout: 45)
@@ -276,7 +285,9 @@ final class APIClient: @unchecked Sendable {
         totalSize: Int64,
         offset: Int64,
         takenAt: String?,
-        makePrivate: Bool = false
+        makePrivate: Bool = false,
+        albums: [String] = [],
+        isFavorite: Bool = false
     ) throws -> URLRequest {
         let base = try baseURL()
         guard let url = URL(string: "\(base)/api/sync/stream") else {
@@ -306,10 +317,18 @@ final class APIClient: @unchecked Sendable {
         if makePrivate {
             req.setValue("1", forHTTPHeaderField: "X-Make-Private")
         }
+        if !albums.isEmpty,
+           let albumsData = try? JSONEncoder().encode(albums),
+           let albumsJSON = String(data: albumsData, encoding: .utf8) {
+            req.setValue(HeaderCoding.encode(albumsJSON), forHTTPHeaderField: "X-Albums")
+        }
+        if isFavorite {
+            req.setValue("1", forHTTPHeaderField: "X-Is-Favorite")
+        }
         return req
     }
 
-    // MARK: - Media Library, Memories, Places & Duplicates
+    // MARK: - Media Library, Albums, Memories, Places, Trips, Favorites, Archive, Trash & Duplicates
     func listSources() async throws -> SourcesResponse {
         let res: SourcesResponse = try await request("/api/sources")
         var merged: [String: Int] = [:]
@@ -324,6 +343,30 @@ final class APIClient: @unchecked Sendable {
         return SourcesResponse(sources: list)
     }
 
+    func listAlbums() async throws -> AlbumsResponse {
+        try await request("/api/albums")
+    }
+
+    func createAlbum(name: String, isSmart: Bool = false, rules: [String: String] = [:]) async throws -> CreateAlbumResponse {
+        var dict: [String: Any] = ["name": name, "is_smart": isSmart]
+        if isSmart { dict["rules"] = rules }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/albums", method: "POST", body: data)
+    }
+
+    func addAlbumItems(albumId: Int, mediaIds: [Int]) async throws {
+        let data = try JSONEncoder().encode(["media_ids": mediaIds])
+        try await requestVoid("/api/albums/\(albumId)/items", method: "POST", body: data)
+    }
+
+    func deleteAlbum(id: Int) async throws {
+        try await requestVoid("/api/albums/\(id)", method: "DELETE")
+    }
+
+    func getAlbumMedia(id: Int) async throws -> AlbumMediaResponse {
+        try await request("/api/albums/\(id)/media")
+    }
+
     func listMemories(limit: Int = 30) async throws -> MemoriesResponse {
         try await request("/api/memories?limit=\(limit)")
     }
@@ -332,8 +375,26 @@ final class APIClient: @unchecked Sendable {
         try await request("/api/places?limit=\(limit)")
     }
 
+    func listTrips() async throws -> TripsResponse {
+        try await request("/api/trips", timeout: 30)
+    }
+
+    func yearInReview(year: Int? = nil) async throws -> YearInReviewResponse {
+        let path = year != nil ? "/api/year-in-review?year=\(year!)" : "/api/year-in-review"
+        return try await request(path, timeout: 30)
+    }
+
     func listDuplicates() async throws -> DuplicatesResponse {
         try await request("/api/media/duplicates", timeout: 45)
+    }
+
+    func listSimilar(maxDistance: Int = 8) async throws -> SimilarResponse {
+        try await request("/api/media/similar?max_distance=\(maxDistance)", timeout: 45)
+    }
+
+    func cleanupCategories(category: String = "screenshots", limit: Int = 250) async throws -> CleanupCategoriesResponse {
+        let enc = HeaderCoding.encode(category)
+        return try await request("/api/media/cleanup-categories?category=\(enc)&limit=\(limit)", timeout: 45)
     }
 
     func listMedia(
@@ -343,6 +404,8 @@ final class APIClient: @unchecked Sendable {
         query: String? = nil,
         semantic: Bool = false,
         sort: MediaSort = .newest,
+        view: String = "library",
+        mediaIds: [Int]? = nil,
         limit: Int = 120,
         offset: Int = 0
     ) async throws -> MediaListResponse {
@@ -350,6 +413,7 @@ final class APIClient: @unchecked Sendable {
         var items = [
             URLQueryItem(name: "media_type", value: mediaType),
             URLQueryItem(name: "sort", value: sort.apiValue),
+            URLQueryItem(name: "view", value: view),
             URLQueryItem(name: "limit", value: "\(limit)"),
             URLQueryItem(name: "offset", value: "\(offset)")
         ]
@@ -359,6 +423,9 @@ final class APIClient: @unchecked Sendable {
         if let pid = personId {
             items.append(URLQueryItem(name: "person_id", value: "\(pid)"))
         }
+        if let mids = mediaIds, !mids.isEmpty {
+            items.append(URLQueryItem(name: "media_ids", value: mids.map(String.init).joined(separator: ",")))
+        }
         if let q = query, !q.isEmpty {
             items.append(URLQueryItem(name: "q", value: q))
             items.append(URLQueryItem(name: "semantic", value: semantic ? "true" : "false"))
@@ -366,6 +433,44 @@ final class APIClient: @unchecked Sendable {
         comps.queryItems = items
         let qs = (comps.percentEncodedQuery ?? "").replacingOccurrences(of: "+", with: "%2B")
         return try await request("/api/media?\(qs)")
+    }
+
+    func savePhotoEdit(mediaId: Int, edit: PhotoEditRequest) async throws -> PhotoEditResponse {
+        let data = try JSONEncoder().encode(edit)
+        return try await request("/api/media/\(mediaId)/edit", method: "POST", body: data)
+    }
+
+    func createShare(title: String, albumId: Int? = nil, mediaIds: [Int]? = nil, password: String? = nil, expiresHours: Int = 72) async throws -> ShareCreateResponse {
+        var dict: [String: Any] = ["title": title, "expires_hours": expiresHours]
+        if let albumId { dict["album_id"] = albumId }
+        if let mediaIds, !mediaIds.isEmpty { dict["media_ids"] = mediaIds }
+        if let password, !password.isEmpty { dict["password"] = password }
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/shares", method: "POST", body: data)
+    }
+
+    func favoriteMedia(ids: [Int], favorite: Bool) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/media/favorite?favorite=\(favorite ? "true" : "false")", method: "POST", body: data)
+    }
+
+    func archiveMedia(ids: [Int], archived: Bool) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/media/archive?archived=\(archived ? "true" : "false")", method: "POST", body: data)
+    }
+
+    func trashMedia(ids: [Int]) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/media/trash", method: "POST", body: data)
+    }
+
+    func restoreMedia(ids: [Int]) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/media/restore", method: "POST", body: data)
+    }
+
+    func emptyTrash() async throws {
+        try await requestVoid("/api/media/trash/empty", method: "POST")
     }
 
     func deleteMedia(ids: [Int], deleteFromDisk: Bool) async throws {
@@ -388,6 +493,16 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/people/\(id)", method: "PATCH", body: data)
     }
 
+    func setPersonCover(personId: Int, mediaId: Int) async throws {
+        let data = try JSONEncoder().encode(["media_id": mediaId])
+        try await requestVoid("/api/people/\(personId)/cover", method: "PATCH", body: data)
+    }
+
+    func tagFace(personId: Int, mediaId: Int) async throws {
+        let data = try JSONEncoder().encode(["media_id": mediaId])
+        try await requestVoid("/api/people/\(personId)/tag-face", method: "POST", body: data)
+    }
+
     func mergePeople(sourceId: Int, targetId: Int) async throws {
         let data = try JSONEncoder().encode(["source_id": sourceId, "target_id": targetId])
         try await requestVoid("/api/people/merge", method: "POST", body: data)
@@ -400,13 +515,17 @@ final class APIClient: @unchecked Sendable {
         )
     }
 
-    // MARK: - Watch (Movies, Series, Anime)
+    // MARK: - Watch (Movies, Series, Anime, SyncPlay)
     func listMovies(query: String = "") async throws -> MoviesResponse {
         var path = "/api/movies"
         if !query.isEmpty, let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
             path += "?q=\(encoded)"
         }
         return try await request(path)
+    }
+
+    func getMovieTracks(movieId: Int) async throws -> MovieTracksResponse {
+        try await request("/api/movies/\(movieId)/tracks")
     }
 
     func setMovieKind(movieId: Int, kind: String) async throws {
@@ -426,8 +545,34 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/movies/\(movieId)/progress", method: "POST", body: data)
     }
 
-    func startHLS(movieId: Int, startAt: Double) async throws -> HLSStartResponse {
-        try await request("/api/movies/\(movieId)/hls?t=\(Int(max(0, startAt)))", method: "POST", timeout: 90)
+    func createSyncPlay(movieId: Int, hostName: String = "iPhone") async throws -> SyncPlayRoom {
+        let data = try JSONSerialization.data(withJSONObject: ["movie_id": movieId, "host_name": hostName])
+        return try await request("/api/syncplay/room", method: "POST", body: data)
+    }
+
+    func getSyncPlay(code: String, participant: String = "iPhone") async throws -> SyncPlayRoom {
+        let encCode = HeaderCoding.encode(code)
+        let encPart = HeaderCoding.encode(participant)
+        return try await request("/api/syncplay/room/\(encCode)?participant=\(encPart)")
+    }
+
+    func updateSyncPlay(code: String, playing: Bool, position: Double, participant: String = "iPhone") async throws -> SyncPlayRoom {
+        let encCode = HeaderCoding.encode(code)
+        let dict: [String: Any] = ["playing": playing, "position": position, "participant": participant]
+        let data = try JSONSerialization.data(withJSONObject: dict)
+        return try await request("/api/syncplay/room/\(encCode)", method: "POST", body: data)
+    }
+
+    func startHLS(
+        movieId: Int,
+        startAt: Double,
+        mode: String = "auto",
+        quality: String = "original",
+        audioTrack: Int = 0,
+        toneMap: Bool = false
+    ) async throws -> HLSStartResponse {
+        let path = "/api/movies/\(movieId)/hls?t=\(Int(max(0, startAt)))&mode=\(mode)&quality=\(quality)&audio_track=\(audioTrack)&tone_map=\(toneMap ? "true" : "false")"
+        return try await request(path, method: "POST", timeout: 90)
     }
 
     func stopHLS(playlistUrl: String) async {
@@ -467,6 +612,18 @@ final class APIClient: @unchecked Sendable {
         if let c = currentPin { dict["current_pin"] = c }
         let data = try JSONEncoder().encode(dict)
         try await requestVoid("/api/vault/pin", method: "POST", body: data)
+    }
+
+    func setDecoyPin(decoyPin: String?, currentPin: String) async throws {
+        var dict: [String: String] = ["current_pin": currentPin]
+        if let d = decoyPin, !d.isEmpty { dict["decoy_pin"] = d }
+        let data = try JSONEncoder().encode(dict)
+        try await requestVoid("/api/vault/decoy-pin", method: "POST", body: data)
+    }
+
+    func setVaultEncryption(enabled: Bool) async throws {
+        let data = try JSONSerialization.data(withJSONObject: ["enabled": enabled])
+        try await requestVoid("/api/vault/encryption", method: "POST", body: data)
     }
 
     func unlockVault(pin: String) async throws -> VaultUnlockResponse {

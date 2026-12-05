@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import gc
 import io
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
+import httpx
 import numpy as np
 import torch
 from PIL import Image, ImageOps
@@ -24,8 +26,9 @@ from config import (
     NSFW_AUTO_HIDE_THRESHOLD,
     NSFW_REVIEW_THRESHOLD,
 )
-from database import db_session
+from database import db_session, get_setting
 from vault_manager import hide_media_item_on_disk, _move_thumb_to_vault
+import media_extras
 
 # Silence noisy insightface / onnxruntime / torch FutureWarning logs
 os.environ.setdefault("ORT_LOGGING_LEVEL", "3")
@@ -39,6 +42,8 @@ register_heif_opener()
 _ai_lock = threading.Lock()
 _clip_text_lock = threading.Lock()
 _clip_text_cache: Dict[str, Any] = {"model": None, "tokenizer": None}
+_ocr_engine: Any = None
+_ocr_checked = False
 
 _ai_state: Dict[str, Any] = {
     "running": False,
@@ -121,6 +126,71 @@ def _sample_video_frames(video_path: str, num_frames: int = 4) -> List[Image.Ima
     return frames
 
 
+def _extract_ocr_text(pil_img: Image.Image) -> str:
+    """Optional local OCR via rapidocr_onnxruntime or pytesseract if installed."""
+    global _ocr_engine, _ocr_checked
+    if not _ocr_checked:
+        _ocr_checked = True
+        try:
+            from rapidocr_onnxruntime import RapidOCR  # type: ignore
+
+            _ocr_engine = ("rapidocr", RapidOCR())
+        except Exception:
+            try:
+                import pytesseract  # type: ignore
+
+                _ocr_engine = ("tesseract", pytesseract)
+            except Exception:
+                _ocr_engine = None
+
+    if not _ocr_engine:
+        return ""
+
+    kind, engine = _ocr_engine
+    try:
+        if kind == "rapidocr":
+            arr = np.array(pil_img)
+            res, _ = engine(arr)
+            if res:
+                return " ".join(line[1] for line in res if len(line) >= 2).strip()[:1000]
+        elif kind == "tesseract":
+            return (engine.image_to_string(pil_img) or "").strip()[:1000]
+    except Exception:
+        pass
+    return ""
+
+
+def _generate_ollama_caption(pil_img: Image.Image) -> str:
+    """Optional local Vision LLM captioning via Ollama (e.g., llava, qwen2.5vl)."""
+    ollama_url = (get_setting("ollama_url", "") or "").strip().rstrip("/")
+    ollama_model = (get_setting("ollama_model", "") or "").strip()
+    if not ollama_url or not ollama_model:
+        return ""
+
+    try:
+        copy = pil_img.copy()
+        copy.thumbnail((640, 640), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        copy.save(buf, format="JPEG", quality=82)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        with httpx.Client(timeout=25.0) as client:
+            res = client.post(
+                f"{ollama_url}/api/generate",
+                json={
+                    "model": ollama_model,
+                    "prompt": "Describe this photo in 1-2 concise sentences including objects, setting, and any visible text.",
+                    "images": [b64],
+                    "stream": False,
+                },
+            )
+            if res.status_code == 200:
+                return (res.json().get("response") or "").strip()[:600]
+    except Exception:
+        pass
+    return ""
+
+
 def _load_clip(force_device: Optional[str] = None):
     import open_clip
 
@@ -149,7 +219,11 @@ def semantic_search(query: str, include_private: bool = False, limit: int = 120)
         return []
 
     with db_session() as conn:
-        sql = "SELECT id, clip_embedding FROM media_items WHERE clip_embedding IS NOT NULL"
+        sql = """
+            SELECT id, clip_embedding, ai_caption, ocr_text, location_name, filename
+            FROM media_items
+            WHERE deleted_at IS NULL AND (clip_embedding IS NOT NULL OR ai_caption IS NOT NULL OR ocr_text IS NOT NULL OR location_name IS NOT NULL)
+        """
         if not include_private:
             sql += " AND is_private = 0"
         rows = conn.execute(sql).fetchall()
@@ -157,7 +231,11 @@ def semantic_search(query: str, include_private: bool = False, limit: int = 120)
     if not rows:
         return []
 
-    # Prompt ensembling sharpens CLIP accuracy significantly for specific concepts
+    q_lower = clean_q.lower()
+    text_boost_scores: Dict[int, float] = {}
+    clip_ids = []
+    matrix = []
+
     prompts = [
         f"a photo of {clean_q}",
         f"a close-up photo of {clean_q}",
@@ -174,36 +252,47 @@ def semantic_search(query: str, include_private: bool = False, limit: int = 120)
         mean_feat = mean_feat / mean_feat.norm(dim=-1, keepdim=True)
         q_vec = mean_feat.detach().cpu().numpy().astype(np.float32)
 
-    ids = []
-    matrix = []
     for row in rows:
-        vec = np.frombuffer(row["clip_embedding"], dtype=np.float32)
-        if vec.shape[0] == q_vec.shape[0]:
-            ids.append(row["id"])
-            matrix.append(vec)
+        haystack = " ".join(
+            [
+                row["ai_caption"] or "",
+                row["ocr_text"] or "",
+                row["location_name"] or "",
+                row["filename"] or "",
+            ]
+        ).lower()
+        if q_lower in haystack:
+            text_boost_scores[row["id"]] = 0.45
 
-    if not matrix:
-        return []
+        if row["clip_embedding"] is not None:
+            vec = np.frombuffer(row["clip_embedding"], dtype=np.float32)
+            if vec.shape[0] == q_vec.shape[0]:
+                clip_ids.append(row["id"])
+                matrix.append(vec)
 
-    mat = np.vstack(matrix)
-    scores = mat @ q_vec
-    order = np.argsort(scores)[::-1][:limit]
-    if len(order) == 0:
-        return []
+    combined: Dict[int, float] = dict(text_boost_scores)
+    if matrix:
+        mat = np.vstack(matrix)
+        scores = mat @ q_vec
+        order = np.argsort(scores)[::-1][:limit]
+        if len(order) > 0:
+            top_score = float(scores[order[0]])
+            if top_score >= 0.225:
+                cutoff = max(0.245, top_score * 0.82)
+                for i in order:
+                    sc = float(scores[i])
+                    if sc >= cutoff:
+                        mid = clip_ids[i]
+                        combined[mid] = max(combined.get(mid, 0.0), sc) + (0.15 if mid in text_boost_scores else 0.0)
 
-    top_score = float(scores[order[0]])
-    if top_score < 0.225:
-        return []
-
-    # Dynamic cutoff prevents padding results with unrelated low-scoring noise
-    cutoff = max(0.245, top_score * 0.82)
-    return [(ids[i], float(scores[i])) for i in order if float(scores[i]) >= cutoff]
+    ranked = sorted(combined.items(), key=lambda x: -x[1])
+    return ranked[:limit]
 
 
 def _process_single_batch(pending: List[Any], run_cluster: bool = True) -> None:
     _ai_state["total"] = len(pending)
 
-    # ---- STAGE 1: CLIP Embeddings (Objects, Animals, Scenes) ----
+    # ---- STAGE 1: CLIP Embeddings + Optional OCR & Ollama Captions ----
     _ai_state["stage"] = "semantic_indexing"
     _ai_state["processed"] = 0
     with _ai_lock:
@@ -228,10 +317,20 @@ def _process_single_batch(pending: List[Any], run_cluster: bool = True) -> None:
                         feat = model.encode_image(tensor)
                         feat = feat / feat.norm(dim=-1, keepdim=True)
                         vec_bytes = feat.squeeze(0).detach().cpu().numpy().astype(np.float32).tobytes()
+
+                    ocr_txt = _extract_ocr_text(img) if item["media_type"] == "photo" else ""
+                    caption_txt = _generate_ollama_caption(img) if item["media_type"] == "photo" else ""
+
                     with db_session() as conn:
                         conn.execute(
-                            "UPDATE media_items SET clip_embedding = ? WHERE id = ?",
-                            (vec_bytes, item["id"]),
+                            """
+                            UPDATE media_items
+                            SET clip_embedding = ?,
+                                ocr_text = CASE WHEN ? != '' THEN ? ELSE ocr_text END,
+                                ai_caption = CASE WHEN ? != '' THEN ? ELSE ai_caption END
+                            WHERE id = ?
+                            """,
+                            (vec_bytes, ocr_txt, ocr_txt, caption_txt, caption_txt, item["id"]),
                         )
                 _ai_state["processed"] = idx + 1
         finally:
@@ -347,6 +446,7 @@ def _process_single_batch(pending: List[Any], run_cluster: bool = True) -> None:
                     if item["media_type"] != "photo":
                         with db_session() as conn:
                             conn.execute("UPDATE media_items SET ai_processed = 1 WHERE id = ?", (item["id"],))
+                        media_extras.evaluate_workflows_for_media(item["id"])
                         _ai_state["processed"] = idx + 1
                         continue
 
@@ -393,6 +493,7 @@ def _process_single_batch(pending: List[Any], run_cluster: bool = True) -> None:
                         with db_session() as conn:
                             conn.execute("UPDATE media_items SET ai_processed = 1 WHERE id = ?", (item["id"],))
 
+                    media_extras.evaluate_workflows_for_media(item["id"])
                     _ai_state["processed"] = idx + 1
             finally:
                 del face_app
@@ -427,7 +528,7 @@ def run_ai_pipeline(limit_batch: int = 100, continuous: bool = True) -> Dict[str
                     """
                     SELECT id, current_path, media_type, thumb_path, is_private, clip_embedding
                     FROM media_items
-                    WHERE ai_processed = 0 AND is_live_companion = 0
+                    WHERE ai_processed = 0 AND is_live_companion = 0 AND deleted_at IS NULL
                     ORDER BY id DESC
                     LIMIT ?
                     """,
@@ -478,7 +579,7 @@ def recluster_faces() -> int:
             SELECT f.id, f.embedding
             FROM faces f
             JOIN media_items m ON f.media_id = m.id
-            WHERE m.is_private = 0 AND f.person_id IS NULL
+            WHERE m.is_private = 0 AND m.deleted_at IS NULL AND f.person_id IS NULL
             """
         ).fetchall()
 
@@ -500,7 +601,7 @@ def recluster_faces() -> int:
             FROM faces f
             JOIN media_items m ON f.media_id = m.id
             LEFT JOIN people p ON f.person_id = p.id
-            WHERE m.is_private = 0 AND (f.person_id IS NULL OR p.is_named = 0)
+            WHERE m.is_private = 0 AND m.deleted_at IS NULL AND (f.person_id IS NULL OR p.is_named = 0)
             """
         ).fetchall()
 

@@ -13,6 +13,8 @@ struct PendingSyncAsset: Identifiable {
     let fileSize: Int64
     let isVideo: Bool
     let isLivePhoto: Bool
+    let isFavorite: Bool
+    let albums: [String]
     let takenAtISO: String?
 }
 
@@ -84,12 +86,24 @@ final class PhotoSyncManager: ObservableObject {
         pendingAssets.filter { failedIds.contains($0.id) }.count
     }
 
+    var isCharging: Bool {
+        let state = UIDevice.current.batteryState
+        return state == .charging || state == .full
+    }
+
+    var isLowBattery: Bool {
+        let level = UIDevice.current.batteryLevel
+        return level >= 0 && level < 0.20 && !isCharging
+    }
+
     private var syncTask: Task<Void, Never>? = nil
+    private var hasCompletedDiffThisSession = false
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.luminavault.netmonitor")
     private let thumbManager = PHCachingImageManager()
 
     private init() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let wifi = path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor in
@@ -141,6 +155,13 @@ final class PhotoSyncManager: ObservableObject {
         refreshDeviceDiskSpace()
         let allAssets = await fetchAllPhotoAndVideoAssets()
         applyAssetMetrics(from: allAssets)
+
+        if AppConfig.shared.isConfigured {
+            await reportMetricsToPC(
+                synced: hasCompletedDiffThisSession ? alreadySyncedCount : nil,
+                pending: hasCompletedDiffThisSession ? pendingAssets.count : nil
+            )
+        }
     }
 
     private func applyAssetMetrics(from allAssets: [PendingSyncAsset]) {
@@ -490,18 +511,44 @@ final class PhotoSyncManager: ObservableObject {
         return "fast_\(hex)"
     }
 
-    private func fetchAllPhotoAndVideoAssets() async -> [PendingSyncAsset] {
-        await Task.detached(priority: .userInitiated) { () -> [PendingSyncAsset] in
-            let opts = PHFetchOptions()
-            opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-            let result = PHAsset.fetchAssets(with: opts)
-
+    private func fetchAllPhotoAndVideoAssets(
+        albumIds: Set<String> = [],
+        skipScreenshots: Bool = false
+    ) async -> [PendingSyncAsset] {
+        let keepName = Self.keepAlbumName
+        return await Task.detached(priority: .userInitiated) { () -> [PendingSyncAsset] in
             let isoFormatter = ISO8601DateFormatter()
-            var collected: [PendingSyncAsset] = []
-            collected.reserveCapacity(result.count)
 
-            result.enumerateObjects { asset, _, _ in
+            // Map every asset localIdentifier to its Apple Photos user album titles
+            var assetIdToAlbums: [String: [String]] = [:]
+            let allUserAlbums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+            allUserAlbums.enumerateObjects { col, _, _ in
+                guard let title = col.localizedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !title.isEmpty,
+                      title.caseInsensitiveCompare(keepName) != .orderedSame else {
+                    return
+                }
+                let albumAssets = PHAsset.fetchAssets(in: col, options: nil)
+                albumAssets.enumerateObjects { asset, _, _ in
+                    var existing = assetIdToAlbums[asset.localIdentifier] ?? []
+                    if !existing.contains(title) {
+                        existing.append(title)
+                        assetIdToAlbums[asset.localIdentifier] = existing
+                    }
+                }
+            }
+
+            var collected: [PendingSyncAsset] = []
+            var seenIds = Set<String>()
+
+            func appendAsset(_ asset: PHAsset) {
+                guard !seenIds.contains(asset.localIdentifier) else { return }
                 guard asset.mediaType == .image || asset.mediaType == .video else { return }
+                if skipScreenshots && asset.mediaSubtypes.contains(.photoScreenshot) {
+                    return
+                }
+                seenIds.insert(asset.localIdentifier)
+
                 let resources = PHAssetResource.assetResources(for: asset)
                 let primary = Self.pickPrimaryResource(from: resources, mediaType: asset.mediaType)
                 let filename = primary?.originalFilename
@@ -510,6 +557,7 @@ final class PhotoSyncManager: ObservableObject {
                 let fSize = (primary?.value(forKey: "fileSize") as? NSNumber)?.int64Value ?? 0
                 let takenISO = asset.creationDate.map { isoFormatter.string(from: $0) }
                 let isLive = asset.mediaSubtypes.contains(.photoLive)
+                let albumsForAsset = assetIdToAlbums[asset.localIdentifier] ?? []
 
                 collected.append(
                     PendingSyncAsset(
@@ -519,15 +567,40 @@ final class PhotoSyncManager: ObservableObject {
                         fileSize: fSize,
                         isVideo: asset.mediaType == .video,
                         isLivePhoto: isLive,
+                        isFavorite: asset.isFavorite,
+                        albums: albumsForAsset,
                         takenAtISO: takenISO
                     )
                 )
             }
+
+            let opts = PHFetchOptions()
+            opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+
+            if albumIds.isEmpty {
+                let result = PHAsset.fetchAssets(with: opts)
+                collected.reserveCapacity(result.count)
+                result.enumerateObjects { asset, _, _ in
+                    appendAsset(asset)
+                }
+            } else {
+                let collections = PHAssetCollection.fetchAssetCollections(
+                    withLocalIdentifiers: Array(albumIds),
+                    options: nil
+                )
+                collections.enumerateObjects { col, _, _ in
+                    let result = PHAsset.fetchAssets(in: col, options: opts)
+                    result.enumerateObjects { asset, _, _ in
+                        appendAsset(asset)
+                    }
+                }
+            }
+
             return collected
         }.value
     }
 
-    private func reportMetricsToPC(synced: Int, pending: Int) async {
+    private func reportMetricsToPC(synced: Int?, pending: Int?) async {
         try? await APIClient.shared.reportPhone(
             total: totalOnPhone,
             synced: synced,
@@ -540,6 +613,27 @@ final class PhotoSyncManager: ObservableObject {
             deviceTotalBytes: deviceTotalCapacityBytes,
             deviceFreeBytes: deviceFreeBytes
         )
+    }
+
+    private func syncAlbumsAndFavoritesInBackground(_ items: [PendingSyncAsset]) {
+        let targets = items.filter { !$0.albums.isEmpty || $0.isFavorite }
+        guard !targets.isEmpty else { return }
+        Task {
+            let chunkSize = 200
+            for start in stride(from: 0, to: targets.count, by: chunkSize) {
+                let end = min(start + chunkSize, targets.count)
+                let payload = targets[start..<end].map {
+                    SyncMetadataItem(
+                        filename: $0.filename,
+                        fileSize: $0.fileSize,
+                        fileHash: nil,
+                        albums: $0.albums,
+                        isFavorite: $0.isFavorite
+                    )
+                }
+                _ = try? await APIClient.shared.syncMetadata(items: payload)
+            }
+        }
     }
 
     func scanLibraryAndDiff(autoStartSync: Bool = false) async {
@@ -562,9 +656,15 @@ final class PhotoSyncManager: ObservableObject {
         lastError = nil
         statusMessage = "Scanning iPhone Photo Library..."
         refreshDeviceDiskSpace()
+        loadUserAlbums()
 
         do {
-            let allAssets = await fetchAllPhotoAndVideoAssets()
+            let selectedAlbums = AppConfig.shared.selectedBackupAlbumIds
+            let skipShots = AppConfig.shared.skipScreenshotsOnBackup
+            let allAssets = await fetchAllPhotoAndVideoAssets(
+                albumIds: selectedAlbums,
+                skipScreenshots: skipShots
+            )
             applyAssetMetrics(from: allAssets)
 
             statusMessage = "Comparing \(allAssets.count) items against PC backups..."
@@ -574,13 +674,13 @@ final class PhotoSyncManager: ObservableObject {
             let knownStems = Set((syncedNamesRes.stems ?? []).map { $0.lowercased() })
 
             var remainingCandidates: [PendingSyncAsset] = []
-            var matchedCount = 0
+            var matchedAssets: [PendingSyncAsset] = []
 
             for item in allAssets {
                 let fnameLower = item.filename.lowercased()
                 let stemLower = item.stem.lowercased()
                 if knownFilenames.contains(fnameLower) || (stemLower.count >= 3 && knownStems.contains(stemLower)) {
-                    matchedCount += 1
+                    matchedAssets.append(item)
                 } else {
                     remainingCandidates.append(item)
                 }
@@ -592,13 +692,19 @@ final class PhotoSyncManager: ObservableObject {
                 let end = min(start + chunkSize, remainingCandidates.count)
                 let slice = remainingCandidates[start..<end]
                 let checkItems = slice.map {
-                    SyncCheckItem(clientId: $0.id, filename: $0.filename, fileSize: $0.fileSize, fileHash: nil)
+                    SyncCheckItem(
+                        clientId: $0.id,
+                        filename: $0.filename,
+                        fileSize: $0.fileSize,
+                        fileHash: nil,
+                        takenAt: $0.takenAtISO
+                    )
                 }
                 if let res = try? await APIClient.shared.syncCheck(items: checkItems) {
                     let syncedSet = Set(res.results.filter { $0.synced }.map { $0.clientId })
                     for item in slice {
                         if syncedSet.contains(item.id) {
-                            matchedCount += 1
+                            matchedAssets.append(item)
                         } else {
                             finalPending.append(item)
                         }
@@ -608,12 +714,14 @@ final class PhotoSyncManager: ObservableObject {
                 }
             }
 
-            self.alreadySyncedCount = matchedCount
+            self.alreadySyncedCount = matchedAssets.count
             self.pendingAssets = finalPending
             self.failedIds.removeAll()
+            self.hasCompletedDiffThisSession = true
             self.isScanningLibrary = false
 
-            await reportMetricsToPC(synced: matchedCount, pending: finalPending.count)
+            await reportMetricsToPC(synced: matchedAssets.count, pending: finalPending.count)
+            syncAlbumsAndFavoritesInBackground(matchedAssets)
 
             if finalPending.isEmpty {
                 self.statusMessage = "100% Backed Up • Everything is safe on your PC!"
@@ -636,6 +744,11 @@ final class PhotoSyncManager: ObservableObject {
 
         if AppConfig.shared.wifiOnlySync && !isOnWiFi {
             statusMessage = "Waiting for Wi-Fi (Wi-Fi Only mode enabled)"
+            return
+        }
+
+        if AppConfig.shared.pauseSyncBelow20Battery && isLowBattery {
+            statusMessage = "Paused — battery below 20% (plug in to resume)"
             return
         }
 
@@ -684,6 +797,8 @@ final class PhotoSyncManager: ObservableObject {
             }
 
             var completedBytesThisSession: Int64 = 0
+            var pausedForChargingVideos = false
+            var pausedForBattery = false
 
             while !Task.isCancelled {
                 if AppConfig.shared.wifiOnlySync && !self.isOnWiFi {
@@ -691,7 +806,23 @@ final class PhotoSyncManager: ObservableObject {
                     break
                 }
 
-                guard let item = self.pendingAssets.first(where: { !self.failedIds.contains($0.id) }) else {
+                if AppConfig.shared.pauseSyncBelow20Battery && self.isLowBattery {
+                    pausedForBattery = true
+                    self.statusMessage = "Paused — battery below 20% (plug in to resume)"
+                    break
+                }
+
+                let deferLargeVideos = AppConfig.shared.videosOnlyWhileCharging && !self.isCharging
+                guard let item = self.pendingAssets.first(where: { candidate in
+                    if self.failedIds.contains(candidate.id) { return false }
+                    if deferLargeVideos && candidate.isVideo && candidate.fileSize >= 80 * 1024 * 1024 {
+                        return false
+                    }
+                    return true
+                }) else {
+                    if deferLargeVideos && self.pendingAssets.contains(where: { !self.failedIds.contains($0.id) && $0.isVideo }) {
+                        pausedForChargingVideos = true
+                    }
                     break
                 }
 
@@ -739,6 +870,10 @@ final class PhotoSyncManager: ObservableObject {
 
             if Task.isCancelled {
                 self.statusMessage = "Sync paused (\(self.uploadedThisSession) uploaded)"
+            } else if pausedForBattery {
+                self.statusMessage = "Paused — battery below 20% (\(self.uploadedThisSession) uploaded)"
+            } else if pausedForChargingVideos {
+                self.statusMessage = "Photos backed up • 4K videos waiting for charger"
             } else if self.pendingAssets.isEmpty {
                 self.statusMessage = "All \(self.totalOnPhone) items 100% Backed Up!"
                 if self.uploadedThisSession > 0 {
@@ -804,13 +939,43 @@ final class PhotoSyncManager: ObservableObject {
         let attrs = try FileManager.default.attributesOfItem(atPath: primaryTempURL.path)
         let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? item.fileSize
 
+        if let fileHash = Self.computeCompatibleFileHash(url: primaryTempURL),
+           let checkRes = try? await APIClient.shared.syncCheck(
+               items: [
+                   SyncCheckItem(
+                       clientId: item.id,
+                       filename: item.filename,
+                       fileSize: actualSize,
+                       fileHash: fileHash,
+                       takenAt: item.takenAtISO
+                   )
+               ]
+           ),
+           checkRes.results.first?.synced == true {
+            if !item.albums.isEmpty || item.isFavorite {
+                _ = try? await APIClient.shared.syncMetadata(items: [
+                    SyncMetadataItem(
+                        filename: item.filename,
+                        fileSize: actualSize,
+                        fileHash: fileHash,
+                        albums: item.albums,
+                        isFavorite: item.isFavorite
+                    )
+                ])
+            }
+            onProgress(1.0, actualSize, actualSize)
+            return
+        }
+
         let stableId = item.id.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
         _ = try await BackgroundUploader.shared.uploadFileResumable(
             fileURL: primaryTempURL,
             uploadId: "p_\(stableId)",
             filename: item.filename,
             takenAt: item.takenAtISO,
-            makePrivate: makePrivate
+            makePrivate: makePrivate,
+            albums: item.albums,
+            isFavorite: item.isFavorite
         ) { pct, sent, total in
             onProgress(pct * (item.isLivePhoto ? 0.90 : 1.0), sent, total)
         }

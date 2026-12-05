@@ -8,22 +8,23 @@ import {
   Sparkles,
   Sun,
   Moon,
-  RefreshCw,
   ShieldCheck,
   Smartphone,
   QrCode,
   Power,
-  CheckCircle2,
   AlertCircle,
   X,
   Users,
   Square,
   CloudUpload,
-  ChevronDown,
-  ChevronUp,
   Play,
   Link2,
   ScanLine,
+  Settings,
+  ArrowRight,
+  Pause,
+  CheckCircle2,
+  Upload,
 } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "./api";
@@ -42,13 +43,172 @@ function formatCompact(n) {
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return "0 MB";
   const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) return `${gb.toFixed(2)} GB`;
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
   const mb = bytes / (1024 * 1024);
   if (mb >= 1) return `${mb.toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+function MiniStorageRing({ percent = 0, size = 46 }) {
+  const stroke = 5;
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  const pct = Math.min(100, Math.max(0, percent));
+  const dash = (pct / 100) * circ;
+  return (
+    <div className="relative shrink-0 flex items-center justify-center" style={{ width: size, height: size }}>
+      <svg width={size} height={size} className="-rotate-90">
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={stroke}
+          className="text-slate-200 dark:text-slate-700"
+        />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={r}
+          fill="none"
+          stroke="#3B82F6"
+          strokeWidth={stroke}
+          strokeDasharray={`${dash} ${circ - dash}`}
+          strokeLinecap="round"
+        />
+      </svg>
+      <span className="absolute text-[10px] font-bold">{Math.round(pct)}%</span>
+    </div>
+  );
+}
+
+function PublicSharePage({ token }) {
+  const [data, setData] = useState(null);
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [uploading, setUploading] = useState(false);
+
+  const load = useCallback(
+    async (pw = null) => {
+      try {
+        setError("");
+        const res = await api.accessShare(token, pw);
+        setData(res);
+      } catch (err) {
+        setError(err.message);
+      }
+    },
+    [token]
+  );
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleGuestUpload = async (e) => {
+    const files = e.target.files;
+    if (!files?.length) return;
+    setUploading(true);
+    try {
+      for (const f of Array.from(files)) {
+        await api.uploadToShare(token, f, password || null);
+      }
+      await load(password || null);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0B1020] text-[#F8FAFC] p-6 md:p-10">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl lv-btn-primary flex items-center justify-center shadow-glow">
+            <ShieldCheck className="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <h1 className="text-base font-bold">LuminaVault Shared Link</h1>
+            <p className="text-xs text-[#94A3B8]">{data?.title || "Loading..."}</p>
+          </div>
+        </div>
+
+        {error && (
+          <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 text-xs">
+            {error}
+          </div>
+        )}
+
+        {data?.locked ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              load(password);
+            }}
+            className="glass-card max-w-sm p-6 space-y-4"
+          >
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Lock className="w-4 h-4 text-[#3B82F6]" /> Password Protected
+            </h2>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Enter share password..."
+              className="w-full px-3 py-2 rounded-xl bg-[#0F172A] border border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+            />
+            <button type="submit" className="w-full py-2.5 rounded-xl lv-btn-primary text-xs font-semibold">
+              Unlock
+            </button>
+          </form>
+        ) : data ? (
+          <div className="space-y-6">
+            {data.is_photo_request && (
+              <label className="glass-card p-6 flex flex-col items-center justify-center gap-2 border-dashed border-[#3B82F6]/50 cursor-pointer hover:border-[#3B82F6]">
+                <Upload className="w-7 h-7 text-[#3B82F6]" />
+                <span className="text-sm font-semibold">
+                  {uploading ? "Uploading..." : "Click to Upload Photos / Videos to This Request"}
+                </span>
+                <span className="text-xs text-[#94A3B8]">
+                  {data.upload_count || 0} guest file(s) uploaded so far
+                </span>
+                <input type="file" multiple accept="image/*,video/*" onChange={handleGuestUpload} className="hidden" />
+              </label>
+            )}
+
+            {data.items?.length > 0 && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+                {data.items.map((item) => (
+                  <a
+                    key={item.id}
+                    href={`${item.file_url}?web=1`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="aspect-square rounded-2xl overflow-hidden bg-[#1E293B] border border-[#374151] hover:border-[#3B82F6]"
+                  >
+                    {item.thumb_url && (
+                      <img src={item.thumb_url} alt={item.filename} className="w-full h-full object-cover" />
+                    )}
+                  </a>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
+  // Check if visiting a public /share/<token> link
+  const shareMatch = window.location.pathname.match(/^\/share\/([^/]+)/);
+  if (shareMatch) {
+    return <PublicSharePage token={decodeURIComponent(shareMatch[1])} />;
+  }
+
   const [activeTab, setActiveTab] = useState("photos");
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem("lv_theme") !== "light");
   const [showTimelineGrouping, setShowTimelineGrouping] = useState(
@@ -61,10 +221,15 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [semanticMode, setSemanticMode] = useState(true);
-  const [syncPanelExpanded, setSyncPanelExpanded] = useState(false);
   const [previewUpload, setPreviewUpload] = useState(null);
+  const [queueDismissed, setQueueDismissed] = useState(false);
 
   const [health, setHealth] = useState(null);
+  const [drives, setDrives] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [activeProfileId, setActiveProfileId] = useState(1);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+
   const [serverOnline, setServerOnline] = useState(true);
   const [vaultToken, setVaultToken] = useState(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -100,13 +265,34 @@ export default function App() {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
+  // Cmd+K / Ctrl+K shortcut to focus search
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (activeTab !== "photos" && activeTab !== "phone") {
+          setActiveTab("photos");
+        }
+        setTimeout(() => searchInputRef.current?.focus(), 40);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeTab]);
+
   const loadDisplaySettings = useCallback(async () => {
     try {
-      const s = await api.getSettings();
+      const [s, drvRes, profRes] = await Promise.all([
+        api.getSettings(),
+        api.drives(),
+        api.listProfiles(),
+      ]);
       const tl = s.show_timeline_grouping !== undefined ? Boolean(s.show_timeline_grouping) : true;
       const mem = s.show_memories !== undefined ? Boolean(s.show_memories) : true;
       setShowTimelineGrouping(tl);
       setShowMemories(mem);
+      setDrives(drvRes.drives || []);
+      setProfiles(profRes.profiles || []);
       localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
       localStorage.setItem("lv_show_memories", mem ? "1" : "0");
     } catch {
@@ -122,6 +308,8 @@ export default function App() {
 
       const uploadedNow = Number(h?.sync_session?.session_uploaded || 0);
       const syncActiveNow = Boolean(h?.sync_session?.active);
+
+      if (syncActiveNow) setQueueDismissed(false);
 
       if (
         (wasSyncActiveRef.current && !syncActiveNow && uploadedNow > 0) ||
@@ -217,28 +405,11 @@ export default function App() {
     setDebouncedQuery("");
   };
 
-  // Dynamic phone name (pulled from connected device / folder instead of hardcoded)
   const dynamicPhoneName =
     health?.phone?.name || health?.current_phone_folder || "My iPhone";
 
   const phoneSync = health?.phone_sync || {};
-  const totalBackedUp = phoneSync.total_backed_up ?? phoneSync.synced_count ?? 0;
   const phoneRemaining = phoneSync.remaining;
-  const phoneAiDone = health?.counts?.current_phone_ai_done || 0;
-
-  const navItems = [
-    { id: "photos", label: "Photos & Videos", icon: ImageIcon, count: health?.counts?.media },
-    { id: "phone", label: dynamicPhoneName, icon: Smartphone },
-    { id: "people", label: "People", icon: Users },
-    { id: "movies", label: "Watch", icon: Film },
-    { id: "private", label: "Private Vault", icon: Lock },
-    { id: "sync", label: "Drives & Sync", icon: HardDrive },
-  ];
-
-  const isScanning = Boolean(health?.scanner?.scanning);
-  const isStopping = Boolean(health?.scanner?.stopping);
-  const isAiRunning = Boolean(health?.ai?.running);
-  const aiPending = health?.ai?.pending_queue || 0;
   const phoneLive = Boolean(health?.phone?.live);
   const uploadActive = Boolean(health?.upload_activity?.active);
   const syncSession = health?.sync_session || {};
@@ -250,48 +421,61 @@ export default function App() {
   const activeUploadPct =
     activeFileSize > 0 ? Math.min(100, Math.round((activeReceivedBytes / activeFileSize) * 100)) : 0;
 
+  const isScanning = Boolean(health?.scanner?.scanning);
+  const isStopping = Boolean(health?.scanner?.stopping);
   const allSafe = phoneSync.phone_total != null && phoneRemaining === 0 && phoneSync.phone_total > 0;
+
+  const primaryDrive = drives.find((d) => d.mountpoint?.startsWith("D")) || drives[0];
+  const driveUsedPct = primaryDrive?.used_percent || 0;
+  const driveUsedGb = primaryDrive ? Math.max(0, (primaryDrive.total_gb - primaryDrive.free_gb)).toFixed(0) : "0";
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) || { id: 1, name: "Owner", avatar_color: "#3B82F6" };
+
+  const navItems = [
+    { id: "photos", label: "Photos & Videos", icon: ImageIcon, count: health?.counts?.media },
+    { id: "phone", label: dynamicPhoneName, icon: Smartphone, dot: phoneLive },
+    { id: "people", label: "People", icon: Users },
+    { id: "movies", label: "Watch", icon: Film },
+    { id: "private", label: "Private Vault", icon: Lock },
+    { id: "sync", label: "Drives & Sync", icon: HardDrive },
+  ];
 
   const statusPillLabel = syncSessionError
     ? "Sync Error"
     : syncSessionActive && syncSession.stage === "uploading" && activeFileSize > 0
-    ? `${activeUploadPct}% Uploading`
+    ? `Syncing... ${activeUploadPct}%`
     : syncSessionActive
     ? "Syncing..."
     : uploadActive
     ? `Uploading #${health.upload_activity.session_count}`
-    : isAiRunning
-    ? `AI ${health.ai.processed}/${health.ai.total}`
     : allSafe
     ? "100% Backed Up"
     : phoneRemaining != null && phoneRemaining > 0
     ? `${phoneRemaining.toLocaleString()} Remaining`
     : "Ready to Sync";
 
+  const showBottomQueue =
+    !queueDismissed &&
+    (syncSessionActive || uploadActive || (recentUploads.length > 0 && activeTab === "photos"));
+
   return (
-    <div className="h-screen overflow-hidden flex bg-slate-50 dark:bg-[#0b0f17] text-slate-900 dark:text-slate-100">
+    <div className="h-screen overflow-hidden flex bg-[#F8FAFC] dark:bg-[#0B1020] text-[#0F172A] dark:text-[#F8FAFC]">
       {/* FIXED Left Sidebar */}
-      <aside className="w-20 lg:w-60 h-screen shrink-0 border-r border-slate-200/80 dark:border-slate-800/70 bg-white dark:bg-[#0d111a] flex flex-col justify-between p-3 lg:p-4 overflow-y-auto">
+      <aside className="w-20 lg:w-64 h-screen shrink-0 border-r border-slate-200 dark:border-[#374151]/70 bg-white dark:bg-[#0F172A] flex flex-col justify-between p-3.5 lg:p-4 overflow-y-auto">
         <div className="space-y-6">
           <div className="flex items-center justify-between px-2 pt-1">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 via-indigo-600 to-cyan-500 flex items-center justify-center text-white shadow-glow shrink-0">
-                <ShieldCheck className="w-4 h-4" />
+              <div className="w-9 h-9 rounded-xl lv-btn-primary flex items-center justify-center text-white shadow-glow shrink-0">
+                <CloudUpload className="w-5 h-5" />
               </div>
-              <span className="hidden lg:inline text-sm font-bold tracking-tight truncate">
+              <span className="hidden lg:inline text-base font-bold tracking-tight truncate">
                 LuminaVault
               </span>
             </div>
-            {phoneLive && (
-              <span
-                title={`${dynamicPhoneName} Connected`}
-                className="hidden lg:inline-block w-2 h-2 rounded-full bg-emerald-500 shrink-0"
-              />
-            )}
           </div>
 
           <nav className="space-y-1">
-            {navItems.map(({ id, label, icon: Icon, count }) => {
+            {navItems.map(({ id, label, icon: Icon, count, dot }) => {
               const active = activeTab === id;
               return (
                 <button
@@ -299,26 +483,29 @@ export default function App() {
                   onClick={() => setActiveTab(id)}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all ${
                     active
-                      ? "bg-indigo-50 text-indigo-700 dark:bg-slate-800/90 dark:text-white shadow-sm"
-                      : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/45 hover:text-slate-900 dark:hover:text-slate-200"
+                      ? "bg-blue-50 text-[#2563EB] dark:bg-[#1E293B] dark:text-[#F8FAFC] shadow-sm border border-blue-200/70 dark:border-[#3B82F6]/35"
+                      : "text-slate-600 dark:text-[#94A3B8] hover:bg-slate-100 dark:hover:bg-[#1E293B]/60 hover:text-slate-900 dark:hover:text-[#F8FAFC]"
                   }`}
                 >
                   <span className="flex items-center gap-3 min-w-0">
                     <Icon
                       className={`w-4 h-4 shrink-0 ${
-                        active ? "text-indigo-600 dark:text-indigo-400" : ""
+                        active ? "text-[#3B82F6]" : ""
                       }`}
                     />
-                    <span className="hidden lg:inline truncate">{label}</span>
+                    <span className="hidden lg:inline truncate font-medium">{label}</span>
                   </span>
                   {count !== undefined && (
-                    <span
-                      className={`hidden lg:inline text-[11px] font-normal shrink-0 ${
-                        active ? "text-indigo-600/80 dark:text-slate-400" : "text-slate-400 dark:text-slate-500"
-                      }`}
-                    >
+                    <span className="hidden lg:inline text-[11px] text-[#94A3B8] shrink-0">
                       ({formatCompact(count)})
                     </span>
+                  )}
+                  {dot !== undefined && (
+                    <span
+                      className={`hidden lg:inline-block w-2 h-2 rounded-full shrink-0 ${
+                        dot ? "bg-[#10B981]" : "bg-slate-500"
+                      }`}
+                    />
                   )}
                 </button>
               );
@@ -326,46 +513,66 @@ export default function App() {
           </nav>
         </div>
 
-        {/* Clean Bottom Host Status Pill */}
-        <div className="hidden lg:block pt-4">
-          <div className="p-3 rounded-2xl bg-slate-100 dark:bg-[#131926] border border-slate-200/80 dark:border-slate-800/80 space-y-1.5">
-            <div className="flex items-center gap-2.5">
-              <span
-                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                  serverOnline ? "bg-emerald-500" : "bg-rose-500"
-                }`}
-              />
+        {/* Bottom Sidebar Status & Storage Cards (matches Desktop Mockup) */}
+        <div className="hidden lg:block space-y-2.5 pt-4">
+          <button
+            onClick={() => setActiveTab("phone")}
+            className="w-full text-left p-3 rounded-2xl bg-slate-100/90 dark:bg-[#1E293B]/85 border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]/50 transition-colors flex items-center gap-2.5"
+          >
+            <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+              serverOnline ? "bg-[#10B981]/15 text-[#10B981]" : "bg-[#EF4444]/15 text-[#EF4444]"
+            }`}>
+              <ShieldCheck className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold truncate">
+                {!serverOnline
+                  ? "PC Server Offline"
+                  : allSafe
+                  ? "Everything is up to date"
+                  : phoneRemaining > 0
+                  ? `${phoneRemaining.toLocaleString()} items pending`
+                  : `${health?.hostname || "Windows PC"} Online`}
+              </p>
+              <p className="text-[10px] text-[#94A3B8] truncate">
+                {syncSessionActive ? "Syncing now..." : "Last check: just now"}
+              </p>
+            </div>
+          </button>
+
+          {!serverOnline && (
+            <button
+              onClick={handleStartServer}
+              className="w-full py-2 rounded-xl bg-[#10B981] hover:brightness-110 text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Power className="w-3.5 h-3.5" /> Start tray.py
+            </button>
+          )}
+
+          {primaryDrive && (
+            <div className="p-3 rounded-2xl bg-slate-100/90 dark:bg-[#1E293B]/85 border border-slate-200 dark:border-[#374151] flex items-center gap-3">
+              <MiniStorageRing percent={driveUsedPct} />
               <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium truncate">
-                  {health?.hostname || "Windows PC"}{" "}
-                  <span className={serverOnline ? "text-emerald-500" : "text-rose-500"}>
-                    • {serverOnline ? "Online" : "Offline"}
-                  </span>
+                <p className="text-[11px] font-semibold">PC Drive ({primaryDrive.mountpoint})</p>
+                <p className="text-[10px] text-[#94A3B8]">
+                  {driveUsedGb} GB of {Math.round(primaryDrive.total_gb)} GB
                 </p>
-                {health?.data_dir && (
-                  <p className="text-[10px] text-slate-400 font-mono truncate" title={health.data_dir}>
-                    {health.data_dir}
-                  </p>
-                )}
+                <button
+                  onClick={() => setActiveTab("sync")}
+                  className="text-[10px] font-semibold text-[#3B82F6] hover:underline mt-0.5"
+                >
+                  Manage Drives →
+                </button>
               </div>
             </div>
-
-            {!serverOnline && (
-              <button
-                onClick={handleStartServer}
-                className="w-full mt-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center justify-center gap-1.5"
-              >
-                <Power className="w-3 h-3" /> Start tray.py
-              </button>
-            )}
-          </div>
+          )}
         </div>
       </aside>
 
-      {/* Scrollable Right Content Column */}
-      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-y-auto">
+      {/* Main Content Column */}
+      <div className="flex-1 flex flex-col min-w-0 h-screen overflow-hidden">
         {!serverOnline && (
-          <div className="bg-rose-600 text-white px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
+          <div className="bg-[#EF4444] text-white px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs shrink-0">
             <span className="flex items-center gap-2 font-medium">
               <AlertCircle className="w-4 h-4" />
               LuminaVault PC Backend (`tray.py`) is currently offline.
@@ -373,14 +580,11 @@ export default function App() {
             <div className="flex items-center gap-2">
               <button
                 onClick={handleStartServer}
-                className="px-3.5 py-1 rounded-lg bg-white text-rose-700 font-semibold flex items-center gap-1.5 hover:bg-rose-50"
+                className="px-3.5 py-1 rounded-lg bg-white text-[#EF4444] font-semibold flex items-center gap-1.5"
               >
                 <Power className="w-3.5 h-3.5" /> Start PC App
               </button>
-              <button
-                onClick={loadHealth}
-                className="px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-medium"
-              >
+              <button onClick={loadHealth} className="px-3 py-1 rounded-lg bg-black/20 text-white font-medium">
                 Retry
               </button>
             </div>
@@ -388,13 +592,13 @@ export default function App() {
         )}
 
         {/* Top Header */}
-        <header className="sticky top-0 z-30 bg-slate-50/90 dark:bg-[#0b0f17]/90 backdrop-blur-xl border-b border-slate-200/70 dark:border-slate-800/70">
-          <div className="px-5 lg:px-7 py-3 flex flex-wrap items-center justify-between gap-3">
-            {/* Left: Integrated Sleek Search Bar */}
+        <header className="shrink-0 z-30 bg-[#F8FAFC]/90 dark:bg-[#0B1020]/90 backdrop-blur-xl border-b border-slate-200 dark:border-[#374151]/70">
+          <div className="px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+            {/* Search Input with ⌘K */}
             <div className="flex-1 min-w-[220px] max-w-xl">
               {activeTab === "photos" || activeTab === "phone" ? (
                 <div className="relative flex items-center">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                  <Search className="w-4 h-4 text-[#94A3B8] absolute left-3.5 pointer-events-none" />
                   <input
                     ref={searchInputRef}
                     value={searchQuery}
@@ -407,13 +611,13 @@ export default function App() {
                         ? "Search photos, places, or describe a memory..."
                         : "Search by filename, folder, or camera..."
                     }
-                    className="w-full pl-10 pr-24 py-2 rounded-xl text-xs bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800/90 outline-none focus:border-indigo-500 transition-colors"
+                    className="w-full pl-10 pr-28 py-2 rounded-xl text-xs bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] outline-none focus:border-[#3B82F6] transition-colors"
                   />
                   <div className="absolute right-2 flex items-center gap-1">
                     {searchQuery && (
                       <button
                         onClick={clearSearch}
-                        className="p-1 rounded-md text-slate-400 hover:text-slate-200"
+                        className="p-1 rounded-md text-[#94A3B8] hover:text-white"
                         title="Clear search"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -422,15 +626,18 @@ export default function App() {
                     <button
                       onClick={() => setSemanticMode((m) => !m)}
                       title="Toggle AI Semantic Search"
-                      className={`px-2 py-1 rounded-lg text-[10px] font-semibold flex items-center gap-1 transition-colors ${
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold flex items-center gap-1 ${
                         semanticMode
-                          ? "bg-indigo-500/15 text-indigo-400"
-                          : "bg-slate-200 dark:bg-slate-800 text-slate-400"
+                          ? "bg-[#3B82F6]/15 text-[#3B82F6]"
+                          : "bg-slate-200 dark:bg-[#334155] text-[#94A3B8]"
                       }`}
                     >
                       <Sparkles className="w-3 h-3" />
                       {semanticMode ? "AI" : "Text"}
                     </button>
+                    <span className="hidden sm:inline px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-[10px] text-[#94A3B8] font-mono">
+                      ⌘K
+                    </span>
                   </div>
                 </div>
               ) : (
@@ -440,55 +647,41 @@ export default function App() {
               )}
             </div>
 
-            {/* Right: Cohesive Status Pill + Pair + Scan + Theme */}
+            {/* Right Controls */}
             <div className="flex items-center gap-2">
               {serverOnline && (
                 <button
-                  onClick={() => setSyncPanelExpanded((v) => !v)}
+                  onClick={() => setActiveTab("phone")}
                   className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
                     syncSessionError
-                      ? "border-rose-500/35 bg-rose-500/10 text-rose-400"
+                      ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#EF4444]"
                       : syncSessionActive || uploadActive
-                      ? "border-cyan-500/35 bg-cyan-500/10 text-cyan-400"
+                      ? "border-[#06B6D4]/40 bg-[#06B6D4]/10 text-[#06B6D4]"
                       : allSafe
-                      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-500 dark:text-emerald-400"
-                      : "border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131926] text-slate-600 dark:text-slate-300"
+                      ? "border-[#10B981]/35 bg-[#10B981]/10 text-[#10B981]"
+                      : "border-slate-200 dark:border-[#374151] bg-white dark:bg-[#1E293B] text-slate-600 dark:text-[#F8FAFC]"
                   }`}
                 >
                   <span
                     className={`w-2 h-2 rounded-full ${
                       syncSessionError
-                        ? "bg-rose-500"
+                        ? "bg-[#EF4444]"
                         : syncSessionActive || uploadActive
-                        ? "bg-cyan-400 animate-pulse"
+                        ? "bg-[#06B6D4] animate-pulse"
                         : allSafe
-                        ? "bg-emerald-500"
-                        : "bg-amber-400"
+                        ? "bg-[#10B981]"
+                        : "bg-[#F59E0B]"
                     }`}
                   />
                   <span>{statusPillLabel}</span>
-                  {syncPanelExpanded ? (
-                    <ChevronUp className="w-3.5 h-3.5 opacity-60" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5 opacity-60" />
-                  )}
                 </button>
               )}
-
-              <button
-                onClick={handleOpenQr}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-700 dark:text-slate-200 transition-colors"
-                title="Pair iPhone via QR Code"
-              >
-                <Link2 className="w-3.5 h-3.5 text-slate-400" />
-                <span className="hidden sm:inline">Pair</span>
-              </button>
 
               {isScanning ? (
                 <button
                   onClick={handleStopScan}
                   disabled={isStopping}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#EF4444] text-white"
                 >
                   <Square className="w-3 h-3 fill-current" />
                   <span>{isStopping ? "Stopping..." : `Stop (${formatCompact(health.scanner.scanned_files)})`}</span>
@@ -496,190 +689,227 @@ export default function App() {
               ) : (
                 <button
                   onClick={handleScanAll}
-                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-700 dark:text-slate-200 transition-colors"
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
                 >
-                  <ScanLine className="w-3.5 h-3.5 text-slate-400" />
+                  <ScanLine className="w-3.5 h-3.5 text-[#3B82F6]" />
                   <span className="hidden sm:inline">Scan</span>
                 </button>
               )}
 
               <button
+                onClick={handleOpenQr}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+                title="Pair iPhone via QR Code"
+              >
+                <Link2 className="w-3.5 h-3.5 text-[#94A3B8]" />
+                <span className="hidden sm:inline">Pair</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab("sync")}
+                className="p-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+                title="Drives & Settings"
+              >
+                <Settings className="w-4 h-4 text-[#94A3B8]" />
+              </button>
+
+              <button
                 onClick={() => setDarkMode((d) => !d)}
-                className="p-2 rounded-xl bg-white dark:bg-[#131926] border border-slate-200 dark:border-slate-800 hover:border-indigo-500 transition-colors"
+                className="p-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
                 title="Toggle Dark / Light Mode"
               >
                 {darkMode ? (
-                  <Sun className="w-4 h-4 text-slate-300" />
+                  <Sun className="w-4 h-4 text-[#F8FAFC]" />
                 ) : (
-                  <Moon className="w-4 h-4 text-slate-700" />
+                  <Moon className="w-4 h-4 text-[#0F172A]" />
                 )}
+              </button>
+
+              {/* Family Profile Switcher */}
+              <div className="relative">
+                <button
+                  onClick={() => setProfileMenuOpen((v) => !v)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-white text-xs font-bold border-2 border-white/20 shadow-sm"
+                  style={{ backgroundColor: activeProfile.avatar_color || "#3B82F6" }}
+                  title={`Profile: ${activeProfile.name}`}
+                >
+                  {(activeProfile.name || "O").charAt(0).toUpperCase()}
+                </button>
+                {profileMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-44 glass-card p-1.5 z-50 space-y-1">
+                    <p className="px-2.5 py-1 text-[10px] font-semibold uppercase text-[#94A3B8]">
+                      Active Profile
+                    </p>
+                    {profiles.map((p) => (
+                      <button
+                        key={p.id}
+                        onClick={() => {
+                          setActiveProfileId(p.id);
+                          setProfileMenuOpen(false);
+                          setRefreshTick((t) => t + 1);
+                          showToast(`Switched to ${p.name}`, "info");
+                        }}
+                        className={`w-full px-2.5 py-1.5 rounded-lg text-xs text-left flex items-center justify-between ${
+                          p.id === activeProfileId
+                            ? "bg-[#3B82F6]/15 text-[#3B82F6] font-semibold"
+                            : "hover:bg-slate-100 dark:hover:bg-[#334155]/50"
+                        }`}
+                      >
+                        <span className="truncate">{p.name}</span>
+                        {p.id === activeProfileId && <CheckCircle2 className="w-3.5 h-3.5" />}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </header>
+
+        {/* Scrollable Workspace */}
+        <main className="flex-1 overflow-y-auto px-6 lg:px-8 py-6">
+          <div className="max-w-[1650px] mx-auto">
+            {(activeTab === "photos" || activeTab === "phone") && (
+              <PhotosView
+                key={activeTab === "phone" ? "phone" : "photos"}
+                searchQuery={debouncedQuery}
+                semanticMode={semanticMode}
+                refreshTick={refreshTick}
+                onToast={showToast}
+                currentPhoneOnly={activeTab === "phone"}
+                health={health}
+                activeProfileId={activeProfileId}
+                showTimelineGrouping={showTimelineGrouping}
+                showMemories={showMemories}
+                onScanTrigger={handleScanAll}
+                onMediaChanged={() => {
+                  loadHealth();
+                  setRefreshTick((t) => t + 1);
+                }}
+              />
+            )}
+            {activeTab === "people" && (
+              <PeopleView
+                onToast={showToast}
+                onSearchSmart={handleSmartSearchJump}
+                refreshTick={refreshTick}
+              />
+            )}
+            {activeTab === "movies" && (
+              <MoviesView
+                onToast={showToast}
+                refreshTick={refreshTick}
+                activeProfileId={activeProfileId}
+              />
+            )}
+            {activeTab === "private" && (
+              <PrivateVaultView
+                vaultToken={vaultToken}
+                setVaultToken={setVaultToken}
+                onToast={showToast}
+                onVaultChanged={() => {
+                  loadHealth();
+                  setRefreshTick((t) => t + 1);
+                }}
+              />
+            )}
+            {activeTab === "sync" && (
+              <SyncDrivesView
+                onToast={showToast}
+                onRefreshAll={() => {
+                  loadHealth();
+                  loadDisplaySettings();
+                  setRefreshTick((t) => t + 1);
+                }}
+                onDisplaySettingsChanged={(tl, mem) => {
+                  setShowTimelineGrouping(tl);
+                  setShowMemories(mem);
+                  localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
+                  localStorage.setItem("lv_show_memories", mem ? "1" : "0");
+                }}
+              />
+            )}
+          </div>
+        </main>
+
+        {/* Persistent Bottom Upload Queue Bar (matches Desktop Mockup) */}
+        {showBottomQueue && (
+          <div className="shrink-0 px-6 lg:px-8 py-2.5 bg-white dark:bg-[#0F172A] border-t border-slate-200 dark:border-[#374151]/80 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-[#3B82F6]/15 text-[#3B82F6] flex items-center justify-center shrink-0">
+                <CloudUpload className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-xs font-semibold">Upload Queue</p>
+                <p className="text-[11px] text-[#94A3B8]">
+                  {phoneRemaining != null && phoneRemaining > 0
+                    ? `${phoneRemaining.toLocaleString()} item(s) remaining`
+                    : syncSessionActive
+                    ? `Uploading • ${activeUploadPct}%`
+                    : `${recentUploads.length} recently synced`}
+                </p>
+              </div>
+            </div>
+
+            {syncSessionActive && activeFileSize > 0 ? (
+              <div className="flex-1 min-w-[220px] max-w-md space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-medium truncate">{syncSession.last_filename || "Uploading..."}</span>
+                  <span className="text-[#94A3B8] font-mono">
+                    {formatBytes(activeReceivedBytes)} / {formatBytes(activeFileSize)}
+                  </span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-[#1E293B] overflow-hidden">
+                  <div
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{
+                      width: `${activeUploadPct}%`,
+                      background: "var(--gradient-backup)",
+                    }}
+                  />
+                </div>
+              </div>
+            ) : recentUploads[0] ? (
+              <button
+                onClick={() => setPreviewUpload(recentUploads[0])}
+                className="flex-1 min-w-[200px] max-w-md flex items-center gap-2.5 text-left hover:opacity-90"
+              >
+                {recentUploads[0].thumb_url && (
+                  <img
+                    src={recentUploads[0].thumb_url}
+                    alt={recentUploads[0].filename}
+                    className="w-9 h-9 rounded-lg object-cover shrink-0"
+                  />
+                )}
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium truncate">{recentUploads[0].filename}</p>
+                  <p className="text-[10px] text-[#10B981]">
+                    Synced • {formatBytes(recentUploads[0].file_size)}
+                  </p>
+                </div>
+              </button>
+            ) : null}
+
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setActiveTab("phone")}
+                className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] text-xs font-medium hover:border-[#3B82F6]"
+              >
+                View All <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => setQueueDismissed(true)}
+                className="p-1.5 rounded-xl bg-slate-100 dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] text-[#94A3B8] hover:text-white"
+                title="Hide Queue Bar"
+              >
+                {syncSessionActive ? <Pause className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
               </button>
             </div>
           </div>
-
-          {/* Expandable Sync Drawer */}
-          {serverOnline && syncPanelExpanded && (
-            <div className="px-5 lg:px-7 py-3 border-t border-slate-200/60 dark:border-slate-800/60 bg-slate-100/70 dark:bg-[#101622] space-y-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 font-semibold">
-                    {totalBackedUp.toLocaleString()} backed up
-                  </span>
-                  {phoneRemaining != null && (
-                    <span
-                      className={`px-2.5 py-1 rounded-lg font-semibold ${
-                        phoneRemaining > 0
-                          ? "bg-amber-500/15 text-amber-400"
-                          : "bg-emerald-500/15 text-emerald-500"
-                      }`}
-                    >
-                      {phoneRemaining.toLocaleString()} remaining
-                    </span>
-                  )}
-                  <span className="px-2.5 py-1 rounded-lg bg-indigo-500/15 text-indigo-400 font-semibold">
-                    {phoneAiDone.toLocaleString()} AI indexed
-                  </span>
-                  {aiPending > 0 && !isAiRunning && (
-                    <button
-                      onClick={async () => {
-                        await api.runAi(100, true);
-                        showToast("AI indexing started in background", "info");
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-[11px] font-semibold"
-                    >
-                      Run AI ({formatCompact(aiPending)})
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      setActiveTab("phone");
-                      setSyncPanelExpanded(false);
-                    }}
-                    className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold"
-                  >
-                    Open {dynamicPhoneName}
-                  </button>
-                  <button
-                    onClick={() => setSyncPanelExpanded(false)}
-                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px]"
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-
-              {syncSessionActive && activeFileSize > 0 && (
-                <div className="space-y-1.5 p-2.5 rounded-xl bg-white/70 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-cyan-500 dark:text-cyan-400 font-semibold">
-                    <span className="truncate">
-                      {syncSession.last_filename || "Uploading..."} — {formatBytes(activeFileSize)}
-                    </span>
-                    <span className="font-mono">
-                      {formatBytes(activeReceivedBytes)} / {formatBytes(activeFileSize)} ({activeUploadPct}%)
-                    </span>
-                  </div>
-                  <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-900 overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 transition-all duration-300"
-                      style={{ width: `${activeUploadPct}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {recentUploads.length > 0 && (
-                <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
-                  <span className="text-[11px] text-slate-500 shrink-0">Just Received:</span>
-                  {recentUploads.map((item) => (
-                    <button
-                      key={item.id}
-                      onClick={() => setPreviewUpload(item)}
-                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-indigo-500 shrink-0 text-left"
-                    >
-                      {item.thumb_url && (
-                        <img
-                          src={item.thumb_url}
-                          alt={item.filename}
-                          className="w-8 h-8 rounded-lg object-cover"
-                        />
-                      )}
-                      <div className="max-w-[140px]">
-                        <p className="text-[11px] font-semibold truncate">{item.filename}</p>
-                        <p className="text-[10px] text-slate-400 flex items-center gap-1">
-                          {item.media_type === "video" && <Play className="w-2.5 h-2.5 fill-current text-cyan-400" />}
-                          {formatBytes(item.file_size)}
-                        </p>
-                      </div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-        </header>
-
-        <main className="flex-1 p-5 lg:p-7 max-w-[1650px] w-full mx-auto">
-          {(activeTab === "photos" || activeTab === "phone") && (
-            <PhotosView
-              key={activeTab === "phone" ? "phone" : "photos"}
-              searchQuery={debouncedQuery}
-              semanticMode={semanticMode}
-              refreshTick={refreshTick}
-              onToast={showToast}
-              currentPhoneOnly={activeTab === "phone"}
-              health={health}
-              showTimelineGrouping={showTimelineGrouping}
-              showMemories={showMemories}
-              onMediaChanged={() => {
-                loadHealth();
-                setRefreshTick((t) => t + 1);
-              }}
-            />
-          )}
-          {activeTab === "people" && (
-            <PeopleView
-              onToast={showToast}
-              onSearchSmart={handleSmartSearchJump}
-              refreshTick={refreshTick}
-            />
-          )}
-          {activeTab === "movies" && (
-            <MoviesView onToast={showToast} refreshTick={refreshTick} />
-          )}
-          {activeTab === "private" && (
-            <PrivateVaultView
-              vaultToken={vaultToken}
-              setVaultToken={setVaultToken}
-              onToast={showToast}
-              onVaultChanged={() => {
-                loadHealth();
-                setRefreshTick((t) => t + 1);
-              }}
-            />
-          )}
-          {activeTab === "sync" && (
-            <SyncDrivesView
-              onToast={showToast}
-              onRefreshAll={() => {
-                loadHealth();
-                loadDisplaySettings();
-                setRefreshTick((t) => t + 1);
-              }}
-              onDisplaySettingsChanged={(tl, mem) => {
-                setShowTimelineGrouping(tl);
-                setShowMemories(mem);
-                localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
-                localStorage.setItem("lv_show_memories", mem ? "1" : "0");
-              }}
-            />
-          )}
-        </main>
+        )}
       </div>
 
-      {/* Quick Preview Modal for Newly Received Video/Photo */}
+      {/* Quick Preview Modal */}
       {previewUpload && (
         <div
           onClick={() => setPreviewUpload(null)}
@@ -690,7 +920,7 @@ export default function App() {
               <span className="text-xs font-semibold truncate">
                 {previewUpload.filename} ({formatBytes(previewUpload.file_size)})
               </span>
-              <button onClick={() => setPreviewUpload(null)} className="text-slate-400 hover:text-white">
+              <button onClick={() => setPreviewUpload(null)} className="text-[#94A3B8] hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -720,9 +950,9 @@ export default function App() {
           <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-sm p-6 text-center space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-bold flex items-center gap-2">
-                <QrCode className="w-4 h-4 text-indigo-500" /> Scan with iPhone
+                <QrCode className="w-4 h-4 text-[#3B82F6]" /> Scan with iPhone
               </h3>
-              <button onClick={() => setQrModalOpen(false)} className="text-slate-400 hover:text-white">
+              <button onClick={() => setQrModalOpen(false)} className="text-[#94A3B8] hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -731,22 +961,22 @@ export default function App() {
               <QRCodeSVG value={qrInfo.qr_url} size={200} level="M" />
             </div>
 
-            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+            <p className="text-xs text-[#94A3B8] leading-relaxed">
               Scan this QR code with your iPhone Camera or inside the LuminaVault iOS app to auto-save your Tailscale PC URL, Drive, Folder, and Security Key.
             </p>
-            <p className="text-[11px] font-mono text-indigo-400 break-all">{qrInfo.pc_url}</p>
+            <p className="text-[11px] font-mono text-[#3B82F6] break-all">{qrInfo.pc_url}</p>
           </div>
         </div>
       )}
 
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-3 rounded-2xl text-xs font-medium shadow-xl border backdrop-blur-xl ${
+          className={`fixed bottom-16 right-5 z-50 px-4 py-3 rounded-2xl text-xs font-medium shadow-xl border backdrop-blur-xl ${
             toast.type === "error"
-              ? "bg-rose-950/90 border-rose-500/40 text-rose-200"
+              ? "bg-rose-950/95 border-[#EF4444]/40 text-rose-200"
               : toast.type === "success"
-              ? "bg-emerald-950/90 border-emerald-500/40 text-emerald-200"
-              : "bg-slate-900/90 border-indigo-500/40 text-slate-100"
+              ? "bg-emerald-950/95 border-[#10B981]/40 text-emerald-200"
+              : "bg-[#0F172A]/95 border-[#3B82F6]/40 text-[#F8FAFC]"
           }`}
         >
           {toast.message}

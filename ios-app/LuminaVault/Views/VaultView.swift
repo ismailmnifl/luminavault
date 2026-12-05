@@ -6,7 +6,14 @@ struct VaultView: View {
     @Binding var vaultToken: String?
 
     @ObservedObject var config = AppConfig.shared
-    @State private var status = VaultStatus(hasPin: true, unlocked: false, privateCount: 0, pendingReviewCount: 0)
+    @State private var status = VaultStatus(
+        hasPin: true,
+        hasDecoyPin: false,
+        encryptFiles: false,
+        unlocked: false,
+        privateCount: 0,
+        pendingReviewCount: 0
+    )
     @State private var pinInput = ""
     @State private var confirmPinInput = ""
     @State private var pinError: String? = nil
@@ -15,7 +22,6 @@ struct VaultView: View {
     @State private var isLoading = false
     @State private var lightboxItem: MediaItem? = nil
 
-    // Memorict-inspired browsing, filtering, sorting & multi-select
     @State private var searchOpen = false
     @State private var searchText = ""
     @State private var mediaFilter = "all" // "all" | "photo" | "video"
@@ -26,6 +32,7 @@ struct VaultView: View {
     @State private var selectedIds: Set<Int> = []
     @State private var showDeleteConfirm = false
     @State private var showChangePin = false
+    @State private var showDecoyPin = false
     @FocusState private var searchFocused: Bool
 
     private var pendingItems: [MediaItem] {
@@ -77,6 +84,11 @@ struct VaultView: View {
             .sheet(isPresented: $showChangePin) {
                 ChangeVaultPinSheet()
             }
+            .sheet(isPresented: $showDecoyPin) {
+                DecoyPinSheet(hasDecoy: status.hasDecoyPin == true) {
+                    Task { await refreshStatus() }
+                }
+            }
             .fullScreenCover(item: $lightboxItem) { item in
                 let isPending = item.vaultReviewStatus == "pending"
                 let group = isPending ? pendingItems : confirmedItems
@@ -103,13 +115,12 @@ struct VaultView: View {
         }
     }
 
-    // MARK: - Top Header Bar (matches SyncView, LibraryView, PeopleView, WatchView)
     private var topHeaderBar: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Private Vault")
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(Color.lvIndigo)
+                    .font(.system(size: 24, weight: .bold))
+                    .foregroundStyle(Color.lvText)
 
                 HStack(spacing: 6) {
                     Circle()
@@ -137,7 +148,7 @@ struct VaultView: View {
                 } label: {
                     Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .foregroundStyle(searchOpen ? Color.lvPrimary : Color.lvText)
                         .padding(6)
                 }
 
@@ -149,7 +160,7 @@ struct VaultView: View {
                 } label: {
                     Text(selectMode ? "Done" : "Select")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(selectMode ? Color.lvIndigo : Color.lvText)
+                        .foregroundStyle(selectMode ? Color.lvPrimary : Color.lvText)
                 }
 
                 Menu {
@@ -159,6 +170,25 @@ struct VaultView: View {
                         }
                     } label: {
                         Label("Grid Size (\(gridColumns)×)", systemImage: "square.grid.3x3")
+                    }
+
+                    Button {
+                        Task {
+                            let next = !(status.encryptFiles == true)
+                            try? await APIClient.shared.setVaultEncryption(enabled: next)
+                            await refreshStatus()
+                        }
+                    } label: {
+                        Label(
+                            status.encryptFiles == true ? "AES-256 Disk Encryption: ON" : "AES-256 Disk Encryption: OFF",
+                            systemImage: status.encryptFiles == true ? "checkmark.shield.fill" : "shield"
+                        )
+                    }
+
+                    Button {
+                        showDecoyPin = true
+                    } label: {
+                        Label(status.hasDecoyPin == true ? "Manage Decoy PIN" : "Set Decoy PIN", systemImage: "person.crop.circle.badge.questionmark")
                     }
 
                     Button {
@@ -175,10 +205,9 @@ struct VaultView: View {
                         Label("Lock Vault Now", systemImage: "lock.fill")
                     }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 18, weight: .semibold))
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(Color.lvText)
-                        .rotationEffect(.degrees(90))
                         .padding(6)
                 }
             }
@@ -191,12 +220,15 @@ struct VaultView: View {
     private var statusDotColor: Color {
         if !pcOnline { return Color.lvRose }
         if vaultToken != nil { return Color.lvEmerald }
-        return status.hasPin ? Color.lvAmber : Color.lvIndigo
+        return status.hasPin ? Color.lvAmber : Color.lvPrimary
     }
 
     private var statusSubtitle: String {
         if !pcOnline { return "PC Offline" }
-        if vaultToken != nil { return "Unlocked • \(items.count) items" }
+        if vaultToken != nil {
+            let encLabel = status.encryptFiles == true ? " • AES-256" : ""
+            return "Unlocked • \(items.count) items\(encLabel)"
+        }
         return status.hasPin ? "Locked • \(status.privateCount) protected" : "Setup PIN"
     }
 
@@ -218,17 +250,16 @@ struct VaultView: View {
         }
     }
 
-    // MARK: - Locked / PIN Setup View
     private var lockedView: some View {
         ScrollView {
             VStack(spacing: 22) {
                 VStack(spacing: 14) {
                     Image(systemName: status.hasPin ? "lock.shield.fill" : "key.fill")
                         .font(.system(size: 42))
-                        .foregroundStyle(Color.lvIndigo)
+                        .foregroundStyle(Color.lvPrimary)
                         .padding(20)
-                        .background(Color.lvIndigo.opacity(0.14))
-                        .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.lvIndigo.opacity(0.32), lineWidth: 1))
+                        .background(Color.lvPrimary.opacity(0.14))
+                        .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.lvPrimary.opacity(0.32), lineWidth: 1))
                         .clipShape(RoundedRectangle(cornerRadius: 24))
 
                     VStack(spacing: 4) {
@@ -278,7 +309,7 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(Color.lvIndigo)
+                                .background(LinearGradient.lvPrimary)
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -288,10 +319,10 @@ struct VaultView: View {
                     HStack(spacing: 12) {
                         ForEach(0..<max(4, pinInput.count), id: \.self) { idx in
                             Circle()
-                                .fill(idx < pinInput.count ? Color.lvIndigo : Color.lvCard)
+                                .fill(idx < pinInput.count ? Color.lvPrimary : Color.lvCard)
                                 .overlay(
                                     Circle().stroke(
-                                        idx < pinInput.count ? Color.lvIndigo : Color.lvBorder,
+                                        idx < pinInput.count ? Color.lvPrimary : Color.lvBorder,
                                         lineWidth: 1.5
                                     )
                                 )
@@ -359,7 +390,7 @@ struct VaultView: View {
                                 .font(.subheadline.weight(.bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 14)
-                                .background(pinInput.count >= 4 ? Color.lvIndigo : Color.lvIndigo.opacity(0.45))
+                                .background(pinInput.count >= 4 ? Color.lvPrimary : Color.lvPrimary.opacity(0.45))
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -387,7 +418,6 @@ struct VaultView: View {
         }
     }
 
-    // MARK: - Unlocked Vault Content
     private func unlockedContent(token: String) -> some View {
         let pending = pendingItems
         let confirmed = confirmedItems
@@ -434,14 +464,14 @@ struct VaultView: View {
                                                 if selectMode {
                                                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                                                         .font(.system(size: 20))
-                                                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                                                        .foregroundStyle(checked ? Color.lvPrimary : .white.opacity(0.85))
                                                         .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
                                                         .padding(6)
                                                 }
                                             }
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 12)
-                                                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                                                    .stroke(checked ? Color.lvPrimary : Color.clear, lineWidth: 3)
                                             )
                                             .contentShape(Rectangle())
                                             .onTapGesture {
@@ -505,7 +535,7 @@ struct VaultView: View {
                         VStack(spacing: 10) {
                             Image(systemName: "lock.shield")
                                 .font(.system(size: 36))
-                                .foregroundStyle(Color.lvIndigo)
+                                .foregroundStyle(Color.lvPrimary)
                             Text(searchText.isEmpty ? "Private Vault is Empty" : "No matching vault items")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.lvText)
@@ -578,7 +608,6 @@ struct VaultView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Sleek Outlined Quick-Action Buttons (matching LibraryView / PeopleView / SyncView)
             HStack(spacing: 10) {
                 Button {
                     searchFocused = false
@@ -610,7 +639,7 @@ struct VaultView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "key.fill")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvIndigo)
+                            .foregroundStyle(Color.lvPrimary)
                         Text("Change PIN")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.lvText)
@@ -627,7 +656,6 @@ struct VaultView: View {
             }
             .padding(.horizontal, 16)
 
-            // Compact Filter Pills + Grid Size + Sort Row
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
@@ -639,10 +667,10 @@ struct VaultView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .background(mediaFilter == val ? Color.lvIndigo : Color.lvCard)
+                                .background(mediaFilter == val ? Color.lvPrimary : Color.lvCard)
                                 .foregroundStyle(mediaFilter == val ? .white : Color.lvMuted)
                                 .overlay(
-                                    Capsule().stroke(mediaFilter == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
+                                    Capsule().stroke(mediaFilter == val ? Color.lvPrimary : Color.lvBorder, lineWidth: 1)
                                 )
                                 .clipShape(Capsule())
                         }
@@ -697,7 +725,7 @@ struct VaultView: View {
                 HStack {
                     Text("\(selectedIds.count) selected")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.lvIndigo)
+                        .foregroundStyle(Color.lvPrimary)
                     Spacer()
 
                     Button(selectedIds.count == items.count ? "Deselect" : "All") {
@@ -727,7 +755,7 @@ struct VaultView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
-                .background(Color.lvIndigo.opacity(0.14))
+                .background(Color.lvPrimary.opacity(0.14))
             }
         }
         .padding(.bottom, 8)
@@ -776,14 +804,14 @@ struct VaultView: View {
                 if selectMode {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 20))
-                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                        .foregroundStyle(checked ? Color.lvPrimary : .white.opacity(0.85))
                         .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
                         .padding(6)
                 }
             }
             .overlay(
                 RoundedRectangle(cornerRadius: corner)
-                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                    .stroke(checked ? Color.lvPrimary : Color.clear, lineWidth: 3)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -796,7 +824,6 @@ struct VaultView: View {
             }
     }
 
-    // MARK: - Helpers & API Actions
     private func filteredAndSorted(_ source: [MediaItem]) -> [MediaItem] {
         let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = source.filter { item in
@@ -899,7 +926,7 @@ struct VaultView: View {
                 await unlockWithPin(savedPin)
             }
         } catch {
-            // User cancelled Face ID; can still enter PIN
+            // User cancelled Face ID
         }
     }
 
@@ -955,7 +982,6 @@ struct VaultView: View {
     }
 }
 
-// MARK: - Change Vault PIN Sheet
 private struct ChangeVaultPinSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var config = AppConfig.shared
@@ -1040,6 +1066,73 @@ private struct ChangeVaultPinSheet: View {
             dismiss()
         } catch {
             errorMsg = error.localizedDescription
+        }
+    }
+}
+
+private struct DecoyPinSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let hasDecoy: Bool
+    let onSaved: () -> Void
+
+    @State private var currentPin = ""
+    @State private var decoyPin = ""
+    @State private var errorMsg: String? = nil
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Primary PIN") {
+                    SecureField("Enter your primary Vault PIN", text: $currentPin)
+                        .keyboardType(.numberPad)
+                }
+
+                Section("Decoy PIN (Opens an empty vault)") {
+                    SecureField("4–8 digits (leave blank to clear)", text: $decoyPin)
+                        .keyboardType(.numberPad)
+                }
+
+                if let errorMsg {
+                    Section {
+                        Text(errorMsg)
+                            .font(.caption)
+                            .foregroundStyle(Color.lvRose)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Task {
+                            isSaving = true
+                            errorMsg = nil
+                            do {
+                                try await APIClient.shared.setDecoyPin(decoyPin: decoyPin.isEmpty ? nil : decoyPin, currentPin: currentPin)
+                                onSaved()
+                                dismiss()
+                            } catch {
+                                errorMsg = error.localizedDescription
+                            }
+                            isSaving = false
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSaving { ProgressView() }
+                            else { Text(hasDecoy ? "Update Decoy PIN" : "Save Decoy PIN").fontWeight(.bold) }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isSaving || currentPin.isEmpty)
+                }
+            }
+            .navigationTitle("Decoy PIN")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
         }
     }
 }

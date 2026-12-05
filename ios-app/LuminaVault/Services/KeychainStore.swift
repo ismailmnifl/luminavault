@@ -81,12 +81,13 @@ final class ConfigMirror: @unchecked Sendable {
 
     private init() {
         let d = UserDefaults.standard
+        let defaultName = lvCleanLabel(d.string(forKey: "lv_device_name") ?? "iPhone")
         value = ConfigSnapshot(
             pcUrl: KeychainHelper.read(for: "pc_url") ?? "",
             apiKey: KeychainHelper.read(for: "api_key") ?? "",
-            deviceName: lvCleanLabel(d.string(forKey: "lv_device_name") ?? "iPhone"),
+            deviceName: defaultName,
             targetDrive: d.string(forKey: "lv_target_drive") ?? "D:\\",
-            targetFolder: lvCleanLabel(d.string(forKey: "lv_target_folder") ?? "iPhone 17 Pro Max"),
+            targetFolder: lvCleanLabel(d.string(forKey: "lv_target_folder") ?? defaultName),
             wifiOnlySync: d.object(forKey: "lv_wifi_only") as? Bool ?? false,
             keepAliveWhileSyncing: d.object(forKey: "lv_keep_alive") as? Bool ?? true
         )
@@ -178,6 +179,22 @@ final class AppConfig: ObservableObject {
         }
     }
 
+    @Published var videosOnlyWhileCharging: Bool {
+        didSet { UserDefaults.standard.set(videosOnlyWhileCharging, forKey: "lv_videos_charging_only") }
+    }
+
+    @Published var pauseSyncBelow20Battery: Bool {
+        didSet { UserDefaults.standard.set(pauseSyncBelow20Battery, forKey: "lv_pause_low_battery") }
+    }
+
+    @Published var selectedBackupAlbumIds: Set<String> {
+        didSet { UserDefaults.standard.set(Array(selectedBackupAlbumIds), forKey: "lv_backup_album_ids") }
+    }
+
+    @Published var skipScreenshotsOnBackup: Bool {
+        didSet { UserDefaults.standard.set(skipScreenshotsOnBackup, forKey: "lv_skip_screenshots") }
+    }
+
     @Published var appearance: AppearanceMode {
         didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "lv_appearance") }
     }
@@ -224,14 +241,19 @@ final class AppConfig: ObservableObject {
         self.vaultPin = KeychainHelper.read(for: "vault_pin")
 
         let storedName = d.string(forKey: "lv_device_name") ?? UIDevice.current.name
-        self.deviceName = lvCleanLabel(storedName)
+        let cleanDeviceName = lvCleanLabel(storedName)
+        self.deviceName = cleanDeviceName
 
         self.targetDrive = d.string(forKey: "lv_target_drive") ?? "D:\\"
-        self.targetFolder = lvCleanLabel(d.string(forKey: "lv_target_folder") ?? "iPhone 17 Pro Max")
+        self.targetFolder = lvCleanLabel(d.string(forKey: "lv_target_folder") ?? cleanDeviceName)
 
         self.autoSyncOnOpen = d.object(forKey: "lv_auto_sync") as? Bool ?? true
         self.wifiOnlySync = d.object(forKey: "lv_wifi_only") as? Bool ?? false
         self.keepAliveWhileSyncing = d.object(forKey: "lv_keep_alive") as? Bool ?? true
+        self.videosOnlyWhileCharging = d.object(forKey: "lv_videos_charging_only") as? Bool ?? false
+        self.pauseSyncBelow20Battery = d.object(forKey: "lv_pause_low_battery") as? Bool ?? true
+        self.selectedBackupAlbumIds = Set(d.stringArray(forKey: "lv_backup_album_ids") ?? [])
+        self.skipScreenshotsOnBackup = d.object(forKey: "lv_skip_screenshots") as? Bool ?? false
 
         self.appearance = AppearanceMode(rawValue: d.string(forKey: "lv_appearance") ?? "") ?? .system
         self.librarySort = MediaSort(rawValue: d.string(forKey: "lv_library_sort") ?? "") ?? .newest

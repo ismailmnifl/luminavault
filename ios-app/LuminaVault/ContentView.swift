@@ -11,6 +11,7 @@ struct ContentView: View {
     @State private var vaultToken: String? = nil
 
     @State private var externalSearchQuery = ""
+    @State private var externalLibraryView = ""
     @State private var showQRScanner = false
     @State private var showSettings = false
     @State private var didAutoSyncThisSession = false
@@ -20,12 +21,12 @@ struct ContentView: View {
         appearance.configureWithDefaultBackground()
         appearance.backgroundColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor(red: 12 / 255, green: 18 / 255, blue: 32 / 255, alpha: 0.94)
-                : UIColor(red: 255 / 255, green: 255 / 255, blue: 255 / 255, alpha: 0.94)
+                ? UIColor(red: 15 / 255, green: 23 / 255, blue: 42 / 255, alpha: 0.96)   // #0F172A
+                : UIColor(red: 255 / 255, green: 255 / 255, blue: 255 / 255, alpha: 0.96)
         }
         appearance.shadowColor = UIColor { traits in
             traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.07)
+                ? UIColor(red: 55 / 255, green: 65 / 255, blue: 81 / 255, alpha: 0.55)  // #374151
                 : UIColor.black.withAlphaComponent(0.06)
         }
         UITabBar.appearance().standardAppearance = appearance
@@ -46,7 +47,11 @@ struct ContentView: View {
                         Task { await pollHealth() }
                     },
                     onOpenQR: { showQRScanner = true },
-                    onOpenSettings: { showSettings = true }
+                    onOpenSettings: { showSettings = true },
+                    onOpenLibraryView: { viewName in
+                        externalLibraryView = viewName
+                        selectedTab = 1
+                    }
                 )
                 .tabItem {
                     Label("Sync", systemImage: "icloud.and.arrow.up.fill")
@@ -55,7 +60,8 @@ struct ContentView: View {
 
                 LibraryView(
                     pcOnline: pcOnline,
-                    externalSearchQuery: $externalSearchQuery
+                    externalSearchQuery: $externalSearchQuery,
+                    externalLibraryView: $externalLibraryView
                 )
                 .tabItem {
                     Label("Photos", systemImage: "photo.on.rectangle.angled")
@@ -83,7 +89,7 @@ struct ContentView: View {
                     }
                     .tag(4)
             }
-            .tint(Color.lvIndigo)
+            .tint(Color.lvPrimary)
             .preferredColorScheme(config.appearance.colorScheme)
             .fullScreenCover(isPresented: $showQRScanner) {
                 QRScannerView {
@@ -115,12 +121,12 @@ struct ContentView: View {
                     Rectangle()
                         .fill(.ultraThinMaterial)
                         .ignoresSafeArea()
-                    Color.lvBg.opacity(0.65)
+                    Color.lvBg.opacity(0.7)
                         .ignoresSafeArea()
                     VStack(spacing: 14) {
                         Image(systemName: "lock.shield.fill")
                             .font(.system(size: 52))
-                            .foregroundStyle(Color.lvIndigo)
+                            .foregroundStyle(Color.lvPrimary)
                         Text("LuminaVault")
                             .font(.title3.weight(.bold))
                             .foregroundStyle(Color.lvText)

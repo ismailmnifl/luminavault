@@ -56,7 +56,7 @@ struct PeopleView: View {
                             if mergeMode {
                                 HStack(spacing: 10) {
                                     Image(systemName: "arrow.triangle.merge")
-                                        .foregroundStyle(Color.lvIndigo)
+                                        .foregroundStyle(Color.lvPrimary)
                                     Text(mergeSource == nil
                                          ? "Tap the first face to merge"
                                          : "Tap who to merge \"\(mergeSource!.name)\" into")
@@ -72,8 +72,8 @@ struct PeopleView: View {
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
-                                .background(Color.lvIndigo.opacity(0.14))
-                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvIndigo.opacity(0.35), lineWidth: 1))
+                                .background(Color.lvPrimary.opacity(0.14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvPrimary.opacity(0.35), lineWidth: 1))
                                 .clipShape(RoundedRectangle(cornerRadius: 14))
                             }
 
@@ -99,7 +99,7 @@ struct PeopleView: View {
                                 VStack(spacing: 10) {
                                     Image(systemName: "person.2.crop.square.stack")
                                         .font(.system(size: 36))
-                                        .foregroundStyle(Color.lvIndigo)
+                                        .foregroundStyle(Color.lvPrimary)
                                     Text("No face folders yet")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(Color.lvText)
@@ -164,11 +164,10 @@ struct PeopleView: View {
                                 }
                             }
 
-                            // Smart AI Categories
                             VStack(alignment: .leading, spacing: 12) {
                                 HStack(spacing: 6) {
                                     Image(systemName: "sparkles")
-                                        .foregroundStyle(Color.lvIndigo)
+                                        .foregroundStyle(Color.lvAccent)
                                     Text("SMART AI FOLDERS")
                                         .font(.caption2.weight(.bold))
                                         .foregroundStyle(Color.lvMuted)
@@ -249,8 +248,8 @@ struct PeopleView: View {
     private var topHeaderBar: some View {
         HStack(spacing: 14) {
             Text("People")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(Color.lvIndigo)
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(Color.lvText)
 
             Spacer()
 
@@ -287,7 +286,7 @@ struct PeopleView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.triangle.merge")
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvIndigo)
+                            .foregroundStyle(mergeMode ? Color.lvAmber : Color.lvPrimary)
                         Text(mergeMode ? "Cancel Merge" : "Merge Faces")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.lvText)
@@ -296,8 +295,8 @@ struct PeopleView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
-                    .background(mergeMode ? Color.lvIndigo.opacity(0.16) : Color.lvCard.opacity(0.65))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(mergeMode ? Color.lvIndigo : Color.lvBorder, lineWidth: 1))
+                    .background(mergeMode ? Color.lvPrimary.opacity(0.16) : Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(mergeMode ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .buttonStyle(.plain)
@@ -315,7 +314,7 @@ struct PeopleView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "line.3.horizontal.decrease")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.lvIndigo)
+                        .foregroundStyle(Color.lvPrimary)
                     Text(config.peopleSort.label)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.lvText)
@@ -345,7 +344,7 @@ struct PeopleView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18)
-                        .stroke(isMergeSource ? Color.lvIndigo : Color.lvBorder.opacity(0.6), lineWidth: isMergeSource ? 3 : 1)
+                        .stroke(isMergeSource ? Color.lvPrimary : Color.lvBorder.opacity(0.6), lineWidth: isMergeSource ? 3 : 1)
                 )
                 .overlay(alignment: .topLeading) {
                     if isMergeSource {
@@ -353,7 +352,7 @@ struct PeopleView: View {
                             .font(.system(size: 10, weight: .bold))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color.lvIndigo)
+                            .background(Color.lvPrimary)
                             .foregroundStyle(.white)
                             .clipShape(Capsule())
                             .padding(8)
@@ -446,6 +445,7 @@ struct PersonDetailView: View {
     @State private var selectedIds: Set<Int> = []
     @State private var showDeleteSelectedConfirm = false
     @State private var showDeleteAllConfirm = false
+    @State private var showTagPhoto = false
     @State private var actionToast: String? = nil
 
     var body: some View {
@@ -454,7 +454,7 @@ struct PersonDetailView: View {
                 HStack {
                     Text("\(selectedIds.count) selected")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.lvIndigo)
+                        .foregroundStyle(Color.lvPrimary)
                     Spacer()
 
                     Button(selectedIds.count == items.count ? "Deselect" : "All") {
@@ -490,7 +490,7 @@ struct PersonDetailView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(Color.lvIndigo.opacity(0.14))
+                .background(Color.lvPrimary.opacity(0.14))
             }
 
             ScrollView {
@@ -545,14 +545,14 @@ struct PersonDetailView: View {
                                     if selectMode {
                                         Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                                             .font(.system(size: 20))
-                                            .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                                            .foregroundStyle(checked ? Color.lvPrimary : .white.opacity(0.85))
                                             .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
                                             .padding(6)
                                     }
                                 }
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 10)
-                                        .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                                        .stroke(checked ? Color.lvPrimary : Color.clear, lineWidth: 3)
                                 )
                                 .contentShape(Rectangle())
                                 .onTapGesture {
@@ -560,6 +560,13 @@ struct PersonDetailView: View {
                                         if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
                                     } else {
                                         lightboxItem = item
+                                    }
+                                }
+                                .contextMenu {
+                                    Button {
+                                        Task { await setCoverPhoto(item) }
+                                    } label: {
+                                        Label("Set as Person Cover", systemImage: "person.crop.circle.badge.checkmark")
                                     }
                                 }
                         }
@@ -587,6 +594,13 @@ struct PersonDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 12) {
+                    Button {
+                        showTagPhoto = true
+                    } label: {
+                        Image(systemName: "person.badge.plus")
+                            .foregroundStyle(Color.lvPrimary)
+                    }
+
                     Menu {
                         ForEach(MediaSort.allCases) { option in
                             Button {
@@ -598,7 +612,7 @@ struct PersonDetailView: View {
                         }
                     } label: {
                         Image(systemName: "arrow.up.arrow.down")
-                            .foregroundStyle(Color.lvIndigo)
+                            .foregroundStyle(Color.lvPrimary)
                     }
 
                     Button(selectMode ? "Done" : "Select") {
@@ -615,8 +629,16 @@ struct PersonDetailView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
-                            .foregroundStyle(Color.lvIndigo)
+                            .foregroundStyle(Color.lvPrimary)
                     }
+                }
+            }
+        }
+        .sheet(isPresented: $showTagPhoto) {
+            TagPersonPhotoSheet(person: person) {
+                Task {
+                    await loadMedia()
+                    onChanged?()
                 }
             }
         }
@@ -655,6 +677,14 @@ struct PersonDetailView: View {
             items = res.items
         }
         isLoading = false
+    }
+
+    private func setCoverPhoto(_ item: MediaItem) async {
+        try? await APIClient.shared.setPersonCover(personId: person.id, mediaId: item.id)
+        onChanged?()
+        actionToast = "Updated cover avatar!"
+        try? await Task.sleep(nanoseconds: 1_800_000_000)
+        actionToast = nil
     }
 
     private func deleteSelected(fromDisk: Bool) async {
@@ -696,6 +726,59 @@ struct PersonDetailView: View {
         try? await APIClient.shared.deletePersonMedia(id: person.id, deleteFromDisk: fromDisk)
         onChanged?()
         dismiss()
+    }
+}
+
+private struct TagPersonPhotoSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let person: PersonCluster
+    let onTagged: () -> Void
+
+    @State private var photos: [MediaItem] = []
+    @State private var isLoading = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if isLoading {
+                    ProgressView("Loading photos...")
+                        .padding(.top, 60)
+                } else {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                        ForEach(photos) { item in
+                            Rectangle()
+                                .fill(Color.lvSurface)
+                                .aspectRatio(1, contentMode: .fit)
+                                .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    Task {
+                                        try? await APIClient.shared.tagFace(personId: person.id, mediaId: item.id)
+                                        onTagged()
+                                        dismiss()
+                                    }
+                                }
+                        }
+                    }
+                    .padding(14)
+                }
+            }
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Tag \(person.name)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+            .task {
+                if let res = try? await APIClient.shared.listMedia(mediaType: "photo", limit: 90) {
+                    photos = res.items
+                }
+                isLoading = false
+            }
+        }
     }
 }
 

@@ -127,6 +127,8 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate, URLSessionTask
         filename: String,
         takenAt: String?,
         makePrivate: Bool = false,
+        albums: [String] = [],
+        isFavorite: Bool = false,
         onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
     ) async throws -> StreamUploadAck {
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
@@ -163,7 +165,9 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate, URLSessionTask
             totalSize: totalSize,
             offset: offset,
             takenAt: takenAt,
-            makePrivate: makePrivate
+            makePrivate: makePrivate,
+            albums: albums,
+            isFavorite: isFavorite
         )
 
         onProgress(Double(offset) / Double(totalSize), offset, totalSize)

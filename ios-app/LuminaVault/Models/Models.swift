@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - Adaptive color helpers (same palette as the PC app, light + dark)
+// MARK: - Adaptive color helpers (Unified LuminaVault 2.0 Palette)
 private func lvRGB(_ r: Int, _ g: Int, _ b: Int, _ a: CGFloat = 1) -> UIColor {
     UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: a)
 }
@@ -13,23 +13,48 @@ private func lvDynamic(light: UIColor, dark: UIColor) -> Color {
     })
 }
 
-// MARK: - PC App Color Palette
-// Dark  : #090d16 / #111827 / Indigo & Cyan
-// Light : slate-50 / white / slate-200 (same as the PC app's light theme)
 extension Color {
-    static let lvBg = lvDynamic(light: lvRGB(248, 250, 252), dark: lvRGB(9, 13, 22))
-    static let lvSidebar = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(12, 18, 32))
-    static let lvCard = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(17, 24, 39))
-    static let lvSurface = lvDynamic(light: lvRGB(241, 245, 249), dark: lvRGB(23, 32, 51))
-    static let lvBorder = lvDynamic(light: lvRGB(226, 232, 240), dark: UIColor.white.withAlphaComponent(0.08))
-    static let lvText = lvDynamic(light: lvRGB(15, 23, 42), dark: lvRGB(241, 245, 249))
-    static let lvMuted = lvDynamic(light: lvRGB(100, 116, 139), dark: lvRGB(148, 163, 184))
+    static let lvBg = lvDynamic(light: lvRGB(248, 250, 252), dark: lvRGB(11, 16, 32))          // #F8FAFC / #0B1020
+    static let lvSidebar = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(15, 23, 42))    // #FFFFFF / #0F172A
+    static let lvCard = lvDynamic(light: lvRGB(255, 255, 255), dark: lvRGB(30, 41, 59))       // #FFFFFF / #1E293B
+    static let lvSurface = lvDynamic(light: lvRGB(241, 245, 249), dark: lvRGB(51, 65, 85))    // #F1F5F9 / #334155
+    static let lvDeepNavy = lvDynamic(light: lvRGB(241, 245, 249), dark: lvRGB(15, 23, 42))   // #F1F5F9 / #0F172A
+    static let lvBorder = lvDynamic(light: lvRGB(226, 232, 240), dark: lvRGB(55, 65, 81))     // #E2E8F0 / #374151
+    static let lvText = lvDynamic(light: lvRGB(15, 23, 42), dark: lvRGB(248, 250, 252))       // #0F172A / #F8FAFC
+    static let lvMuted = lvDynamic(light: lvRGB(100, 116, 139), dark: lvRGB(148, 163, 184))   // #64748B / #94A3B8
 
-    static let lvIndigo = Color(red: 99 / 255, green: 102 / 255, blue: 241 / 255)
-    static let lvCyan = Color(red: 6 / 255, green: 182 / 255, blue: 212 / 255)
-    static let lvEmerald = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
-    static let lvAmber = Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)
-    static let lvRose = Color(red: 244 / 255, green: 63 / 255, blue: 94 / 255)
+    static let lvPrimary = Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)            // #3B82F6
+    static let lvPrimaryHover = Color(red: 37 / 255, green: 99 / 255, blue: 235 / 255)        // #2563EB
+    static let lvAccent = Color(red: 139 / 255, green: 92 / 255, blue: 246 / 255)             // #8B5CF6
+    static let lvIndigo = Color(red: 59 / 255, green: 130 / 255, blue: 246 / 255)             // Primary Blue #3B82F6
+    static let lvIndigoPure = Color(red: 99 / 255, green: 102 / 255, blue: 241 / 255)         // #6366F1
+    static let lvCyan = Color(red: 6 / 255, green: 182 / 255, blue: 212 / 255)                // #06B6D4
+    static let lvEmerald = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)            // #10B981
+    static let lvAmber = Color(red: 245 / 255, green: 158 / 255, blue: 11 / 255)              // #F59E0B
+    static let lvRose = Color(red: 239 / 255, green: 68 / 255, blue: 68 / 255)                // #EF4444
+}
+
+extension LinearGradient {
+    static let lvPrimary = LinearGradient(
+        colors: [Color.lvPrimaryHover, Color.lvPrimary],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    static let lvBackup = LinearGradient(
+        colors: [Color.lvCyan, Color.lvPrimaryHover],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    static let lvAccent = LinearGradient(
+        colors: [Color.lvAccent, Color.lvIndigoPure],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+    static let lvMemories = LinearGradient(
+        colors: [Color.lvPrimaryHover, Color.lvAccent],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
 }
 
 // MARK: - Appearance (System / Light / Dark)
@@ -56,7 +81,6 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         }
     }
 
-    /// nil means "follow the iPhone's system setting".
     var colorScheme: ColorScheme? {
         switch self {
         case .system: return nil
@@ -182,14 +206,17 @@ struct HealthResponse: Codable {
 
 struct HealthCounts: Codable {
     let media: Int?
+    let favorites: Int?
     let `private`: Int?
+    let trash: Int?
+    let archive: Int?
     let movies: Int?
     let people: Int?
     let currentPhone: Int?
     let currentPhoneAiDone: Int?
 
     enum CodingKeys: String, CodingKey {
-        case media, `private`, movies, people
+        case media, favorites, `private`, trash, archive, movies, people
         case currentPhone = "current_phone"
         case currentPhoneAiDone = "current_phone_ai_done"
     }
@@ -383,10 +410,12 @@ struct DrivesResponse: Codable {
 struct SyncConfig: Codable {
     var drive: String
     var folderName: String
+    var storageTemplate: String?
 
     enum CodingKeys: String, CodingKey {
         case drive
         case folderName = "folder_name"
+        case storageTemplate = "storage_template"
     }
 }
 
@@ -407,22 +436,26 @@ struct SyncCheckItem: Codable {
     let filename: String
     let fileSize: Int64
     let fileHash: String?
+    var takenAt: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case clientId = "client_id"
         case filename
         case fileSize = "file_size"
         case fileHash = "file_hash"
+        case takenAt = "taken_at"
     }
 }
 
 struct SyncCheckResultItem: Codable {
     let clientId: String
     let synced: Bool
+    let matchReason: String?
 
     enum CodingKeys: String, CodingKey {
         case clientId = "client_id"
         case synced
+        case matchReason = "match_reason"
     }
 }
 
@@ -436,6 +469,25 @@ struct SyncCheckResponse: Codable {
         case syncedCount = "synced_count"
         case unsyncedCount = "unsynced_count"
     }
+}
+
+struct SyncMetadataItem: Codable {
+    let filename: String
+    let fileSize: Int64
+    let fileHash: String?
+    let albums: [String]
+    let isFavorite: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case filename, albums
+        case fileSize = "file_size"
+        case fileHash = "file_hash"
+        case isFavorite = "is_favorite"
+    }
+}
+
+struct SyncMetadataResponse: Codable {
+    let synced: Int
 }
 
 struct VerifyBackedUpResponse: Codable {
@@ -476,7 +528,7 @@ struct HLSStartResponse: Codable {
     }
 }
 
-// MARK: - Media Library, Memories, Places & Duplicates
+// MARK: - Media Library, Albums, Memories, Places, Trips & Duplicates
 struct MediaItem: Codable, Identifiable, Hashable {
     let id: Int
     let filename: String
@@ -490,9 +542,21 @@ struct MediaItem: Codable, Identifiable, Hashable {
     let cameraModel: String?
     let latitude: Double?
     let longitude: Double?
+    let locationName: String?
+    let aiCaption: String?
+    let ocrText: String?
+    let blurScore: Double?
     let nsfwScore: Double?
     let aiProcessed: Bool?
     let isPrivate: Bool?
+    let isEncrypted: Bool?
+    let isArchived: Bool?
+    let isFavorite: Bool?
+    let deletedAt: String?
+    let stackId: String?
+    let editedFileUrl: String?
+    let isPanorama: Bool?
+    let is360: Bool?
     let vaultReviewStatus: String?
     let originalPath: String?
     let hasLiveVideo: Bool?
@@ -507,9 +571,21 @@ struct MediaItem: Codable, Identifiable, Hashable {
         case fileSize = "file_size"
         case takenAt = "taken_at"
         case cameraModel = "camera_model"
+        case locationName = "location_name"
+        case aiCaption = "ai_caption"
+        case ocrText = "ocr_text"
+        case blurScore = "blur_score"
         case nsfwScore = "nsfw_score"
         case aiProcessed = "ai_processed"
         case isPrivate = "is_private"
+        case isEncrypted = "is_encrypted"
+        case isArchived = "is_archived"
+        case isFavorite = "is_favorite"
+        case deletedAt = "deleted_at"
+        case stackId = "stack_id"
+        case editedFileUrl = "edited_file_url"
+        case isPanorama = "is_panorama"
+        case is360 = "is_360"
         case vaultReviewStatus = "vault_review_status"
         case originalPath = "original_path"
         case hasLiveVideo = "has_live_video"
@@ -525,6 +601,42 @@ struct MediaListResponse: Codable {
     let mode: String?
 }
 
+struct VirtualAlbum: Codable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let description: String?
+    let isSmart: Bool
+    let itemCount: Int
+    let coverUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description
+        case isSmart = "is_smart"
+        case itemCount = "item_count"
+        case coverUrl = "cover_url"
+    }
+}
+
+struct AlbumsResponse: Codable {
+    let albums: [VirtualAlbum]
+}
+
+struct AlbumMediaResponse: Codable {
+    let album: VirtualAlbum
+    let items: [MediaItem]
+}
+
+struct CreateAlbumResponse: Codable {
+    let id: Int
+    let name: String
+    let isSmart: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case isSmart = "is_smart"
+    }
+}
+
 struct MemoriesResponse: Codable {
     let items: [MediaItem]
     let dateLabel: String?
@@ -538,6 +650,93 @@ struct MemoriesResponse: Codable {
 struct PlacesResponse: Codable {
     let items: [MediaItem]
     let total: Int
+}
+
+struct TripMemory: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let location: String
+    let startDate: String
+    let endDate: String
+    let count: Int
+    let coverUrl: String?
+    let mediaIds: [Int]
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, location, count
+        case startDate = "start_date"
+        case endDate = "end_date"
+        case coverUrl = "cover_url"
+        case mediaIds = "media_ids"
+    }
+}
+
+struct TripsResponse: Codable {
+    let trips: [TripMemory]
+}
+
+struct YearHighlightItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let filename: String
+    let mediaType: String
+    let takenAt: String?
+    let thumbUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename
+        case mediaType = "media_type"
+        case takenAt = "taken_at"
+        case thumbUrl = "thumb_url"
+    }
+}
+
+struct YearPersonItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let cnt: Int
+}
+
+struct YearInReviewResponse: Codable {
+    let year: Int
+    let totalItems: Int
+    let photosCount: Int
+    let videosCount: Int
+    let places: [String]
+    let topPeople: [YearPersonItem]
+    let highlights: [YearHighlightItem]
+
+    enum CodingKeys: String, CodingKey {
+        case year, places, highlights
+        case totalItems = "total_items"
+        case photosCount = "photos_count"
+        case videosCount = "videos_count"
+        case topPeople = "top_people"
+    }
+}
+
+struct PhotoEditRequest: Codable {
+    var rotate: Int = 0
+    var flipH: Bool = false
+    var brightness: Double = 1.0
+    var contrast: Double = 1.0
+    var saturation: Double = 1.0
+    var grayscale: Bool = false
+    var crop: [String: Double]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case rotate, brightness, contrast, saturation, grayscale, crop
+        case flipH = "flip_h"
+    }
+}
+
+struct PhotoEditResponse: Codable {
+    let saved: Bool
+    let editedFileUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case saved
+        case editedFileUrl = "edited_file_url"
+    }
 }
 
 struct DuplicateItem: Codable, Identifiable, Hashable {
@@ -585,6 +784,39 @@ struct DuplicatesResponse: Codable {
     }
 }
 
+struct SimilarItem: Codable, Identifiable, Hashable {
+    let id: Int
+    let filename: String
+    let fileSize: Int64
+    let blurScore: Double
+    let thumbUrl: String?
+    let sourceLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, filename
+        case fileSize = "file_size"
+        case blurScore = "blur_score"
+        case thumbUrl = "thumb_url"
+        case sourceLabel = "source_label"
+    }
+}
+
+struct SimilarGroup: Codable, Identifiable, Hashable {
+    var id: String { groupId }
+    let groupId: String
+    let count: Int
+    let items: [SimilarItem]
+
+    enum CodingKeys: String, CodingKey {
+        case groupId = "group_id"
+        case count, items
+    }
+}
+
+struct SimilarResponse: Codable {
+    let groups: [SimilarGroup]
+}
+
 struct SourceFolder: Codable, Identifiable, Hashable {
     var id: String { sourceLabel }
     let sourceLabel: String
@@ -598,6 +830,18 @@ struct SourceFolder: Codable, Identifiable, Hashable {
 
 struct SourcesResponse: Codable {
     let sources: [SourceFolder]
+}
+
+struct ShareCreateResponse: Codable {
+    let token: String
+    let expiresAt: String
+    let isPhotoRequest: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case token
+        case expiresAt = "expires_at"
+        case isPhotoRequest = "is_photo_request"
+    }
 }
 
 // MARK: - People
@@ -644,6 +888,8 @@ struct MovieItem: Codable, Identifiable, Hashable {
     let mediaKind: String?
     let watchProgress: Double?
     let watchCompleted: Bool?
+    let introStart: Double?
+    let introEnd: Double?
     let hasSubtitles: Bool?
     let subtitleUrl: String?
     let streamUrl: String?
@@ -659,6 +905,8 @@ struct MovieItem: Codable, Identifiable, Hashable {
         case mediaKind = "media_kind"
         case watchProgress = "watch_progress"
         case watchCompleted = "watch_completed"
+        case introStart = "intro_start"
+        case introEnd = "intro_end"
         case hasSubtitles = "has_subtitles"
         case subtitleUrl = "subtitle_url"
         case streamUrl = "stream_url"
@@ -674,6 +922,8 @@ struct EpisodeItem: Codable, Identifiable, Hashable {
     let runtime: Int?
     let watchProgress: Double?
     let watchCompleted: Bool?
+    let introStart: Double?
+    let introEnd: Double?
     let hasSubtitles: Bool?
     let subtitleUrl: String?
     let streamUrl: String?
@@ -685,6 +935,8 @@ struct EpisodeItem: Codable, Identifiable, Hashable {
         case episodeTitle = "episode_title"
         case watchProgress = "watch_progress"
         case watchCompleted = "watch_completed"
+        case introStart = "intro_start"
+        case introEnd = "intro_end"
         case hasSubtitles = "has_subtitles"
         case subtitleUrl = "subtitle_url"
         case streamUrl = "stream_url"
@@ -760,9 +1012,59 @@ struct MoviesResponse: Codable {
     }
 }
 
+struct MovieAudioTrack: Codable, Identifiable, Hashable {
+    var id: Int { index }
+    let index: Int
+    let codec: String?
+    let language: String?
+    let title: String
+}
+
+struct MovieSubtitleTrack: Codable, Identifiable, Hashable {
+    var id: Int { index }
+    let index: Int
+    let codec: String?
+    let language: String?
+    let title: String
+}
+
+struct MovieTracksResponse: Codable {
+    let videoCodec: String?
+    let audioTracks: [MovieAudioTrack]
+    let subtitleTracks: [MovieSubtitleTrack]
+    let recommendedMode: String?
+    let hwEncoders: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case videoCodec = "video_codec"
+        case audioTracks = "audio_tracks"
+        case subtitleTracks = "subtitle_tracks"
+        case recommendedMode = "recommended_mode"
+        case hwEncoders = "hw_encoders"
+    }
+}
+
+struct SyncPlayRoom: Codable {
+    let code: String
+    let movieId: Int
+    let host: String
+    let playing: Bool
+    let position: Double
+    let livePosition: Double?
+    let participants: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case code, host, playing, position, participants
+        case movieId = "movie_id"
+        case livePosition = "live_position"
+    }
+}
+
 // MARK: - Private Vault
 struct VaultStatus: Codable {
     let hasPin: Bool
+    let hasDecoyPin: Bool?
+    let encryptFiles: Bool?
     let unlocked: Bool
     let privateCount: Int
     let pendingReviewCount: Int
@@ -770,6 +1072,8 @@ struct VaultStatus: Codable {
     enum CodingKeys: String, CodingKey {
         case unlocked
         case hasPin = "has_pin"
+        case hasDecoyPin = "has_decoy_pin"
+        case encryptFiles = "encrypt_files"
         case privateCount = "private_count"
         case pendingReviewCount = "pending_review_count"
     }
@@ -780,5 +1084,26 @@ struct VaultUnlockResponse: Codable {
 }
 
 struct VaultItemsResponse: Codable {
+    let items: [MediaItem]
+}
+
+// MARK: - Review & Clean Categories
+struct CleanupCounts: Codable {
+    let screenshots: Int
+    let lowRes: Int
+    let blurry: Int?
+    let damaged: Int
+    let badFaces: Int
+
+    enum CodingKeys: String, CodingKey {
+        case screenshots, blurry, damaged
+        case lowRes = "low_res"
+        case badFaces = "bad_faces"
+    }
+}
+
+struct CleanupCategoriesResponse: Codable {
+    let counts: CleanupCounts
+    let category: String
     let items: [MediaItem]
 }

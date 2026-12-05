@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var pcReachable = false
     @State private var showSpaceCleanup = false
     @State private var showStats = false
+    @State private var showBackupAlbums = false
 
     var body: some View {
         NavigationStack {
@@ -105,7 +106,7 @@ struct SettingsView: View {
                         Text("Device Name")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                        TextField("iPhone 17 Pro Max", text: $config.deviceName)
+                        TextField("My iPhone", text: $config.deviceName)
                             .font(.subheadline)
                     }
 
@@ -139,6 +140,27 @@ struct SettingsView: View {
                     Toggle("Auto-Sync when PC is Online", isOn: $config.autoSyncOnOpen)
                     Toggle("Sync on Wi-Fi Only", isOn: $config.wifiOnlySync)
                     Toggle("Keep Alive When Screen Locked", isOn: $config.keepAliveWhileSyncing)
+                    Toggle("Upload 4K Videos Only While Charging", isOn: $config.videosOnlyWhileCharging)
+                    Toggle("Pause Sync Below 20% Battery", isOn: $config.pauseSyncBelow20Battery)
+                    Toggle("Skip Screenshots During Backup", isOn: $config.skipScreenshotsOnBackup)
+
+                    Button {
+                        showBackupAlbums = true
+                    } label: {
+                        HStack {
+                            Text("Albums to Back Up")
+                                .foregroundStyle(Color.lvText)
+                            Spacer()
+                            Text(config.selectedBackupAlbumIds.isEmpty
+                                 ? "All Photos & Videos"
+                                 : "\(config.selectedBackupAlbumIds.count) Selected")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvIndigo)
+                            Image(systemName: "chevron.right")
+                                .font(.caption2)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                    }
                 }
 
                 if config.vaultPin != nil {
@@ -166,6 +188,9 @@ struct SettingsView: View {
             .sheet(isPresented: $showStats) {
                 StatsView(pcOnline: pcReachable)
             }
+            .sheet(isPresented: $showBackupAlbums) {
+                BackupAlbumsSheet()
+            }
             .task {
                 if config.isConfigured {
                     pcReachable = (try? await APIClient.shared.health()) != nil
@@ -188,6 +213,85 @@ struct SettingsView: View {
             testStatus = "Offline"
         }
         isTesting = false
+    }
+}
+
+// MARK: - Album-Selective Backup Picker Sheet
+private struct BackupAlbumsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var config = AppConfig.shared
+    @ObservedObject var syncManager = PhotoSyncManager.shared
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        config.selectedBackupAlbumIds.removeAll()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("All Photos & Videos (Full Library)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("Back up your entire Camera Roll")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                            Spacer()
+                            if config.selectedBackupAlbumIds.isEmpty {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.lvIndigo)
+                            }
+                        }
+                    }
+                }
+
+                Section("Or Select Specific Albums") {
+                    if syncManager.userAlbums.isEmpty {
+                        Text("No custom albums found in Apple Photos.")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                    } else {
+                        ForEach(syncManager.userAlbums) { album in
+                            let selected = config.selectedBackupAlbumIds.contains(album.id)
+                            Button {
+                                if selected {
+                                    config.selectedBackupAlbumIds.remove(album.id)
+                                } else {
+                                    config.selectedBackupAlbumIds.insert(album.id)
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(album.title)
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color.lvText)
+                                        Text("\(album.count) items")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color.lvMuted)
+                                    }
+                                    Spacer()
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(selected ? Color.lvIndigo : Color.lvMuted)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Albums to Back Up")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .task {
+                syncManager.loadUserAlbums()
+            }
+        }
     }
 }
 

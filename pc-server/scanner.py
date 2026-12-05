@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import httpx
+import numpy as np
 import psutil
 from guessit import guessit
 from PIL import Image, ImageOps
@@ -133,6 +134,27 @@ def compute_file_hash(file_path: Path) -> str:
     return f"fast_{h.hexdigest()}"
 
 
+def _compute_phash_and_blur(pil_rgb: Image.Image) -> Tuple[str, float]:
+    """Computes 64-bit dHash hex string and Laplacian variance blur score."""
+    try:
+        small = pil_rgb.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
+        arr = np.asarray(small, dtype=np.int16)
+        diff = arr[:, 1:] > arr[:, :-1]
+        bits = 0
+        for val in diff.flatten():
+            bits = (bits << 1) | int(bool(val))
+        phash_hex = f"{bits:016x}"
+
+        blur_img = pil_rgb.convert("L")
+        if max(blur_img.size) > 640:
+            blur_img.thumbnail((640, 640), Image.Resampling.BILINEAR)
+        gray = np.asarray(blur_img, dtype=np.uint8)
+        blur_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        return phash_hex, round(blur_var, 2)
+    except Exception:
+        return "", 100.0
+
+
 def _get_drive_root(path: Path) -> str:
     resolved = path.resolve()
     if resolved.drive:
@@ -201,6 +223,10 @@ def _extract_photo_metadata(file_path: Path, thumb_dest_dir: Path, unique_tag: s
         "latitude": None,
         "longitude": None,
         "thumb_path": None,
+        "phash": "",
+        "blur_score": 100.0,
+        "is_panorama": 0,
+        "is_360": 0,
     }
     try:
         with Image.open(file_path) as img:
@@ -227,9 +253,22 @@ def _extract_photo_metadata(file_path: Path, thumb_dest_dir: Path, unique_tag: s
                 meta["latitude"] = lat
                 meta["longitude"] = lon
 
+            xmp_raw = str(img.info.get("xmp") or img.info.get("XML:com.adobe.xmp") or "")
             transposed = ImageOps.exif_transpose(img)
-            meta["width"], meta["height"] = transposed.size
+            w, h = transposed.size
+            meta["width"], meta["height"] = w, h
+
+            if w > 0 and h > 0:
+                if "equirectangular" in xmp_raw.lower() or (w >= 2000 and abs((w / h) - 2.0) <= 0.05):
+                    meta["is_360"] = 1
+                if w >= h * 2.2 or h >= w * 2.2:
+                    meta["is_panorama"] = 1
+
             rgb = transposed.convert("RGB")
+            phash_hex, blur_val = _compute_phash_and_blur(rgb)
+            meta["phash"] = phash_hex
+            meta["blur_score"] = blur_val
+
             rgb.thumbnail((440, 440), Image.Resampling.LANCZOS)
             thumb_file = thumb_dest_dir / f"{unique_tag}.webp"
             rgb.save(thumb_file, format="WEBP", quality=82)
@@ -245,6 +284,49 @@ def _extract_photo_metadata(file_path: Path, thumb_dest_dir: Path, unique_tag: s
             meta["taken_at"] = datetime.now().isoformat()
 
     return meta
+
+
+def backfill_phash_and_blur(limit: int = 300) -> int:
+    """Computes pHash and blur_score for existing photos that don't have a pHash yet."""
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, current_path, thumb_path, width, height
+            FROM media_items
+            WHERE media_type = 'photo' AND is_private = 0 AND is_live_companion = 0
+              AND (phash IS NULL OR phash = '')
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    updated = 0
+    for r in rows:
+        src = Path(r["current_path"]) if r["current_path"] and Path(r["current_path"]).exists() else (
+            Path(r["thumb_path"]) if r["thumb_path"] and Path(r["thumb_path"]).exists() else None
+        )
+        if not src:
+            continue
+        try:
+            with Image.open(src) as img:
+                rgb = ImageOps.exif_transpose(img).convert("RGB")
+                phash_hex, blur_val = _compute_phash_and_blur(rgb)
+                w, h = r["width"] or 0, r["height"] or 0
+                is_pano = 1 if (w > 0 and h > 0 and (w >= h * 2.2 or h >= w * 2.2)) else 0
+                is_360 = 1 if (w >= 2000 and h > 0 and abs((w / h) - 2.0) <= 0.05) else 0
+            with db_session() as conn:
+                conn.execute(
+                    """
+                    UPDATE media_items
+                    SET phash = ?, blur_score = ?, is_panorama = MAX(is_panorama, ?), is_360 = MAX(is_360, ?)
+                    WHERE id = ?
+                    """,
+                    (phash_hex, blur_val, is_pano, is_360, r["id"]),
+                )
+            updated += 1
+        except Exception:
+            continue
+    return updated
 
 
 def _extract_video_metadata(file_path: Path, thumb_dest_dir: Optional[Path], unique_tag: str) -> Dict[str, Any]:
@@ -889,14 +971,16 @@ def index_single_media_file(
         cur = conn.execute(
             """
             INSERT INTO media_items (
-                file_hash, filename, original_path, current_path, drive_root,
+                file_hash, phash, filename, original_path, current_path, drive_root,
                 source_folder_id, source_label, media_type, file_size,
                 width, height, duration, taken_at, camera_model, latitude, longitude, thumb_path,
+                blur_score, is_panorama, is_360,
                 is_private, is_hidden_on_disk, vault_review_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 file_hash,
+                meta.get("phash", ""),
                 file_path.name,
                 resolved_str,
                 resolved_str,
@@ -913,6 +997,9 @@ def index_single_media_file(
                 meta.get("latitude"),
                 meta.get("longitude"),
                 meta.get("thumb_path"),
+                meta.get("blur_score", 100.0),
+                meta.get("is_panorama", 0),
+                meta.get("is_360", 0),
                 1 if is_private else 0,
                 "confirmed_private" if is_private else "none",
             ),
@@ -1390,7 +1477,7 @@ def find_duplicate_media() -> List[Dict[str, Any]]:
             """
             SELECT file_hash, COUNT(*) as cnt, MAX(file_size) as file_size
             FROM media_items
-            WHERE is_private = 0 AND file_hash IS NOT NULL AND file_hash != ''
+            WHERE is_private = 0 AND deleted_at IS NULL AND file_hash IS NOT NULL AND file_hash != ''
             GROUP BY file_hash
             HAVING cnt > 1
             ORDER BY file_size DESC
@@ -1402,7 +1489,7 @@ def find_duplicate_media() -> List[Dict[str, Any]]:
                 """
                 SELECT id, filename, current_path, source_label, file_size, thumb_path, taken_at
                 FROM media_items
-                WHERE file_hash = ? AND is_private = 0
+                WHERE file_hash = ? AND is_private = 0 AND deleted_at IS NULL
                 ORDER BY id ASC
                 """,
                 (dh["file_hash"],),

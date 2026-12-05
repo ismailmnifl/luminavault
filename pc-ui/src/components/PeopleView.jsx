@@ -15,6 +15,8 @@ import {
   ChevronRight,
   Trash2,
   CheckSquare,
+  UserCheck,
+  UserPlus,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -43,6 +45,10 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   // Merge mode: pick source -> target
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeSource, setMergeSource] = useState(null);
+
+  // Manual face tagging modal
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const [recentLibrary, setRecentLibrary] = useState([]);
 
   // Delete all for a person
   const [personToDelete, setPersonToDelete] = useState(null);
@@ -85,7 +91,6 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [lightboxIdx, personMedia.length]);
 
-  // Drag-to-Select (Marquee) Handlers
   const handleGridPointerDown = (e) => {
     if (!selectMode || e.button !== 0) return;
     if (e.target.closest("button, select, input, a")) return;
@@ -101,25 +106,19 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     const onPointerMove = (e) => {
       const ds = dragStateRef.current;
       if (!ds) return;
-
       const dx = e.clientX - ds.startX;
       const dy = e.clientY - ds.startY;
       if (!ds.active && Math.hypot(dx, dy) < 6) return;
       ds.active = true;
-
       const left = Math.min(ds.startX, e.clientX);
       const top = Math.min(ds.startY, e.clientY);
       const right = Math.max(ds.startX, e.clientX);
       const bottom = Math.max(ds.startY, e.clientY);
-
       setMarqueeBox({ left, top, width: right - left, height: bottom - top });
-
       const container = gridAreaRef.current;
       if (!container) return;
-
       const nextSet = new Set(ds.baseSelected);
-      const cards = container.querySelectorAll("[data-media-id]");
-      for (const card of cards) {
+      for (const card of container.querySelectorAll("[data-media-id]")) {
         const rect = card.getBoundingClientRect();
         if (rect.right >= left && rect.left <= right && rect.bottom >= top && rect.top <= bottom) {
           const id = Number(card.getAttribute("data-media-id"));
@@ -128,20 +127,16 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
       }
       setSelectedIds(nextSet);
     };
-
     const onPointerUp = () => {
       const ds = dragStateRef.current;
       if (!ds) return;
       if (ds.active) {
         justDraggedRef.current = true;
-        setTimeout(() => {
-          justDraggedRef.current = false;
-        }, 0);
+        setTimeout(() => { justDraggedRef.current = false; }, 0);
       }
       dragStateRef.current = null;
       setMarqueeBox(null);
     };
-
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerUp);
@@ -200,6 +195,27 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     }
   };
 
+  const handleSetCover = async (mediaId) => {
+    if (!selectedPerson) return;
+    try {
+      await api.setPersonCover(selectedPerson.id, mediaId);
+      onToast?.("Updated person cover avatar!", "success");
+      loadPeople();
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
+  const openManualTagPicker = async () => {
+    setTagPickerOpen(true);
+    try {
+      const res = await api.listMedia({ media_type: "photo", limit: 60 });
+      setRecentLibrary(res.items || []);
+    } catch {
+      // ignore
+    }
+  };
+
   const toggleSelectId = (id) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -210,11 +226,8 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   };
 
   const handleSelectAll = () => {
-    if (selectedIds.size === personMedia.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(personMedia.map((i) => i.id)));
-    }
+    if (selectedIds.size === personMedia.length) setSelectedIds(new Set());
+    else setSelectedIds(new Set(personMedia.map((i) => i.id)));
   };
 
   const handleDeleteSelected = async (deleteFromDisk) => {
@@ -264,52 +277,24 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   const deletePersonModal =
     personToDelete &&
     createPortal(
-      <div
-        onClick={() => setPersonToDelete(null)}
-        className="fixed inset-0 z-[100] bg-slate-900/45 dark:bg-black/75 backdrop-blur-xl flex items-center justify-center p-4"
-      >
+      <div onClick={() => setPersonToDelete(null)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xl flex items-center justify-center p-4">
         <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
-          <div className="flex items-center gap-3 text-rose-500">
-            <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
-              <Trash2 className="w-5 h-5" />
-            </div>
+          <div className="flex items-center gap-3 text-[#EF4444]">
+            <div className="w-10 h-10 rounded-xl bg-[#EF4444]/15 flex items-center justify-center"><Trash2 className="w-5 h-5" /></div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                Delete All Photos of "{personToDelete.name}"?
-              </h3>
-              <p className="text-xs text-slate-500">
-                Affects {personToDelete.photo_count} photo(s) associated with this face.
-              </p>
+              <h3 className="text-sm font-bold">Delete All Photos of "{personToDelete.name}"?</h3>
+              <p className="text-xs text-[#94A3B8]">Affects {personToDelete.photo_count} photo(s) associated with this face.</p>
             </div>
           </div>
-
           <div className="space-y-2.5 pt-2">
-            <button
-              onClick={() => handleDeleteAllForPerson(false)}
-              className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
-            >
+            <button onClick={() => handleDeleteAllForPerson(false)} className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-[#374151] text-xs font-semibold text-left">
               Remove from LuminaVault App Only
-              <span className="block text-[11px] font-normal text-slate-500">
-                Keeps the original files safely on your Windows hard drive.
-              </span>
             </button>
-            <button
-              onClick={() => handleDeleteAllForPerson(true)}
-              className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
-            >
+            <button onClick={() => handleDeleteAllForPerson(true)} className="w-full py-2.5 px-4 rounded-xl bg-[#EF4444] text-white text-xs font-semibold text-left">
               Delete Permanently from App &amp; PC Disk
-              <span className="block text-[11px] font-normal text-rose-100">
-                Deletes the actual image/video files from your drive permanently.
-              </span>
             </button>
           </div>
-
-          <button
-            onClick={() => setPersonToDelete(null)}
-            className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-          >
-            Cancel
-          </button>
+          <button onClick={() => setPersonToDelete(null)} className="w-full py-2 text-xs text-[#94A3B8]">Cancel</button>
         </div>
       </div>,
       document.body
@@ -327,16 +312,12 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                 setSelectMode(false);
                 setSelectedIds(new Set());
               }}
-              className="p-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-indigo-500/20"
+              className="p-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] hover:bg-[#3B82F6]/20"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
             {selectedPerson.avatar_url && (
-              <img
-                src={selectedPerson.avatar_url}
-                alt={selectedPerson.name}
-                className="w-12 h-12 rounded-full object-cover border-2 border-indigo-500"
-              />
+              <img src={selectedPerson.avatar_url} alt={selectedPerson.name} className="w-12 h-12 rounded-full object-cover border-2 border-[#3B82F6]" />
             )}
             <div>
               {editingId === selectedPerson.id ? (
@@ -347,14 +328,9 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                     onKeyDown={(e) => e.key === "Enter" && handleRename(selectedPerson.id)}
                     autoFocus
                     placeholder="Enter name..."
-                    className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-indigo-500 text-sm outline-none"
+                    className="px-3 py-1 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-[#3B82F6] text-sm outline-none"
                   />
-                  <button
-                    onClick={() => handleRename(selectedPerson.id)}
-                    className="p-1.5 rounded-lg bg-emerald-600 text-white"
-                  >
-                    <Check className="w-3.5 h-3.5" />
-                  </button>
+                  <button onClick={() => handleRename(selectedPerson.id)} className="p-1.5 rounded-lg bg-[#10B981] text-white"><Check className="w-3.5 h-3.5" /></button>
                 </div>
               ) : (
                 <div className="flex items-center gap-2">
@@ -364,17 +340,23 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                       setEditingId(selectedPerson.id);
                       setEditName(selectedPerson.is_named ? selectedPerson.name : "");
                     }}
-                    className="p-1 text-slate-400 hover:text-indigo-500"
+                    className="p-1 text-[#94A3B8] hover:text-[#3B82F6]"
                   >
                     <Pencil className="w-3.5 h-3.5" />
                   </button>
                 </div>
               )}
-              <p className="text-xs text-slate-500">{personMedia.length} photos with this person</p>
+              <p className="text-xs text-[#94A3B8]">{personMedia.length} photos with this person</p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={openManualTagPicker}
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+            >
+              <UserPlus className="w-3.5 h-3.5 text-[#3B82F6]" /> Tag Photo
+            </button>
             {personMedia.length > 0 && (
               <button
                 onClick={() => {
@@ -382,47 +364,34 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                   setSelectedIds(new Set());
                 }}
                 className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border transition-colors ${
-                  selectMode
-                    ? "border-indigo-500 bg-indigo-600 text-white"
-                    : "border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+                  selectMode ? "border-[#3B82F6] bg-[#3B82F6] text-white" : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
                 }`}
               >
                 <CheckSquare className="w-3.5 h-3.5" />
                 {selectMode ? "Done" : "Select"}
               </button>
             )}
-
             <button
               onClick={() => setPersonToDelete(selectedPerson)}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-600/15 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/30 transition-colors"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#EF4444]/15 hover:bg-[#EF4444] text-[#EF4444] hover:text-white border border-[#EF4444]/30 transition-colors"
             >
               <Trash2 className="w-3.5 h-3.5" /> Delete All Photos
             </button>
           </div>
         </div>
 
-        {/* Multi-select Action Bar */}
         {selectMode && (
-          <div className="glass-card p-3 flex flex-wrap items-center justify-between gap-3 border-indigo-500/40 bg-indigo-500/5">
+          <div className="glass-card p-3 flex flex-wrap items-center justify-between gap-3 border-[#3B82F6]/40 bg-[#3B82F6]/5">
             <div className="flex items-center gap-3">
-              <span className="text-xs font-semibold text-indigo-400">
-                {selectedIds.size} selected
-              </span>
-              <button
-                onClick={handleSelectAll}
-                className="text-xs font-medium px-3 py-1 rounded-lg bg-slate-200/70 dark:bg-slate-800 hover:bg-indigo-500/15"
-              >
+              <span className="text-xs font-semibold text-[#3B82F6]">{selectedIds.size} selected</span>
+              <button onClick={handleSelectAll} className="text-xs font-medium px-3 py-1 rounded-lg bg-slate-200 dark:bg-[#334155]">
                 {selectedIds.size === personMedia.length ? "Deselect All" : "Select All"}
               </button>
-              <span className="hidden sm:inline text-[11px] text-slate-500">
-                Tip: Click &amp; drag across photos to select multiple
-              </span>
             </div>
-
             <button
               disabled={selectedIds.size === 0}
               onClick={() => setDeleteSelectedModalOpen(true)}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-[#EF4444] text-white disabled:opacity-40"
             >
               <Trash2 className="w-3.5 h-3.5" /> Delete Selected ({selectedIds.size})
             </button>
@@ -432,9 +401,7 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         <div
           ref={gridAreaRef}
           onPointerDown={handleGridPointerDown}
-          className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 ${
-            selectMode ? "select-none" : ""
-          }`}
+          className={`grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 ${selectMode ? "select-none" : ""}`}
         >
           {personMedia.map((item, idx) => {
             const isChecked = selectedIds.has(item.id);
@@ -447,103 +414,75 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                   if (selectMode) toggleSelectId(item.id);
                   else setLightboxIdx(idx);
                 }}
-                className={`relative aspect-square rounded-2xl overflow-hidden bg-slate-900 border cursor-pointer transition-all ${
-                  isChecked
-                    ? "border-indigo-500 ring-2 ring-indigo-500 scale-[0.98]"
-                    : "border-slate-800 hover:border-indigo-500"
+                className={`group relative aspect-square rounded-2xl overflow-hidden bg-[#1E293B] border cursor-pointer transition-all ${
+                  isChecked ? "border-[#3B82F6] ring-2 ring-[#3B82F6] scale-[0.98]" : "border-transparent hover:border-[#3B82F6]"
                 }`}
               >
                 {item.thumb_url && (
-                  <img
-                    src={item.thumb_url}
-                    alt={item.filename}
-                    draggable={false}
-                    className="w-full h-full object-cover pointer-events-none"
-                  />
+                  <img src={item.thumb_url} alt={item.filename} draggable={false} className="w-full h-full object-cover pointer-events-none" />
                 )}
                 {selectMode && (
                   <div className="absolute top-2.5 right-2.5 z-10">
                     {isChecked ? (
-                      <div className="w-5 h-5 rounded-full bg-indigo-500 text-white flex items-center justify-center shadow-lg">
-                        <Check className="w-3.5 h-3.5" />
-                      </div>
+                      <div className="w-5 h-5 rounded-full bg-[#3B82F6] text-white flex items-center justify-center"><Check className="w-3.5 h-3.5" /></div>
                     ) : (
                       <div className="w-5 h-5 rounded-full bg-black/45 border border-white/70" />
                     )}
                   </div>
                 )}
                 {!selectMode && item.media_type === "video" && (
-                  <div className="absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white">
-                    <Play className="w-3 h-3 fill-current" />
-                  </div>
+                  <div className="absolute top-2 right-2 p-1 rounded-full bg-black/70 text-white"><Play className="w-3 h-3 fill-current" /></div>
                 )}
               </div>
             );
           })}
         </div>
 
-        {/* Marquee Drag-Select Overlay Box */}
-        {marqueeBox &&
+        {tagPickerOpen &&
           createPortal(
-            <div
-              style={{
-                left: marqueeBox.left,
-                top: marqueeBox.top,
-                width: marqueeBox.width,
-                height: marqueeBox.height,
-              }}
-              className="fixed z-[90] pointer-events-none border-2 border-indigo-400 bg-indigo-500/20 rounded-md"
-            />,
+            <div onClick={() => setTagPickerOpen(false)} className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+              <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-3xl max-h-[80vh] flex flex-col p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold">Tag "{selectedPerson.name}" in a Photo</h3>
+                  <button onClick={() => setTagPickerOpen(false)}><X className="w-5 h-5" /></button>
+                </div>
+                <div className="flex-1 overflow-y-auto grid grid-cols-3 sm:grid-cols-5 gap-2">
+                  {recentLibrary.map((m) => (
+                    <button
+                      key={m.id}
+                      onClick={async () => {
+                        await api.tagFace(selectedPerson.id, m.id);
+                        setTagPickerOpen(false);
+                        onToast?.(`Tagged ${selectedPerson.name} in ${m.filename}`, "success");
+                        openPersonFolder(selectedPerson);
+                      }}
+                      className="aspect-square rounded-xl overflow-hidden border border-[#374151] hover:border-[#3B82F6]"
+                    >
+                      {m.thumb_url && <img src={m.thumb_url} alt={m.filename} className="w-full h-full object-cover" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>,
             document.body
           )}
 
-        {/* Delete Selected Confirmation Modal */}
+        {marqueeBox &&
+          createPortal(
+            <div style={{ left: marqueeBox.left, top: marqueeBox.top, width: marqueeBox.width, height: marqueeBox.height }} className="fixed z-[90] pointer-events-none border-2 border-[#3B82F6] bg-[#3B82F6]/20 rounded-md" />,
+            document.body
+          )}
+
         {deleteSelectedModalOpen &&
           createPortal(
-            <div
-              onClick={() => setDeleteSelectedModalOpen(false)}
-              className="fixed inset-0 z-[100] bg-slate-900/45 dark:bg-black/70 backdrop-blur-xl flex items-center justify-center p-4"
-            >
+            <div onClick={() => setDeleteSelectedModalOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xl flex items-center justify-center p-4">
               <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
-                <div className="flex items-center gap-3 text-rose-500">
-                  <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
-                    <Trash2 className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Delete {selectedIds.size} Selected Item(s)?
-                    </h3>
-                    <p className="text-xs text-slate-500">Choose how you want to delete them.</p>
-                  </div>
+                <h3 className="text-sm font-bold text-[#EF4444]">Delete {selectedIds.size} Selected Item(s)?</h3>
+                <div className="space-y-2.5">
+                  <button onClick={() => handleDeleteSelected(false)} className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-[#374151] text-xs font-semibold text-left">Remove from LuminaVault App Only</button>
+                  <button onClick={() => handleDeleteSelected(true)} className="w-full py-2.5 px-4 rounded-xl bg-[#EF4444] text-white text-xs font-semibold text-left">Delete Permanently from App &amp; PC Disk</button>
                 </div>
-
-                <div className="space-y-2.5 pt-2">
-                  <button
-                    onClick={() => handleDeleteSelected(false)}
-                    className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
-                  >
-                    Remove from LuminaVault App Only
-                    <span className="block text-[11px] font-normal text-slate-500">
-                      Keeps the original files safely on your Windows hard drive.
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => handleDeleteSelected(true)}
-                    className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
-                  >
-                    Delete Permanently from App &amp; PC Disk
-                    <span className="block text-[11px] font-normal text-rose-100">
-                      Deletes the actual image/video files from your drive permanently.
-                    </span>
-                  </button>
-                </div>
-
-                <button
-                  onClick={() => setDeleteSelectedModalOpen(false)}
-                  className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-                >
-                  Cancel
-                </button>
+                <button onClick={() => setDeleteSelectedModalOpen(false)} className="w-full py-2 text-xs text-[#94A3B8]">Cancel</button>
               </div>
             </div>,
             document.body
@@ -552,53 +491,28 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         {deletePersonModal}
 
         {lightboxItem && (
-          <div
-            onClick={() => setLightboxIdx(null)}
-            className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-4"
-          >
+          <div onClick={() => setLightboxIdx(null)} className="fixed inset-0 z-50 bg-black/95 flex items-center justify-center p-4">
+            <button onClick={() => setLightboxIdx(null)} className="absolute top-5 right-5 z-10 p-2.5 rounded-xl bg-white/10 text-white"><X className="w-5 h-5" /></button>
             <button
-              onClick={() => setLightboxIdx(null)}
-              className="absolute top-5 right-5 z-10 p-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSetCover(lightboxItem.id);
+              }}
+              className="absolute top-5 left-5 z-10 flex items-center gap-1.5 px-3.5 py-2 rounded-xl lv-btn-primary text-xs font-semibold"
             >
-              <X className="w-5 h-5" />
+              <UserCheck className="w-4 h-4" /> Set as Cover
             </button>
             {lightboxIdx > 0 && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLightboxIdx((i) => i - 1);
-                }}
-                className="absolute left-4 z-10 p-3 rounded-full bg-white/10 hover:bg-white/20 text-white"
-              >
-                <ChevronLeft className="w-5 h-5" />
-              </button>
+              <button onClick={(e) => { e.stopPropagation(); setLightboxIdx((i) => i - 1); }} className="absolute left-4 z-10 p-3 rounded-full bg-white/10 text-white"><ChevronLeft className="w-5 h-5" /></button>
             )}
             {lightboxIdx < personMedia.length - 1 && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setLightboxIdx((i) => i + 1);
-                }}
-                className="absolute right-4 z-10 p-3 rounded-full bg-white/10 hover:bg-white/20 text-white"
-              >
-                <ChevronRight className="w-5 h-5" />
-              </button>
+              <button onClick={(e) => { e.stopPropagation(); setLightboxIdx((i) => i + 1); }} className="absolute right-4 z-10 p-3 rounded-full bg-white/10 text-white"><ChevronRight className="w-5 h-5" /></button>
             )}
             <div onClick={(e) => e.stopPropagation()} className="flex items-center justify-center">
               {lightboxItem.media_type === "video" ? (
-                <video
-                  key={lightboxItem.id}
-                  src={lightboxItem.file_url}
-                  controls
-                  autoPlay
-                  className="max-h-[88vh] max-w-full rounded-xl"
-                />
+                <video key={lightboxItem.id} src={lightboxItem.file_url} controls autoPlay className="max-h-[88vh] max-w-full rounded-xl" />
               ) : (
-                <img
-                  src={`${lightboxItem.file_url}?web=1`}
-                  alt={lightboxItem.filename}
-                  className="max-h-[88vh] max-w-full object-contain rounded-xl"
-                />
+                <img src={`${lightboxItem.file_url}?web=1`} alt={lightboxItem.filename} className="max-h-[88vh] max-w-full object-contain rounded-xl" />
               )}
             </div>
           </div>
@@ -609,12 +523,11 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
 
   return (
     <div className="space-y-7">
-      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold">People &amp; Face Folders</h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Click any face folder to view, select &amp; delete photos, or use the trash icon to delete all photos for a face.
+          <p className="text-xs text-[#94A3B8]">
+            Click any face folder to view, set cover photo, tag missing faces, or merge clusters.
           </p>
         </div>
 
@@ -625,9 +538,7 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
               setMergeSource(null);
             }}
             className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border ${
-              mergeMode
-                ? "border-indigo-500 bg-indigo-600 text-white"
-                : "border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+              mergeMode ? "border-[#3B82F6] bg-[#3B82F6] text-white" : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
             }`}
           >
             <Merge className="w-3.5 h-3.5" />
@@ -640,33 +551,29 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
               onToast?.(`Updated ${res.groups_created} people groups`, "success");
               loadPeople();
             }}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
           >
             <RefreshCw className="w-3.5 h-3.5" /> Re-cluster
           </button>
         </div>
       </div>
 
-      {/* People Folder Cards */}
       {loading ? (
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="aspect-square rounded-3xl bg-slate-200 dark:bg-slate-800/60 animate-pulse" />
+            <div key={i} className="aspect-square rounded-3xl bg-slate-200 dark:bg-[#1E293B] animate-pulse" />
           ))}
         </div>
       ) : people.length === 0 ? (
         <div className="glass-card p-10 text-center space-y-3">
-          <Users className="w-10 h-10 text-indigo-500 mx-auto" />
+          <Users className="w-10 h-10 text-[#3B82F6] mx-auto" />
           <h3 className="text-sm font-semibold">No face folders recognized yet</h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Click <strong>Run AI</strong> in the top bar (or in <strong>Drives &amp; Sync</strong>) to detect faces and group everyone automatically.
-          </p>
           <button
             onClick={async () => {
               await api.runAi(100, true);
               onToast?.("AI Face Recognition & Semantic Indexing started!", "success");
             }}
-            className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold"
+            className="px-4 py-2 rounded-xl lv-btn-primary text-xs font-semibold"
           >
             Start AI Face Recognition
           </button>
@@ -680,59 +587,42 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                 key={person.id}
                 onClick={() => openPersonFolder(person)}
                 className={`group glass-card p-3 cursor-pointer hover:-translate-y-0.5 transition-all ${
-                  isMergeFirst ? "border-indigo-500 ring-4 ring-indigo-500/30" : "hover:border-indigo-500/60"
+                  isMergeFirst ? "border-[#3B82F6] ring-4 ring-[#3B82F6]/30" : "hover:border-[#3B82F6]/60"
                 }`}
               >
-                <div className="relative aspect-square rounded-2xl overflow-hidden bg-slate-800 mb-3">
+                <div className="relative aspect-square rounded-2xl overflow-hidden bg-[#0F172A] mb-3">
                   {person.avatar_url ? (
-                    <img
-                      src={person.avatar_url}
-                      alt={person.name}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                    />
+                    <img src={person.avatar_url} alt={person.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center text-slate-500">
-                      <ImageIcon className="w-8 h-8" />
-                    </div>
+                    <div className="w-full h-full flex items-center justify-center text-[#94A3B8]"><ImageIcon className="w-8 h-8" /></div>
                   )}
-
                   {!mergeMode && (
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
                         setPersonToDelete(person);
                       }}
-                      title={`Delete all photos of ${person.name}`}
-                      className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/70 hover:bg-rose-600 text-white opacity-0 group-hover:opacity-100 transition-opacity"
+                      className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/70 hover:bg-[#EF4444] text-white opacity-0 group-hover:opacity-100"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   )}
-
                   <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/75 text-white text-[10px] font-semibold">
                     {person.photo_count}
                   </span>
                 </div>
 
                 {editingId === person.id ? (
-                  <div
-                    className="flex items-center gap-1"
-                    onClick={(e) => e.stopPropagation()}
-                  >
+                  <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
                     <input
                       value={editName}
                       onChange={(e) => setEditName(e.target.value)}
                       onKeyDown={(e) => e.key === "Enter" && handleRename(person.id)}
                       placeholder="Name..."
                       autoFocus
-                      className="w-full px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-indigo-500 text-xs outline-none"
+                      className="w-full px-2 py-1 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-[#3B82F6] text-xs outline-none"
                     />
-                    <button
-                      onClick={() => handleRename(person.id)}
-                      className="p-1 text-emerald-500"
-                    >
-                      <Check className="w-4 h-4" />
-                    </button>
+                    <button onClick={() => handleRename(person.id)} className="p-1 text-[#10B981]"><Check className="w-4 h-4" /></button>
                   </div>
                 ) : (
                   <div className="flex items-center justify-between gap-1">
@@ -743,8 +633,7 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                         setEditingId(person.id);
                         setEditName(person.is_named ? person.name : "");
                       }}
-                      className="p-1 text-slate-400 hover:text-indigo-500"
-                      title="Name this person"
+                      className="p-1 text-[#94A3B8] hover:text-[#3B82F6]"
                     >
                       <Pencil className="w-3 h-3" />
                     </button>
@@ -756,11 +645,10 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         </div>
       )}
 
-      {/* Smart Discovery (Animals, Objects, Scenes) */}
       <div className="glass-card p-5 space-y-3">
         <div className="flex items-center gap-2">
-          <Sparkles className="w-4 h-4 text-indigo-500" />
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+          <Sparkles className="w-4 h-4 text-[#8B5CF6]" />
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
             Smart Folders — Animals, Objects &amp; Scenes (AI Search)
           </h3>
         </div>
@@ -769,7 +657,7 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
             <button
               key={cat.label}
               onClick={() => onSearchSmart?.(cat.query)}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-500 hover:text-indigo-400 transition-colors"
+              className="px-3.5 py-2 rounded-xl text-xs font-medium bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] hover:text-[#3B82F6] transition-colors"
             >
               {cat.label}
             </button>

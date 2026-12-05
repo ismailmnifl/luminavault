@@ -1,4 +1,6 @@
+
 import SwiftUI
+import PhotosUI
 import AVKit
 import AVFoundation
 import Photos
@@ -15,13 +17,20 @@ private struct DateMediaSection: Identifiable {
 struct LibraryView: View {
     let pcOnline: Bool
     @Binding var externalSearchQuery: String
+    @Binding var externalLibraryView: String
 
     @ObservedObject var config = AppConfig.shared
+    @State private var libraryView = "library" // "library" | "favorites" | "recent" | "albums" | "memories" | "trips" | "archive" | "trash"
     @State private var items: [MediaItem] = []
     @State private var total = 0
     @State private var sources: [SourceFolder] = []
     @State private var memories: [MediaItem] = []
     @State private var memoriesDateLabel = ""
+    @State private var albums: [VirtualAlbum] = []
+    @State private var activeAlbum: VirtualAlbum? = nil
+    @State private var trips: [TripMemory] = []
+    @State private var activeTripTitle: String? = nil
+    @State private var activeTripIds: [Int]? = nil
 
     @State private var selectedSource = "All"
     @State private var mediaType = "all"
@@ -38,15 +47,28 @@ struct LibraryView: View {
     @State private var selectedIds: Set<Int> = []
     @State private var showDeleteConfirm = false
 
+    @State private var pickedItems: [PhotosPickerItem] = []
+    @State private var showPhotosPicker = false
+    @State private var isUploadingPicked = false
+    @State private var toastMessage: String? = nil
+
     @State private var lightboxItem: MediaItem? = nil
     @State private var memoriesLightboxItem: MediaItem? = nil
     @State private var showPlacesMap = false
     @State private var showDuplicatesCleaner = false
+    @State private var showReviewClean = false
+    @State private var showCreateAlbum = false
+    @State private var showAddToAlbum = false
+    @State private var showShareSheet = false
+    @State private var showYearInReview = false
+    @State private var startSlideshowOnOpen = false
+
     @State private var scrubbingSectionTitle: String? = nil
     @FocusState private var searchFocused: Bool
 
     private var useTimelineGrouping: Bool {
-        config.showTimelineGrouping
+        (libraryView == "library" || libraryView == "favorites")
+            && config.showTimelineGrouping
             && (config.librarySort == .newest || config.librarySort == .oldest)
             && !(semanticMode && !searchText.trimmingCharacters(in: .whitespaces).isEmpty)
     }
@@ -64,7 +86,20 @@ struct LibraryView: View {
                     offlineBanner
                 } else {
                     controlsHeader
-                    mediaGrid
+                    mainContentBody
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let msg = toastMessage {
+                    Text(msg)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial)
+                        .background(Color.lvPrimary.opacity(0.85))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 14)
                 }
             }
             .background(Color.lvBg.ignoresSafeArea())
@@ -72,13 +107,16 @@ struct LibraryView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") {
-                        searchFocused = false
-                    }
-                    .fontWeight(.semibold)
+                    Button("Done") { searchFocused = false }
+                        .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("Delete \(selectedIds.count) item(s)?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            .photosPicker(isPresented: $showPhotosPicker, selection: $pickedItems, maxSelectionCount: 25, matching: .any(of: [.images, .videos]))
+            .onChange(of: pickedItems) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                Task { await uploadPickedPhotos(newItems) }
+            }
+            .confirmationDialog("Permanently Delete \(selectedIds.count) item(s)?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
                 Button("Delete Permanently from PC Disk", role: .destructive) {
                     Task { await deleteSelected(fromDisk: true) }
                 }
@@ -91,6 +129,7 @@ struct LibraryView: View {
                 MediaLightboxView(
                     items: items,
                     initialItem: item,
+                    startSlideshow: startSlideshowOnOpen,
                     onDeleted: { deletedId in
                         items.removeAll { $0.id == deletedId }
                         total = max(0, total - 1)
@@ -107,41 +146,96 @@ struct LibraryView: View {
                     }
                 )
             }
-            .sheet(isPresented: $showPlacesMap) {
-                PlacesMapSheet()
-            }
+            .sheet(isPresented: $showPlacesMap) { PlacesMapSheet() }
             .sheet(isPresented: $showDuplicatesCleaner) {
-                DuplicatesCleanerSheet {
-                    Task { await loadPage(reset: true) }
+                DuplicatesCleanerSheet { Task { await loadPage(reset: true) } }
+            }
+            .sheet(isPresented: $showReviewClean) {
+                ReviewCleanSheet { Task { await loadPage(reset: true) } }
+            }
+            .sheet(isPresented: $showCreateAlbum) {
+                CreateAlbumSheet {
+                    Task { await loadAlbums() }
                 }
+            }
+            .sheet(isPresented: $showAddToAlbum) {
+                AddToAlbumSheet(albums: albums, mediaIds: Array(selectedIds)) { albumName in
+                    showToast("Added to \(albumName)")
+                    selectMode = false
+                    selectedIds.removeAll()
+                    Task { await loadAlbums() }
+                }
+            }
+            .sheet(isPresented: $showShareSheet) {
+                ShareCreateSheet(
+                    albumId: activeAlbum?.id,
+                    mediaIds: selectedIds.isEmpty ? Array(items.prefix(24).map { $0.id }) : Array(selectedIds)
+                )
+            }
+            .sheet(isPresented: $showYearInReview) {
+                YearInReviewSheet()
             }
             .task {
-                if !externalSearchQuery.isEmpty {
-                    searchText = externalSearchQuery
-                    searchOpen = true
-                    semanticMode = true
-                    externalSearchQuery = ""
-                }
+                await applyExternalRouting()
                 await loadSources()
                 await loadMemories()
+                await loadAlbums()
                 await loadPage(reset: true)
             }
             .onChange(of: externalSearchQuery) { _, newVal in
                 guard !newVal.isEmpty else { return }
+                libraryView = "library"
+                activeAlbum = nil
                 searchText = newVal
                 searchOpen = true
                 semanticMode = true
                 externalSearchQuery = ""
                 Task { await loadPage(reset: true) }
             }
+            .onChange(of: externalLibraryView) { _, newVal in
+                guard !newVal.isEmpty else { return }
+                Task {
+                    await applyExternalRouting()
+                    await loadPage(reset: true)
+                }
+            }
         }
     }
 
+    private func applyExternalRouting() async {
+        if !externalSearchQuery.isEmpty {
+            searchText = externalSearchQuery
+            searchOpen = true
+            semanticMode = true
+            externalSearchQuery = ""
+        }
+        if !externalLibraryView.isEmpty {
+            let target = externalLibraryView
+            externalLibraryView = ""
+            if target.hasPrefix("album:"), let aid = Int(target.dropFirst(6)) {
+                await loadAlbums()
+                if let match = albums.first(where: { $0.id == aid }) {
+                    libraryView = "albums"
+                    activeAlbum = match
+                }
+            } else {
+                libraryView = target
+                activeAlbum = nil
+                activeTripIds = nil
+                activeTripTitle = nil
+                if target == "trips" {
+                    await loadTrips()
+                }
+            }
+        }
+    }
+
+    // MARK: - Top Header Bar
     private var topHeaderBar: some View {
-        HStack(spacing: 14) {
-            Text("PC Library")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(Color.lvIndigo)
+        HStack(spacing: 12) {
+            Text("Photos")
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(Color.lvText)
 
             Spacer()
 
@@ -161,9 +255,22 @@ struct LibraryView: View {
                     }
                 } label: {
                     Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
-                        .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(searchOpen ? Color.lvPrimary : Color.lvText)
                         .padding(6)
+                }
+
+                Button {
+                    showPhotosPicker = true
+                } label: {
+                    if isUploadingPicked {
+                        ProgressView().scaleEffect(0.75).padding(6)
+                    } else {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(Color.lvPrimary)
+                            .padding(6)
+                    }
                 }
 
                 Button {
@@ -174,7 +281,7 @@ struct LibraryView: View {
                 } label: {
                     Text(selectMode ? "Done" : "Select")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(selectMode ? Color.lvIndigo : Color.lvText)
+                        .foregroundStyle(selectMode ? Color.lvPrimary : Color.lvText)
                 }
 
                 Menu {
@@ -186,29 +293,69 @@ struct LibraryView: View {
                         Label("Grid Size (\(gridColumns)×)", systemImage: "square.grid.3x3")
                     }
 
-                    Button {
-                        showPlacesMap = true
-                    } label: {
+                    Button { showPlacesMap = true } label: {
                         Label("Places Map", systemImage: "map")
                     }
 
-                    Button {
-                        showDuplicatesCleaner = true
-                    } label: {
+                    Button { showReviewClean = true } label: {
+                        Label("Review & Clean", systemImage: "sparkles")
+                    }
+
+                    Button { showDuplicatesCleaner = true } label: {
                         Label("Duplicates Cleaner", systemImage: "square.on.square.dashed")
                     }
+
+                    Button {
+                        libraryView = "trips"
+                        activeAlbum = nil
+                        activeTripIds = nil
+                        activeTripTitle = nil
+                        Task { await loadTrips() }
+                    } label: {
+                        Label("Trip Memories", systemImage: "safari")
+                    }
+
+                    Button { showYearInReview = true } label: {
+                        Label("Year in Review", systemImage: "star.circle")
+                    }
+
+                    if !items.isEmpty {
+                        Button {
+                            startSlideshowOnOpen = true
+                            lightboxItem = items.first
+                        } label: {
+                            Label("Slideshow", systemImage: "play.tv")
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        libraryView = "archive"
+                        activeAlbum = nil
+                        Task { await loadPage(reset: true) }
+                    } label: {
+                        Label("Archive", systemImage: "archivebox")
+                    }
+
+                    Button {
+                        libraryView = "trash"
+                        activeAlbum = nil
+                        Task { await loadPage(reset: true) }
+                    } label: {
+                        Label("30-Day Trash", systemImage: "trash")
+                    }
                 } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 18, weight: .semibold))
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 18, weight: .medium))
                         .foregroundStyle(Color.lvText)
-                        .rotationEffect(.degrees(90))
                         .padding(6)
                 }
             }
         }
         .padding(.horizontal, 18)
         .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
     }
 
     private var offlineBanner: some View {
@@ -229,13 +376,14 @@ struct LibraryView: View {
         }
     }
 
+    // MARK: - Controls Header (Search, Sub-Tabs, Folder Filter, Action Bar)
     private var controlsHeader: some View {
         VStack(spacing: 10) {
             if searchOpen {
                 HStack(spacing: 8) {
                     HStack(spacing: 8) {
                         Image(systemName: semanticMode ? "sparkles" : "magnifyingglass")
-                            .foregroundStyle(semanticMode ? Color.lvIndigo : Color.lvMuted)
+                            .foregroundStyle(semanticMode ? Color.lvPrimary : Color.lvMuted)
                         TextField(semanticMode ? "AI Search: \"beach\", \"dog\", \"receipt\"..." : "Search filename...", text: $searchText)
                             .font(.subheadline)
                             .foregroundStyle(Color.lvText)
@@ -273,7 +421,7 @@ struct LibraryView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 9)
-                            .background(semanticMode ? Color.lvIndigo : Color.lvSurface)
+                            .background(semanticMode ? Color.lvPrimary : Color.lvSurface)
                             .foregroundStyle(semanticMode ? .white : Color.lvText)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
@@ -282,173 +430,544 @@ struct LibraryView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Sleek Outlined Quick-Action Buttons (inspired by Favourites / Trash pills)
-            HStack(spacing: 10) {
-                Button {
-                    searchFocused = false
-                    showPlacesMap = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "mappin.and.ellipse")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvIndigo)
-                        Text("Places")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvText)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.lvCard.opacity(0.65))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    searchFocused = false
-                    showDuplicatesCleaner = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.on.square.dashed")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvAmber)
-                        Text("Duplicates")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.lvText)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.lvCard.opacity(0.65))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 16)
-
-            // Compact Filter Pills + Folder + Sort Row
+            // Desktop-parity Sub-Tabs: All Photos | Favorites | Recent | Albums | Memories
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
+                    ForEach([
+                        ("library", "All Photos", "photo.on.rectangle"),
+                        ("favorites", "Favorites", "heart.fill"),
+                        ("recent", "Recent", "clock"),
+                        ("albums", "Albums", "folder.fill"),
+                        ("memories", "Memories", "star.fill")
+                    ], id: \.0) { val, title, icon in
+                        let active = libraryView == val
                         Button {
                             searchFocused = false
-                            mediaType = val
-                            Task { await loadPage(reset: true) }
+                            libraryView = val
+                            activeAlbum = nil
+                            activeTripIds = nil
+                            activeTripTitle = nil
+                            selectMode = false
+                            selectedIds.removeAll()
+                            Task {
+                                if val == "albums" { await loadAlbums() }
+                                else if val == "memories" { await loadMemories() }
+                                await loadPage(reset: true)
+                            }
                         } label: {
-                            Text(title)
-                                .font(.caption.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(mediaType == val ? Color.lvIndigo : Color.lvCard)
-                                .foregroundStyle(mediaType == val ? .white : Color.lvMuted)
-                                .overlay(
-                                    Capsule().stroke(mediaType == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
-                                )
-                                .clipShape(Capsule())
+                            HStack(spacing: 5) {
+                                Image(systemName: icon)
+                                    .font(.caption2)
+                                Text(title)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(active ? Color.lvPrimary : Color.lvCard)
+                            .foregroundStyle(active ? .white : Color.lvMuted)
+                            .overlay(Capsule().stroke(active ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
+                            .clipShape(Capsule())
                         }
                     }
 
-                    Menu {
-                        Button {
-                            selectedSource = "All"
-                            Task { await loadPage(reset: true) }
-                        } label: {
-                            Label("All Folders", systemImage: selectedSource == "All" ? "checkmark" : "folder")
-                        }
-                        Divider()
-                        ForEach(sources) { src in
-                            Button {
-                                selectedSource = src.sourceLabel
-                                Task { await loadPage(reset: true) }
-                            } label: {
-                                Label("\(src.sourceLabel) (\(src.count))", systemImage: selectedSource == src.sourceLabel ? "checkmark" : "folder.fill")
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "folder")
-                                .font(.caption2)
-                            Text(selectedSource == "All" ? "Folders" : selectedSource)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(selectedSource == "All" ? Color.lvCard : Color.lvIndigo.opacity(0.16))
-                        .foregroundStyle(selectedSource == "All" ? Color.lvText : Color.lvIndigo)
-                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(Capsule())
-                    }
-
-                    Menu {
-                        ForEach(MediaSort.allCases) { option in
-                            Button {
-                                config.librarySort = option
-                                Task { await loadPage(reset: true) }
-                            } label: {
-                                Label(option.label, systemImage: config.librarySort == option ? "checkmark" : option.icon)
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(config.librarySort.shortLabel)
-                                .font(.caption.weight(.semibold))
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.caption2)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(Color.lvCard)
-                        .foregroundStyle(Color.lvText)
-                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(Capsule())
+                    if libraryView == "archive" || libraryView == "trash" || libraryView == "trips" {
+                        Text(libraryView == "trash" ? "30-Day Trash" : libraryView.capitalized)
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(Color.lvAccent.opacity(0.2))
+                            .foregroundStyle(Color.lvAccent)
+                            .clipShape(Capsule())
                     }
                 }
                 .padding(.horizontal, 16)
+            }
+
+            // Folder + Type + Sort + Share Action Row
+            if libraryView != "albums" && libraryView != "memories" && !(libraryView == "trips" && activeTripIds == nil) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        Menu {
+                            Button {
+                                selectedSource = "All"
+                                Task { await loadPage(reset: true) }
+                            } label: {
+                                Label("All Folders", systemImage: selectedSource == "All" ? "checkmark" : "folder")
+                            }
+                            Divider()
+                            ForEach(sources) { src in
+                                Button {
+                                    selectedSource = src.sourceLabel
+                                    Task { await loadPage(reset: true) }
+                                } label: {
+                                    Label("\(src.sourceLabel) (\(src.count))", systemImage: selectedSource == src.sourceLabel ? "checkmark" : "folder.fill")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder")
+                                    .font(.caption2)
+                                Text(selectedSource == "All" ? "All Folders" : selectedSource)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(selectedSource == "All" ? Color.lvCard : Color.lvPrimary.opacity(0.16))
+                            .foregroundStyle(selectedSource == "All" ? Color.lvText : Color.lvPrimary)
+                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(Capsule())
+                        }
+
+                        ForEach([("all", "All"), ("photo", "Photos"), ("video", "Videos")], id: \.0) { val, title in
+                            Button {
+                                searchFocused = false
+                                mediaType = val
+                                Task { await loadPage(reset: true) }
+                            } label: {
+                                Text(title)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 7)
+                                    .background(mediaType == val ? Color.lvSurface : Color.lvCard)
+                                    .foregroundStyle(mediaType == val ? Color.lvText : Color.lvMuted)
+                                    .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                                    .clipShape(Capsule())
+                            }
+                        }
+
+                        Menu {
+                            ForEach(MediaSort.allCases) { option in
+                                Button {
+                                    config.librarySort = option
+                                    Task { await loadPage(reset: true) }
+                                } label: {
+                                    Label(option.label, systemImage: config.librarySort == option ? "checkmark" : option.icon)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(config.librarySort.shortLabel)
+                                    .font(.caption.weight(.semibold))
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.caption2)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.lvCard)
+                            .foregroundStyle(Color.lvText)
+                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(Capsule())
+                        }
+
+                        Button {
+                            showShareSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("Share")
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.lvCard)
+                            .foregroundStyle(Color.lvText)
+                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
             }
 
             if selectMode {
-                HStack {
-                    Text("\(selectedIds.count) selected")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.lvIndigo)
-                    Spacer()
-                    Button("Hide to Vault") {
-                        Task { await hideSelectedToVault() }
-                    }
-                    .font(.caption.weight(.semibold))
-                    .disabled(selectedIds.isEmpty)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        Text("\(selectedIds.count) selected")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.lvPrimary)
 
-                    Button("Delete") {
-                        showDeleteConfirm = true
+                        Button(selectedIds.count == items.count ? "Deselect All" : "Select All") {
+                            if selectedIds.count == items.count { selectedIds.removeAll() }
+                            else { selectedIds = Set(items.map { $0.id }) }
+                        }
+                        .font(.caption.weight(.semibold))
+
+                        if libraryView == "trash" {
+                            Button("Restore") {
+                                Task { await restoreSelected() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvEmerald)
+                            .disabled(selectedIds.isEmpty)
+
+                            Button("Delete Forever") {
+                                showDeleteConfirm = true
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.lvRose)
+                            .disabled(selectedIds.isEmpty)
+                        } else {
+                            Button("Add to Album") {
+                                showAddToAlbum = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(selectedIds.isEmpty)
+
+                            Button("Save") {
+                                Task { await downloadSelectedToiPhone() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(selectedIds.isEmpty)
+
+                            Button(libraryView == "archive" ? "Unarchive" : "Archive") {
+                                Task { await archiveSelected(archived: libraryView != "archive") }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(selectedIds.isEmpty)
+
+                            Button("Vault") {
+                                Task { await hideSelectedToVault() }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .disabled(selectedIds.isEmpty)
+
+                            Button("Trash") {
+                                Task { await trashSelected() }
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.lvRose)
+                            .disabled(selectedIds.isEmpty)
+                        }
                     }
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(Color.lvRose)
-                    .disabled(selectedIds.isEmpty)
-                    .padding(.leading, 10)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color.lvIndigo.opacity(0.14))
+                .background(Color.lvPrimary.opacity(0.14))
             }
         }
         .padding(.bottom, 8)
+    }
+
+    // MARK: - Main Content Body
+    @ViewBuilder
+    private var mainContentBody: some View {
+        if libraryView == "albums" && activeAlbum == nil {
+            albumsOverview
+        } else if libraryView == "memories" {
+            memoriesOverview
+        } else if libraryView == "trips" && activeTripIds == nil {
+            tripsOverview
+        } else {
+            VStack(spacing: 0) {
+                if let alb = activeAlbum {
+                    HStack {
+                        Button {
+                            activeAlbum = nil
+                            items = []
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                Text("Albums • \(alb.name)")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.lvPrimary)
+                        }
+                        Spacer()
+                        Button {
+                            showShareSheet = true
+                        } label: {
+                            Label("Share Album", systemImage: "square.and.arrow.up")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.lvPrimary)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                } else if let tripTitle = activeTripTitle {
+                    HStack {
+                        Button {
+                            activeTripIds = nil
+                            activeTripTitle = nil
+                            items = []
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                Text("Trips • \(tripTitle)")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.lvPrimary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                } else if libraryView == "trash" && !items.isEmpty {
+                    HStack {
+                        Text("Items in Trash are permanently deleted after 30 days.")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                        Spacer()
+                        Button("Empty Trash") {
+                            Task {
+                                try? await APIClient.shared.emptyTrash()
+                                items = []
+                                showToast("Trash emptied")
+                            }
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.lvRose)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                }
+
+                mediaGrid
+            }
+        }
+    }
+
+    private var albumsOverview: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Virtual & Synced Albums")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color.lvText)
+                    Spacer()
+                    Button {
+                        showCreateAlbum = true
+                    } label: {
+                        Label("New Album", systemImage: "plus")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(LinearGradient.lvPrimary)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                if albums.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 38))
+                            .foregroundStyle(Color.lvPrimary)
+                        Text("No albums yet")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                        Text("Sync your iPhone library to automatically preserve Apple Photos albums, or tap New Album.")
+                            .font(.caption)
+                            .foregroundStyle(Color.lvMuted)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(32)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 20))
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
+                        ForEach(albums) { alb in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .overlay {
+                                        if let cov = alb.coverUrl, !cov.isEmpty {
+                                            AuthAsyncImage(pathOrURL: cov)
+                                        } else {
+                                            Image(systemName: alb.isSmart ? "sparkles" : "folder.fill")
+                                                .font(.title)
+                                                .foregroundStyle(Color.lvPrimary)
+                                        }
+                                    }
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                                    .overlay(alignment: .topLeading) {
+                                        if alb.isSmart {
+                                            Text("Smart")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(Color.lvAccent)
+                                                .foregroundStyle(.white)
+                                                .clipShape(Capsule())
+                                                .padding(8)
+                                        }
+                                    }
+
+                                Text(alb.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                    .lineLimit(1)
+                                Text("\(alb.itemCount) items")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                activeAlbum = alb
+                                Task { await loadPage(reset: true) }
+                            }
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    Task {
+                                        try? await APIClient.shared.deleteAlbum(id: alb.id)
+                                        await loadAlbums()
+                                    }
+                                } label: {
+                                    Label("Delete Album", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .refreshable { await loadAlbums() }
+    }
+
+    private var memoriesOverview: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("On This Day")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(Color.lvText)
+                        Text(memoriesDateLabel.isEmpty ? "Today" : memoriesDateLabel)
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                    }
+                    Spacer()
+                    Button {
+                        showYearInReview = true
+                    } label: {
+                        Label("Year in Review", systemImage: "sparkles")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background(LinearGradient.lvMemories)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                if memories.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.system(size: 38))
+                            .foregroundStyle(Color.lvAccent)
+                        Text("No \"On This Day\" memories yet")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(36)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 20).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 20))
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 10) {
+                        ForEach(memories) { item in
+                            ZStack(alignment: .bottomLeading) {
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(4 / 3, contentMode: .fit)
+                                    .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                                    .clipped()
+
+                                LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .center, endPoint: .bottom)
+
+                                if let taken = item.takenAt, taken.count >= 4 {
+                                    Text("\(String(taken.prefix(4))) • \(item.sourceLabel ?? "")")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                        .padding(8)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                            .onTapGesture {
+                                memoriesLightboxItem = item
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .refreshable { await loadMemories() }
+    }
+
+    private var tripsOverview: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Automatic Trip Memories")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color.lvText)
+
+                if trips.isEmpty {
+                    Text("No multi-day GPS trips detected yet.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                        .frame(maxWidth: .infinity)
+                        .padding(36)
+                        .background(Color.lvCard)
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
+                } else {
+                    ForEach(trips) { tr in
+                        HStack(spacing: 12) {
+                            Rectangle()
+                                .fill(Color.lvSurface)
+                                .frame(width: 68, height: 68)
+                                .overlay(AuthAsyncImage(pathOrURL: tr.coverUrl))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(tr.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("\(tr.startDate) → \(tr.endDate)")
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.lvMuted)
+                                Text("\(tr.count) photos")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(Color.lvPrimary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvMuted)
+                        }
+                        .padding(12)
+                        .background(Color.lvCard)
+                        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            activeTripTitle = tr.title
+                            activeTripIds = tr.mediaIds
+                            Task { await loadPage(reset: true) }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
     }
 
     private var memoriesCarousel: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "sparkles.rectangle.stack.fill")
-                    .foregroundStyle(Color.lvIndigo)
+                    .foregroundStyle(Color.lvAccent)
                 Text("ON THIS DAY • \(memoriesDateLabel.uppercased())")
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(Color.lvIndigo)
+                    .foregroundStyle(Color.lvAccent)
             }
             .padding(.horizontal, 16)
 
@@ -491,7 +1010,7 @@ struct LibraryView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .trailing) {
                 ScrollView {
-                    if config.showMemories && !memories.isEmpty && searchText.isEmpty && selectedSource == "All" {
+                    if libraryView == "library" && config.showMemories && !memories.isEmpty && searchText.isEmpty && selectedSource == "All" {
                         memoriesCarousel
                     }
 
@@ -592,7 +1111,7 @@ struct LibraryView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(Color.lvIndigo)
+                        .background(Color.lvPrimary)
                         .clipShape(Capsule())
                         .shadow(radius: 6)
                         .padding(.trailing, 34)
@@ -607,7 +1126,7 @@ struct LibraryView: View {
             VStack(spacing: 3) {
                 ForEach(sections) { sec in
                     Circle()
-                        .fill(scrubbingSectionTitle == sec.title ? Color.lvIndigo : Color.lvMuted.opacity(0.45))
+                        .fill(scrubbingSectionTitle == sec.title ? Color.lvPrimary : Color.lvMuted.opacity(0.45))
                         .frame(width: 6, height: 6)
                 }
             }
@@ -666,6 +1185,24 @@ struct LibraryView: View {
                         .padding(6)
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if item.isFavorite == true && !selectMode {
+                    Image(systemName: "heart.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.lvRose)
+                        .shadow(radius: 2)
+                        .padding(6)
+                } else if (item.is360 == true || item.isPanorama == true) && !selectMode {
+                    Text(item.is360 == true ? "360°" : "PANO")
+                        .font(.system(size: 8, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.black.opacity(0.7))
+                        .foregroundStyle(Color.lvCyan)
+                        .clipShape(Capsule())
+                        .padding(5)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 if (config.librarySort == .largest || config.librarySort == .smallest),
                    let sz = item.fileSize, sz > 0 {
@@ -683,14 +1220,14 @@ struct LibraryView: View {
                 if selectMode {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 20))
-                        .foregroundStyle(checked ? Color.lvIndigo : .white.opacity(0.85))
+                        .foregroundStyle(checked ? Color.lvPrimary : .white.opacity(0.85))
                         .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
                         .padding(6)
                 }
             }
             .overlay(
                 RoundedRectangle(cornerRadius: corner)
-                    .stroke(checked ? Color.lvIndigo : Color.clear, lineWidth: 3)
+                    .stroke(checked ? Color.lvPrimary : Color.clear, lineWidth: 3)
             )
             .contentShape(Rectangle())
             .onTapGesture {
@@ -698,9 +1235,19 @@ struct LibraryView: View {
                 if selectMode {
                     if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
                 } else {
+                    startSlideshowOnOpen = false
                     lightboxItem = item
                 }
             }
+    }
+
+    // MARK: - Data Loading & Actions
+    private func showToast(_ msg: String) {
+        toastMessage = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 2_200_000_000)
+            if toastMessage == msg { toastMessage = nil }
+        }
     }
 
     private func loadSources() async {
@@ -716,12 +1263,39 @@ struct LibraryView: View {
         }
     }
 
+    private func loadAlbums() async {
+        if let res = try? await APIClient.shared.listAlbums() {
+            albums = res.albums
+        }
+    }
+
+    private func loadTrips() async {
+        if let res = try? await APIClient.shared.listTrips() {
+            trips = res.trips
+        }
+    }
+
     private func loadPage(reset: Bool) async {
+        if libraryView == "albums" && activeAlbum == nil { return }
+        if libraryView == "memories" { return }
+        if libraryView == "trips" && activeTripIds == nil { return }
+
         if reset {
             isLoading = true
             hasMore = true
         } else {
             isLoadingMore = true
+        }
+
+        if let alb = activeAlbum {
+            if let res = try? await APIClient.shared.getAlbumMedia(id: alb.id) {
+                items = res.items
+                total = res.items.count
+                hasMore = false
+            }
+            isLoading = false
+            isLoadingMore = false
+            return
         }
 
         let offset = reset ? 0 : items.count
@@ -734,6 +1308,8 @@ struct LibraryView: View {
                 query: searchText.isEmpty ? nil : searchText,
                 semantic: isSemantic,
                 sort: config.librarySort,
+                view: libraryView == "trips" ? "library" : libraryView,
+                mediaIds: activeTripIds,
                 limit: 120,
                 offset: isSemantic ? 0 : offset
             )
@@ -744,13 +1320,107 @@ struct LibraryView: View {
                 items.append(contentsOf: res.items.filter { !existing.contains($0.id) })
             }
             total = res.total
-            hasMore = !isSemantic && items.count < res.total && !res.items.isEmpty
+            hasMore = !isSemantic && activeTripIds == nil && items.count < res.total && !res.items.isEmpty
         } catch {
             // ignore transient errors
         }
 
         isLoading = false
         isLoadingMore = false
+    }
+
+    private func uploadPickedPhotos(_ pickerItems: [PhotosPickerItem]) async {
+        isUploadingPicked = true
+        defer {
+            isUploadingPicked = false
+            pickedItems = []
+        }
+
+        var uploaded = 0
+        for (idx, pItem) in pickerItems.enumerated() {
+            if let data = try? await pItem.loadTransferable(type: Data.self), !data.isEmpty {
+                let isMovie = pItem.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
+                let ext = isMovie ? "mov" : "jpg"
+                let fname = "IMG_\(Int(Date().timeIntervalSince1970))_\(idx).\(ext)"
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent(fname)
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                if (try? data.write(to: tmpURL)) != nil {
+                    let uid = "pick_\(UUID().uuidString.prefix(12))"
+                    if (try? await BackgroundUploader.shared.uploadFileResumable(
+                        fileURL: tmpURL,
+                        uploadId: uid,
+                        filename: fname,
+                        takenAt: ISO8601DateFormatter().string(from: Date()),
+                        albums: activeAlbum != nil ? [activeAlbum!.name] : []
+                    ) { _, _, _ in }) != nil {
+                        uploaded += 1
+                    }
+                }
+            }
+        }
+        if uploaded > 0 {
+            showToast("Uploaded \(uploaded) item(s) to PC!")
+            await loadPage(reset: true)
+        }
+    }
+
+    private func downloadSelectedToiPhone() async {
+        let targets = items.filter { selectedIds.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        showToast("Saving \(targets.count) item(s)...")
+        var saved = 0
+        for item in targets {
+            guard let filePath = item.fileUrl else { continue }
+            if item.mediaType == "video" {
+                let ext = (item.filename as NSString).pathExtension
+                if let tmp = try? await APIClient.shared.downloadToTemp(pathOrURL: filePath, fileExtension: ext.isEmpty ? "mp4" : ext) {
+                    defer { try? FileManager.default.removeItem(at: tmp) }
+                    try? await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tmp)
+                    }
+                    saved += 1
+                }
+            } else {
+                let sep = filePath.contains("?") ? "&" : "?"
+                if let img = await APIClient.shared.loadImage(pathOrURL: "\(filePath)\(sep)web=1") {
+                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                    saved += 1
+                }
+            }
+        }
+        selectMode = false
+        selectedIds.removeAll()
+        showToast("Saved \(saved) item(s) to iPhone Photos!")
+    }
+
+    private func archiveSelected(archived: Bool) async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        try? await APIClient.shared.archiveMedia(ids: ids, archived: archived)
+        items.removeAll { selectedIds.contains($0.id) }
+        selectedIds.removeAll()
+        selectMode = false
+        showToast(archived ? "Archived" : "Unarchived")
+    }
+
+    private func trashSelected() async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        try? await APIClient.shared.trashMedia(ids: ids)
+        items.removeAll { selectedIds.contains($0.id) }
+        selectedIds.removeAll()
+        selectMode = false
+        showToast("Moved to 30-Day Trash")
+    }
+
+    private func restoreSelected() async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        try? await APIClient.shared.restoreMedia(ids: ids)
+        items.removeAll { selectedIds.contains($0.id) }
+        selectedIds.removeAll()
+        selectMode = false
+        showToast("Restored to Library")
     }
 
     private func deleteSelected(fromDisk: Bool) async {
@@ -772,6 +1442,7 @@ struct LibraryView: View {
         items.removeAll { selectedIds.contains($0.id) }
         selectedIds.removeAll()
         selectMode = false
+        showToast("Moved to Private Vault")
     }
 
     // MARK: - Date Timeline Grouping
@@ -861,6 +1532,242 @@ struct LibraryView: View {
     }
 }
 
+// MARK: - Helper Sheets (Create Album, Add to Album, Share, Year in Review)
+private struct CreateAlbumSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onCreated: () -> Void
+
+    @State private var name = ""
+    @State private var isSmart = false
+    @State private var year = ""
+    @State private var query = ""
+    @State private var mediaType = ""
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Album Details") {
+                    TextField("Album Name (e.g. Summer 2026)", text: $name)
+                    Toggle("Smart Album (Auto-Updates)", isOn: $isSmart)
+                }
+                if isSmart {
+                    Section("Smart Rules") {
+                        Picker("Type", selection: $mediaType) {
+                            Text("All").tag("")
+                            Text("Photos Only").tag("photo")
+                            Text("Videos Only").tag("video")
+                        }
+                        TextField("Year (e.g. 2026)", text: $year)
+                            .keyboardType(.numberPad)
+                        TextField("Keyword / Location", text: $query)
+                    }
+                }
+            }
+            .navigationTitle("New Album")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Create") {
+                        Task {
+                            isSaving = true
+                            var rules: [String: String] = [:]
+                            if !mediaType.isEmpty { rules["media_type"] = mediaType }
+                            if !year.isEmpty { rules["year"] = year }
+                            if !query.isEmpty { rules["query"] = query }
+                            _ = try? await APIClient.shared.createAlbum(name: name, isSmart: isSmart, rules: rules)
+                            onCreated()
+                            dismiss()
+                        }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(isSaving || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+private struct AddToAlbumSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let albums: [VirtualAlbum]
+    let mediaIds: [Int]
+    let onAdded: (String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                let manualAlbums = albums.filter { !$0.isSmart }
+                if manualAlbums.isEmpty {
+                    Text("No manual albums yet. Create one in the Albums tab first.")
+                        .font(.caption)
+                        .foregroundStyle(Color.lvMuted)
+                } else {
+                    ForEach(manualAlbums) { alb in
+                        Button {
+                            Task {
+                                try? await APIClient.shared.addAlbumItems(albumId: alb.id, mediaIds: mediaIds)
+                                onAdded(alb.name)
+                                dismiss()
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: "folder.fill").foregroundStyle(Color.lvPrimary)
+                                Text(alb.name).foregroundStyle(Color.lvText)
+                                Spacer()
+                                Text("\(alb.itemCount)").font(.caption2).foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add to Album")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct ShareCreateSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let albumId: Int?
+    let mediaIds: [Int]
+
+    @State private var title = "Shared Photos"
+    @State private var password = ""
+    @State private var expiresHours = 72
+    @State private var generatedUrl: String? = nil
+    @State private var isCreating = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Share Link Options") {
+                    TextField("Title", text: $title)
+                    SecureField("Optional Password", text: $password)
+                    Stepper("Expires in \(expiresHours) hours", value: $expiresHours, in: 1...720, step: 12)
+                }
+
+                if let url = generatedUrl {
+                    Section("Link Ready (Copied!)") {
+                        Text(url)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(Color.lvEmerald)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                Section {
+                    Button {
+                        Task {
+                            isCreating = true
+                            if let res = try? await APIClient.shared.createShare(
+                                title: title,
+                                albumId: albumId,
+                                mediaIds: albumId == nil ? mediaIds : nil,
+                                password: password.isEmpty ? nil : password,
+                                expiresHours: expiresHours
+                            ), let base = try? APIClient.shared.baseURL() {
+                                let full = "\(base)/share/\(res.token)"
+                                generatedUrl = full
+                                UIPasteboard.general.string = full
+                                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                            }
+                            isCreating = false
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isCreating { ProgressView() }
+                            else { Text("Generate & Copy Link").fontWeight(.bold) }
+                            Spacer()
+                        }
+                    }
+                    .disabled(isCreating)
+                }
+            }
+            .navigationTitle("Share Media")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+        }
+    }
+}
+
+private struct YearInReviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var data: YearInReviewResponse? = nil
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let d = data {
+                    VStack(spacing: 16) {
+                        HStack(spacing: 10) {
+                            statBox(value: "\(d.photosCount)", label: "Photos", color: Color.lvPrimary)
+                            statBox(value: "\(d.videosCount)", label: "Videos", color: Color.lvCyan)
+                            statBox(value: "\(d.places.count)", label: "Places", color: Color.lvEmerald)
+                        }
+
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            ForEach(d.highlights) { h in
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .overlay(AuthAsyncImage(pathOrURL: h.thumbUrl))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                    .padding(16)
+                } else {
+                    ProgressView("Generating recap...")
+                        .padding(.top, 80)
+                }
+            }
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle(data != nil ? "\(data!.year) Year in Review" : "Year in Review")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .task {
+                data = try? await APIClient.shared.yearInReview()
+            }
+        }
+    }
+
+    private func statBox(value: String, label: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text(value)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(color)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(Color.lvMuted)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .background(Color.lvCard)
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+}
+
 // MARK: - Places Interactive Map Sheet
 struct PlacesMapSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -929,6 +1836,281 @@ struct PlacesMapSheet: View {
                 isLoading = false
             }
         }
+    }
+}
+
+// MARK: - iOS Review & Clean Sheet (Screenshots, Low-Res, Blurry, Damaged, Bad Faces, Similar pHash)
+struct ReviewCleanSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onChanged: () -> Void
+
+    private let tabs: [(id: String, label: String, desc: String)] = [
+        ("screenshots", "Screenshots", "Phone & PC screenshots (including iOS PNGs)"),
+        ("low_res", "Low-Res", "Images under 480px or smaller than 45 KB"),
+        ("blurry", "Blurry", "Out-of-focus or motion-blurred photos"),
+        ("damaged", "Damaged", "Missing on disk, 0-byte files, or missing thumbnails"),
+        ("bad_faces", "Bad Faces", "Tiny, distorted, or edge-clipped face detections"),
+        ("similar", "Similar", "Visually similar bursts (pHash) — sharpest kept first")
+    ]
+
+    @State private var activeCategory = "screenshots"
+    @State private var counts = CleanupCounts(screenshots: 0, lowRes: 0, blurry: 0, damaged: 0, badFaces: 0)
+    @State private var items: [MediaItem] = []
+    @State private var similarGroups: [SimilarGroup] = []
+    @State private var selectedIds: Set<Int> = []
+    @State private var isLoading = true
+    @State private var isDeleting = false
+    @State private var showConfirmDelete = false
+
+    private func countFor(_ cat: String) -> Int? {
+        switch cat {
+        case "screenshots": return counts.screenshots
+        case "low_res": return counts.lowRes
+        case "blurry": return counts.blurry ?? 0
+        case "damaged": return counts.damaged
+        case "bad_faces": return counts.badFaces
+        default: return nil
+        }
+    }
+
+    private var activeDescription: String {
+        tabs.first(where: { $0.id == activeCategory })?.desc ?? ""
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(tabs, id: \.id) { tab in
+                            let active = activeCategory == tab.id
+                            let cnt = countFor(tab.id)
+                            Button {
+                                activeCategory = tab.id
+                                Task { await loadCategory() }
+                            } label: {
+                                Text(cnt != nil ? "\(tab.label) (\(cnt!))" : tab.label)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(active ? Color.lvPrimary : Color.lvCard)
+                                    .foregroundStyle(active ? .white : Color.lvText)
+                                    .overlay(Capsule().stroke(active ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                Text(activeDescription)
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+
+                if (!items.isEmpty || !similarGroups.isEmpty) {
+                    HStack {
+                        if activeCategory != "similar" {
+                            Button(selectedIds.count == items.count ? "Deselect All" : "Select All") {
+                                if selectedIds.count == items.count { selectedIds.removeAll() }
+                                else { selectedIds = Set(items.map { $0.id }) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvPrimary)
+                        }
+                        Spacer()
+                        Button("Delete (\(selectedIds.count))") {
+                            showConfirmDelete = true
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.lvRose)
+                        .disabled(selectedIds.isEmpty || isDeleting)
+                    }
+                    .padding(.horizontal, 16)
+                }
+
+                if isLoading {
+                    Spacer()
+                    ProgressView("Scanning category...")
+                    Spacer()
+                } else if activeCategory == "similar" {
+                    if similarGroups.isEmpty {
+                        Spacer()
+                        VStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 40))
+                                .foregroundStyle(Color.lvEmerald)
+                            Text("No visually similar bursts found")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.lvText)
+                        }
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            VStack(spacing: 14) {
+                                ForEach(similarGroups) { grp in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        HStack {
+                                            Text("\(grp.count) Similar Shots")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(Color.lvText)
+                                            Spacer()
+                                            Button("Select \(grp.count - 1) Extra") {
+                                                selectedIds.formUnion(grp.items.dropFirst().map { $0.id })
+                                            }
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(Color.lvRose)
+                                        }
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 8) {
+                                                ForEach(Array(grp.items.enumerated()), id: \.element.id) { idx, sItem in
+                                                    let checked = selectedIds.contains(sItem.id)
+                                                    ZStack(alignment: .bottomLeading) {
+                                                        AuthAsyncImage(pathOrURL: sItem.thumbUrl)
+                                                            .frame(width: 96, height: 96)
+                                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: 10)
+                                                                    .stroke(checked ? Color.lvRose : (idx == 0 ? Color.lvEmerald : Color.clear), lineWidth: 2.5)
+                                                            )
+                                                        Text(idx == 0 ? "Sharpest" : "Blur \(Int(sItem.blurScore))")
+                                                            .font(.system(size: 9, weight: .bold))
+                                                            .padding(.horizontal, 5)
+                                                            .padding(.vertical, 2)
+                                                            .background(.black.opacity(0.72))
+                                                            .foregroundStyle(.white)
+                                                            .clipShape(Capsule())
+                                                            .padding(4)
+                                                    }
+                                                    .onTapGesture {
+                                                        if checked { selectedIds.remove(sItem.id) } else { selectedIds.insert(sItem.id) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(12)
+                                    .background(Color.lvCard)
+                                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+                                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 20)
+                        }
+                    }
+                } else if items.isEmpty {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 40))
+                            .foregroundStyle(Color.lvEmerald)
+                        Text("Nothing to clean in this category")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                    }
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
+                            ForEach(items) { item in
+                                let checked = selectedIds.contains(item.id)
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    .overlay(alignment: .topLeading) {
+                                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(checked ? Color.lvRose : .white.opacity(0.85))
+                                            .background(Circle().fill(checked ? Color.white : Color.black.opacity(0.35)))
+                                            .padding(6)
+                                    }
+                                    .overlay(alignment: .bottomLeading) {
+                                        if let sz = item.fileSize, sz > 0 {
+                                            Text(ByteFormat.string(sz))
+                                                .font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(.black.opacity(0.72))
+                                                .foregroundStyle(.white)
+                                                .clipShape(Capsule())
+                                                .padding(4)
+                                        }
+                                    }
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .stroke(checked ? Color.lvRose : Color.clear, lineWidth: 3)
+                                    )
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        if checked { selectedIds.remove(item.id) } else { selectedIds.insert(item.id) }
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 20)
+                    }
+                }
+            }
+            .padding(.top, 8)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Review & Clean")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .confirmationDialog(
+                "Delete \(selectedIds.count) item(s)?",
+                isPresented: $showConfirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Delete Permanently from PC Disk", role: .destructive) {
+                    Task { await deleteSelected(fromDisk: true) }
+                }
+                Button("Remove from App Only (Keep on PC)") {
+                    Task { await deleteSelected(fromDisk: false) }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            .task {
+                await loadCategory()
+            }
+        }
+    }
+
+    private func loadCategory() async {
+        isLoading = true
+        selectedIds.removeAll()
+        if activeCategory == "similar" {
+            if let res = try? await APIClient.shared.listSimilar() {
+                similarGroups = res.groups
+            }
+            items = []
+        } else {
+            similarGroups = []
+            if let res = try? await APIClient.shared.cleanupCategories(category: activeCategory) {
+                counts = res.counts
+                items = res.items
+            }
+        }
+        isLoading = false
+    }
+
+    private func deleteSelected(fromDisk: Bool) async {
+        let ids = Array(selectedIds)
+        guard !ids.isEmpty else { return }
+        isDeleting = true
+        try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: fromDisk)
+        isDeleting = false
+        onChanged()
+        await loadCategory()
     }
 }
 
@@ -1078,11 +2260,12 @@ struct DuplicatesCleanerSheet: View {
     }
 }
 
-// MARK: - Native Full-Screen Lightbox
+// MARK: - Native Full-Screen Lightbox (with Favorite, Editor, Slideshow & Live Photo)
 struct MediaLightboxView: View {
     let items: [MediaItem]
     let initialItem: MediaItem
     var vaultToken: String? = nil
+    var startSlideshow: Bool = false
     let onDeleted: (Int) -> Void
     var onVaultReviewed: ((Int, String) -> Void)? = nil
 
@@ -1090,26 +2273,37 @@ struct MediaLightboxView: View {
     @State private var currentId: Int
     @State private var playingLive = false
     @State private var useHLS = false
+    @State private var slideshowOn = false
+    @State private var showEditor = false
     @State private var showDeleteAlert = false
     @State private var saveToast: String? = nil
+    @State private var favoriteOverride: [Int: Bool] = [:]
+    @State private var editedUrlOverride: [Int: String] = [:]
 
     init(
         items: [MediaItem],
         initialItem: MediaItem,
         vaultToken: String? = nil,
+        startSlideshow: Bool = false,
         onDeleted: @escaping (Int) -> Void,
         onVaultReviewed: ((Int, String) -> Void)? = nil
     ) {
         self.items = items
         self.initialItem = initialItem
         self.vaultToken = vaultToken
+        self.startSlideshow = startSlideshow
         self.onDeleted = onDeleted
         self.onVaultReviewed = onVaultReviewed
         _currentId = State(initialValue: initialItem.id)
+        _slideshowOn = State(initialValue: startSlideshow)
     }
 
     private var currentItem: MediaItem {
         items.first(where: { $0.id == currentId }) ?? initialItem
+    }
+
+    private var isCurrentFavorite: Bool {
+        favoriteOverride[currentItem.id] ?? (currentItem.isFavorite == true)
     }
 
     var body: some View {
@@ -1132,8 +2326,9 @@ struct MediaLightboxView: View {
             }
 
             VStack {
-                HStack {
+                HStack(spacing: 8) {
                     Button {
+                        slideshowOn = false
                         dismiss()
                     } label: {
                         Image(systemName: "arrow.left")
@@ -1145,6 +2340,47 @@ struct MediaLightboxView: View {
                     }
 
                     Spacer()
+
+                    if vaultToken == nil {
+                        Button {
+                            Task {
+                                let nextFav = !isCurrentFavorite
+                                try? await APIClient.shared.favoriteMedia(ids: [currentItem.id], favorite: nextFav)
+                                favoriteOverride[currentItem.id] = nextFav
+                            }
+                        } label: {
+                            Image(systemName: isCurrentFavorite ? "heart.fill" : "heart")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(isCurrentFavorite ? Color.lvRose : .white)
+                                .padding(10)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                        }
+
+                        if currentItem.mediaType == "photo" {
+                            Button {
+                                showEditor = true
+                            } label: {
+                                Image(systemName: "slider.horizontal.3")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .padding(10)
+                                    .background(.ultraThinMaterial)
+                                    .clipShape(Circle())
+                            }
+                        }
+
+                        Button {
+                            slideshowOn.toggle()
+                        } label: {
+                            Image(systemName: slideshowOn ? "pause.fill" : "play.tv")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(slideshowOn ? Color.lvPrimary : .white)
+                                .padding(10)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
+                        }
+                    }
 
                     if currentItem.hasLiveVideo == true {
                         Button {
@@ -1171,7 +2407,7 @@ struct MediaLightboxView: View {
                                 .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 7)
-                                .background(useHLS ? Color.lvIndigo : Color.white.opacity(0.15))
+                                .background(useHLS ? Color.lvPrimary : Color.white.opacity(0.15))
                                 .foregroundStyle(.white)
                                 .clipShape(Capsule())
                         }
@@ -1193,83 +2429,106 @@ struct MediaLightboxView: View {
                         .padding(.bottom, 8)
                 }
 
-                HStack(spacing: 24) {
-                    Button {
-                        Task { await saveToiPhone() }
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "square.and.arrow.down")
-                            Text("Save").font(.caption2)
-                        }
-                    }
-
-                    if currentItem.mediaType == "photo" {
+                if !slideshowOn {
+                    HStack(spacing: 24) {
                         Button {
-                            Task { await copyImage() }
+                            Task { await saveToiPhone() }
                         } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: "doc.on.doc")
-                                Text("Copy").font(.caption2)
+                                Image(systemName: "square.and.arrow.down")
+                                Text("Save").font(.caption2)
                             }
                         }
-                    }
 
-                    if vaultToken == nil {
-                        Button {
-                            Task {
-                                try? await APIClient.shared.hideMediaItem(id: currentItem.id)
-                                onDeleted(currentItem.id)
-                                dismiss()
-                            }
-                        } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "lock.fill")
-                                Text("Hide").font(.caption2)
-                            }
-                        }
-                    } else {
-                        if currentItem.vaultReviewStatus == "pending" {
+                        if currentItem.mediaType == "photo" {
                             Button {
-                                onVaultReviewed?(currentItem.id, "confirm_private")
+                                Task { await copyImage() }
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "doc.on.doc")
+                                    Text("Copy").font(.caption2)
+                                }
+                            }
+                        }
+
+                        if vaultToken == nil {
+                            Button {
+                                Task {
+                                    try? await APIClient.shared.hideMediaItem(id: currentItem.id)
+                                    onDeleted(currentItem.id)
+                                    dismiss()
+                                }
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "lock.fill")
+                                    Text("Hide").font(.caption2)
+                                }
+                            }
+                        } else {
+                            if currentItem.vaultReviewStatus == "pending" {
+                                Button {
+                                    onVaultReviewed?(currentItem.id, "confirm_private")
+                                    dismiss()
+                                } label: {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: "lock.shield.fill")
+                                        Text("Keep").font(.caption2)
+                                    }
+                                    .foregroundStyle(Color.lvAmber)
+                                }
+                            }
+
+                            Button {
+                                onVaultReviewed?(currentItem.id, "mark_safe")
                                 dismiss()
                             } label: {
                                 VStack(spacing: 4) {
-                                    Image(systemName: "lock.shield.fill")
-                                    Text("Keep").font(.caption2)
+                                    Image(systemName: "checkmark.shield.fill")
+                                    Text("Safe").font(.caption2)
                                 }
-                                .foregroundStyle(Color.lvAmber)
+                                .foregroundStyle(Color.lvEmerald)
                             }
                         }
 
-                        Button {
-                            onVaultReviewed?(currentItem.id, "mark_safe")
-                            dismiss()
+                        Button(role: .destructive) {
+                            showDeleteAlert = true
                         } label: {
                             VStack(spacing: 4) {
-                                Image(systemName: "checkmark.shield.fill")
-                                Text("Safe").font(.caption2)
+                                Image(systemName: "trash")
+                                Text("Delete").font(.caption2)
                             }
-                            .foregroundStyle(Color.lvEmerald)
+                            .foregroundStyle(.red)
                         }
                     }
-
-                    Button(role: .destructive) {
-                        showDeleteAlert = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "trash")
-                            Text("Delete").font(.caption2)
-                        }
-                        .foregroundStyle(.red)
-                    }
+                    .font(.system(size: 18))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 26)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial)
+                    .clipShape(Capsule())
+                    .padding(.bottom, 16)
                 }
-                .font(.system(size: 18))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 26)
-                .padding(.vertical, 12)
-                .background(.ultraThinMaterial)
-                .clipShape(Capsule())
-                .padding(.bottom, 16)
+            }
+        }
+        .task(id: slideshowOn) {
+            while slideshowOn && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if !slideshowOn || Task.isCancelled { break }
+                if let idx = items.firstIndex(where: { $0.id == currentId }), idx + 1 < items.count {
+                    withAnimation { currentId = items[idx + 1].id }
+                } else if let first = items.first {
+                    withAnimation { currentId = first.id }
+                }
+            }
+        }
+        .sheet(isPresented: $showEditor) {
+            PhotoEditorSheet(item: currentItem) { newUrl in
+                editedUrlOverride[currentItem.id] = newUrl
+                saveToast = "Edits saved!"
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_800_000_000)
+                    saveToast = nil
+                }
             }
         }
         .confirmationDialog("Delete from PC?", isPresented: $showDeleteAlert, titleVisibility: .visible) {
@@ -1306,9 +2565,10 @@ struct MediaLightboxView: View {
             )
             .padding(.vertical, 64)
         } else {
-            let sep = (item.fileUrl ?? "").contains("?") ? "&" : "?"
+            let baseFile = editedUrlOverride[item.id] ?? item.editedFileUrl ?? item.fileUrl ?? ""
+            let sep = baseFile.contains("?") ? "&" : "?"
             ZoomableAuthImage(
-                pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1",
+                pathOrURL: "\(baseFile)\(sep)web=1",
                 vaultToken: vaultToken,
                 onLongPress: item.hasLiveVideo == true ? {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1367,6 +2627,85 @@ struct MediaLightboxView: View {
     private static func needsHLSByExtension(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         return ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains { lower.hasSuffix(".\($0)") }
+    }
+}
+
+// MARK: - Non-Destructive Photo Editor Sheet
+private struct PhotoEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let item: MediaItem
+    let onSaved: (String) -> Void
+
+    @State private var edit = PhotoEditRequest()
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 14) {
+                let sep = (item.fileUrl ?? "").contains("?") ? "&" : "?"
+                AuthAsyncImage(pathOrURL: "\(item.fileUrl ?? "")\(sep)web=1", contentMode: .fit)
+                    .frame(maxHeight: 280)
+                    .rotationEffect(.degrees(Double(edit.rotate)))
+                    .scaleEffect(x: edit.flipH ? -1 : 1, y: 1)
+                    .brightness(edit.brightness - 1.0)
+                    .contrast(edit.contrast)
+                    .saturation(edit.grayscale ? 0.0 : edit.saturation)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal, 16)
+
+                Form {
+                    Section("Transform") {
+                        HStack {
+                            Button("Rotate 90° (\(edit.rotate)°)") {
+                                edit.rotate = (edit.rotate + 90) % 360
+                            }
+                            Spacer()
+                            Button(edit.flipH ? "Flipped" : "Flip H") {
+                                edit.flipH.toggle()
+                            }
+                        }
+                    }
+
+                    Section("Adjustments") {
+                        VStack(alignment: .leading) {
+                            Text("Brightness: \(String(format: "%.2f", edit.brightness))").font(.caption)
+                            Slider(value: $edit.brightness, in: 0.5...1.6, step: 0.05)
+                        }
+                        VStack(alignment: .leading) {
+                            Text("Contrast: \(String(format: "%.2f", edit.contrast))").font(.caption)
+                            Slider(value: $edit.contrast, in: 0.5...1.6, step: 0.05)
+                        }
+                        VStack(alignment: .leading) {
+                            Text("Saturation: \(String(format: "%.2f", edit.saturation))").font(.caption)
+                            Slider(value: $edit.saturation, in: 0.0...1.8, step: 0.05)
+                        }
+                        Toggle("Black & White", isOn: $edit.grayscale)
+                    }
+                }
+            }
+            .navigationTitle("Photo Editor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Reset") { edit = PhotoEditRequest() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        Task {
+                            isSaving = true
+                            if let res = try? await APIClient.shared.savePhotoEdit(mediaId: item.id, edit: edit),
+                               let url = res.editedFileUrl {
+                                onSaved("\(url)?t=\(Int(Date().timeIntervalSince1970))")
+                                dismiss()
+                            }
+                            isSaving = false
+                        }
+                    }
+                    .fontWeight(.bold)
+                    .disabled(isSaving)
+                }
+            }
+        }
     }
 }
 
@@ -1636,3 +2975,5 @@ struct AuthenticatedVideoView: View {
         await stopActiveHLSIfNeeded()
     }
 }
+
+

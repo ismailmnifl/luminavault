@@ -20,12 +20,15 @@ import {
   CheckSquare,
   Square,
   Trash2,
+  Shield,
 } from "lucide-react";
 import { api } from "../api";
 
 export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, onVaultChanged }) {
   const [status, setStatus] = useState({
     has_pin: true,
+    has_decoy_pin: false,
+    encrypt_files: false,
     unlocked: false,
     private_count: 0,
     pending_review_count: 0,
@@ -40,6 +43,9 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
   const [showChangePin, setShowChangePin] = useState(false);
   const [oldPin, setOldPin] = useState("");
   const [newPin, setNewPin] = useState("");
+  const [showDecoyForm, setShowDecoyForm] = useState(false);
+  const [decoyCurrentPin, setDecoyCurrentPin] = useState("");
+  const [decoyPinInput, setDecoyPinInput] = useState("");
 
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -115,9 +121,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
 
   const handleDigit = (digit) => {
     setPinError("");
-    if (pinInput.length < 8) {
-      setPinInput((p) => p + digit);
-    }
+    if (pinInput.length < 8) setPinInput((p) => p + digit);
   };
 
   const handleCreatePin = async (e) => {
@@ -224,11 +228,8 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
   };
 
   const handleSelectAll = () => {
-    if (selectedIds.size === orderedItems.length) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(orderedItems.map((i) => i.id)));
-    }
+    if (selectedIds.size === orderedItems.length) setSelectedIds(new Set());
+    else setSelectedIds(new Set(orderedItems.map((i) => i.id)));
   };
 
   const handleBatchRestore = async () => {
@@ -284,12 +285,40 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
     }
   };
 
-  // ---------------- LOCKED / SETUP VIEW ----------------
+  const handleSaveDecoyPin = async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api.setDecoyPin(decoyPinInput, decoyCurrentPin);
+      setShowDecoyForm(false);
+      setDecoyCurrentPin("");
+      setDecoyPinInput("");
+      loadStatus();
+      onToast?.(res.message, "success");
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
+  const handleToggleEncryption = async () => {
+    try {
+      const res = await api.setVaultEncryption(!status.encrypt_files);
+      setStatus((s) => ({ ...s, encrypt_files: res.encrypt_files }));
+      onToast?.(
+        res.encrypt_files
+          ? "AES-256-GCM disk encryption enabled for newly hidden vault items"
+          : "Disk encryption disabled for new items",
+        "success"
+      );
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
   if (!vaultToken) {
     return (
       <div className="min-h-[70vh] flex items-center justify-center p-4">
         <div className="glass-card w-full max-w-sm p-8 text-center space-y-6">
-          <div className="w-16 h-16 rounded-2xl bg-indigo-600/15 border border-indigo-500/30 flex items-center justify-center mx-auto text-indigo-500">
+          <div className="w-16 h-16 rounded-2xl bg-[#3B82F6]/15 border border-[#3B82F6]/30 flex items-center justify-center mx-auto text-[#3B82F6]">
             {status.has_pin ? <Lock className="w-7 h-7" /> : <KeyRound className="w-7 h-7" />}
           </div>
 
@@ -297,41 +326,41 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
             <h2 className="text-xl font-bold">
               {status.has_pin ? "Private Vault Locked" : "Create Vault PIN"}
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            <p className="text-xs text-[#94A3B8] mt-1">
               {status.has_pin
                 ? `${status.private_count} protected items hidden from gallery & disk`
-                : "Set a 4–8 digit PIN to hide private folders & adult content"}
+                : "Set a 4–8 digit PIN to hide private folders & sensitive media"}
             </p>
           </div>
 
           {!status.has_pin ? (
             <form onSubmit={handleCreatePin} className="space-y-3 text-left">
               <div>
-                <label className="text-[11px] font-medium text-slate-500">New PIN (4-8 digits)</label>
+                <label className="text-[11px] font-medium text-[#94A3B8]">New PIN (4-8 digits)</label>
                 <input
                   type="password"
                   inputMode="numeric"
                   maxLength={8}
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ""))}
-                  className="mt-1 w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center tracking-[0.5em] font-semibold outline-none focus:border-indigo-500"
+                  className="mt-1 w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-center tracking-[0.5em] font-semibold outline-none focus:border-[#3B82F6]"
                 />
               </div>
               <div>
-                <label className="text-[11px] font-medium text-slate-500">Confirm PIN</label>
+                <label className="text-[11px] font-medium text-[#94A3B8]">Confirm PIN</label>
                 <input
                   type="password"
                   inputMode="numeric"
                   maxLength={8}
                   value={confirmPinInput}
                   onChange={(e) => setConfirmPinInput(e.target.value.replace(/\D/g, ""))}
-                  className="mt-1 w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center tracking-[0.5em] font-semibold outline-none focus:border-indigo-500"
+                  className="mt-1 w-full px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-center tracking-[0.5em] font-semibold outline-none focus:border-[#3B82F6]"
                 />
               </div>
-              {pinError && <p className="text-xs text-rose-500 text-center">{pinError}</p>}
+              {pinError && <p className="text-xs text-[#EF4444] text-center">{pinError}</p>}
               <button
                 type="submit"
-                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-glow"
+                className="w-full py-2.5 rounded-xl lv-btn-primary text-xs font-semibold shadow-glow"
               >
                 Create PIN &amp; Open Vault
               </button>
@@ -349,7 +378,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                 }}
                 placeholder="••••"
                 autoFocus
-                className="w-full px-4 py-3 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-lg tracking-[0.6em] font-bold outline-none focus:border-indigo-500"
+                className="w-full px-4 py-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-center text-lg tracking-[0.6em] font-bold outline-none focus:border-[#3B82F6]"
               />
 
               <div className="grid grid-cols-3 gap-2">
@@ -358,7 +387,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                     key={d}
                     type="button"
                     onClick={() => handleDigit(d)}
-                    className="py-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 hover:bg-indigo-500/15 text-sm font-semibold transition-colors"
+                    className="py-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] hover:bg-[#3B82F6]/15 text-sm font-semibold transition-colors"
                   >
                     {d}
                   </button>
@@ -366,31 +395,31 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                 <button
                   type="button"
                   onClick={() => setPinInput("")}
-                  className="py-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 hover:bg-rose-500/15 text-xs font-medium text-slate-500"
+                  className="py-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] hover:bg-[#EF4444]/15 text-xs font-medium text-[#94A3B8]"
                 >
                   Clear
                 </button>
                 <button
                   type="button"
                   onClick={() => handleDigit("0")}
-                  className="py-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 hover:bg-indigo-500/15 text-sm font-semibold"
+                  className="py-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] hover:bg-[#3B82F6]/15 text-sm font-semibold"
                 >
                   0
                 </button>
                 <button
                   type="button"
                   onClick={() => setPinInput((p) => p.slice(0, -1))}
-                  className="py-3 rounded-xl bg-slate-100 dark:bg-slate-800/70 hover:bg-indigo-500/15 flex items-center justify-center text-slate-500"
+                  className="py-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] hover:bg-[#3B82F6]/15 flex items-center justify-center text-[#94A3B8]"
                 >
                   <Delete className="w-4 h-4" />
                 </button>
               </div>
 
-              {pinError && <p className="text-xs text-rose-500">{pinError}</p>}
+              {pinError && <p className="text-xs text-[#EF4444]">{pinError}</p>}
 
               <button
                 type="submit"
-                className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-glow flex items-center justify-center gap-2"
+                className="w-full py-2.5 rounded-xl lv-btn-primary text-xs font-semibold shadow-glow flex items-center justify-center gap-2"
               >
                 <Unlock className="w-4 h-4" /> Unlock Private Vault
               </button>
@@ -403,21 +432,44 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
 
   return (
     <div className="space-y-6">
-      {/* Top Security Bar */}
       <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center">
+          <div className="w-10 h-10 rounded-xl bg-[#10B981]/15 text-[#10B981] flex items-center justify-center">
             <ShieldCheck className="w-5 h-5" />
           </div>
           <div>
             <h2 className="text-sm font-semibold">Private Vault Unlocked</h2>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="text-[11px] text-[#94A3B8]">
               {vaultData.items.length} protected media items • Auto-locks after 15 mins inactivity
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={handleToggleEncryption}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition-all ${
+              status.encrypt_files
+                ? "border-[#10B981]/50 bg-[#10B981]/15 text-[#10B981]"
+                : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+            }`}
+            title="Encrypt hidden vault files with AES-256-GCM on disk"
+          >
+            <Shield className="w-3.5 h-3.5" />
+            AES-256: {status.encrypt_files ? "ON" : "OFF"}
+          </button>
+
+          <button
+            onClick={() => setShowDecoyForm((v) => !v)}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border ${
+              status.has_decoy_pin
+                ? "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]"
+                : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" /> {status.has_decoy_pin ? "Decoy PIN Active" : "Set Decoy PIN"}
+          </button>
+
           {orderedItems.length > 0 && (
             <button
               onClick={() => {
@@ -425,9 +477,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                 setSelectedIds(new Set());
               }}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border transition-all ${
-                selectMode
-                  ? "border-indigo-500 bg-indigo-600 text-white"
-                  : "border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+                selectMode ? "border-[#3B82F6] bg-[#3B82F6] text-white" : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
               }`}
             >
               <CheckSquare className="w-3.5 h-3.5" />
@@ -436,46 +486,39 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
           )}
           <button
             onClick={() => setShowChangePin((v) => !v)}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-slate-800 hover:border-indigo-500"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
           >
             <KeyRound className="w-3.5 h-3.5" /> Change PIN
           </button>
           <button
             onClick={handleLock}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white"
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-[#EF4444] text-white"
           >
             <Lock className="w-3.5 h-3.5" /> Lock Now
           </button>
         </div>
       </div>
 
-      {/* Multi-Select Action Bar */}
       {selectMode && (
-        <div className="glass-card p-3.5 flex flex-wrap items-center justify-between gap-3 border-indigo-500/40 bg-indigo-500/5">
+        <div className="glass-card p-3.5 flex flex-wrap items-center justify-between gap-3 border-[#3B82F6]/40 bg-[#3B82F6]/5">
           <div className="flex items-center gap-3">
-            <span className="text-xs font-semibold text-indigo-500">
-              {selectedIds.size} selected
-            </span>
-            <button
-              onClick={handleSelectAll}
-              className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-200/70 dark:bg-slate-800 hover:bg-indigo-500/15"
-            >
+            <span className="text-xs font-semibold text-[#3B82F6]">{selectedIds.size} selected</span>
+            <button onClick={handleSelectAll} className="text-xs font-medium px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-[#334155]">
               {selectedIds.size === orderedItems.length ? "Deselect All" : "Select All"}
             </button>
           </div>
-
           <div className="flex items-center gap-2">
             <button
               disabled={selectedIds.size === 0}
               onClick={handleBatchRestore}
-              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-emerald-600/15 hover:bg-emerald-600 text-emerald-500 hover:text-white border border-emerald-500/30 disabled:opacity-40 transition-colors"
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-[#10B981]/15 hover:bg-[#10B981] text-[#10B981] hover:text-white border border-[#10B981]/30 disabled:opacity-40"
             >
               <UnlockKeyhole className="w-3.5 h-3.5" /> Restore to Public
             </button>
             <button
               disabled={selectedIds.size === 0}
               onClick={() => setDeleteModalOpen(true)}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-40"
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold bg-[#EF4444] text-white disabled:opacity-40"
             >
               <Trash2 className="w-3.5 h-3.5" /> Delete Selected
             </button>
@@ -486,80 +529,60 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
       {showChangePin && (
         <form onSubmit={handleChangePin} className="glass-card p-4 flex flex-wrap items-end gap-3">
           <div>
-            <label className="text-[11px] text-slate-500 block">Current PIN</label>
-            <input
-              type="password"
-              value={oldPin}
-              onChange={(e) => setOldPin(e.target.value.replace(/\D/g, ""))}
-              className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
-            />
+            <label className="text-[11px] text-[#94A3B8] block">Current PIN</label>
+            <input type="password" value={oldPin} onChange={(e) => setOldPin(e.target.value.replace(/\D/g, ""))} className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs" />
           </div>
           <div>
-            <label className="text-[11px] text-slate-500 block">New PIN (4-8 digits)</label>
-            <input
-              type="password"
-              value={newPin}
-              onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))}
-              className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs"
-            />
+            <label className="text-[11px] text-[#94A3B8] block">New PIN (4-8 digits)</label>
+            <input type="password" value={newPin} onChange={(e) => setNewPin(e.target.value.replace(/\D/g, ""))} className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs" />
           </div>
-          <button
-            type="submit"
-            className="px-4 py-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium"
-          >
-            Save PIN
-          </button>
+          <button type="submit" className="px-4 py-1.5 rounded-lg lv-btn-primary text-xs font-medium">Save PIN</button>
         </form>
       )}
 
-      {/* Private Folders with Disk Visibility Toggle */}
+      {showDecoyForm && (
+        <form onSubmit={handleSaveDecoyPin} className="glass-card p-4 flex flex-wrap items-end gap-3 border-[#F59E0B]/30">
+          <div>
+            <label className="text-[11px] text-[#94A3B8] block">Primary PIN</label>
+            <input type="password" value={decoyCurrentPin} onChange={(e) => setDecoyCurrentPin(e.target.value.replace(/\D/g, ""))} className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs" />
+          </div>
+          <div>
+            <label className="text-[11px] text-[#94A3B8] block">Decoy PIN (blank to clear)</label>
+            <input type="password" value={decoyPinInput} onChange={(e) => setDecoyPinInput(e.target.value.replace(/\D/g, ""))} placeholder="Opens empty vault" className="mt-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs" />
+          </div>
+          <button type="submit" className="px-4 py-1.5 rounded-lg bg-[#F59E0B] text-black text-xs font-semibold">Save Decoy PIN</button>
+        </form>
+      )}
+
       {vaultData.folders.length > 0 && (
         <div className="glass-card p-5 space-y-3">
           <div className="flex items-center gap-2">
-            <FolderLock className="w-4 h-4 text-indigo-500" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            <FolderLock className="w-4 h-4 text-[#3B82F6]" />
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-[#94A3B8]">
               Private Folders — Disk Visibility Toggle
             </h3>
           </div>
-          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          <div className="divide-y divide-slate-200 dark:divide-[#374151]">
             {vaultData.folders.map((folder) => {
               const hiddenOnDisk = Boolean(folder.hidden_on_disk);
               return (
-                <div
-                  key={folder.id}
-                  className="py-3 flex flex-wrap items-center justify-between gap-3"
-                >
+                <div key={folder.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="text-xs font-semibold">{folder.label}</p>
-                    <p className="text-[11px] text-slate-500 break-all">
-                      {folder.path} • {folder.item_count} items
-                    </p>
+                    <p className="text-[11px] text-[#94A3B8] break-all">{folder.path} • {folder.item_count} items</p>
                   </div>
-
                   <div className="flex items-center gap-2">
                     <button
                       onClick={() => handleToggleFolderDisk(folder)}
-                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-all ${
-                        hiddenOnDisk
-                          ? "border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20"
-                          : "border-emerald-500/40 bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/20"
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border ${
+                        hiddenOnDisk ? "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#F59E0B]" : "border-[#10B981]/40 bg-[#10B981]/10 text-[#10B981]"
                       }`}
                     >
-                      {hiddenOnDisk ? (
-                        <>
-                          <EyeOff className="w-3.5 h-3.5" /> Hidden on Disk (Click to Reveal)
-                        </>
-                      ) : (
-                        <>
-                          <Eye className="w-3.5 h-3.5" /> Visible on Disk (Click to Hide)
-                        </>
-                      )}
+                      {hiddenOnDisk ? <><EyeOff className="w-3.5 h-3.5" /> Hidden on Disk</> : <><Eye className="w-3.5 h-3.5" /> Visible on Disk</>}
                     </button>
-
                     <button
                       onClick={() => handleUnprivateFolder(folder)}
-                      title="Remove from Private Vault & return to main library"
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs border border-slate-200 dark:border-slate-800 hover:border-indigo-500 text-slate-500 hover:text-indigo-400"
+                      className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs border border-slate-200 dark:border-[#374151] text-[#94A3B8] hover:text-[#3B82F6]"
                     >
                       <UnlockKeyhole className="w-3.5 h-3.5" /> Un-Private
                     </button>
@@ -571,68 +594,28 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
         </div>
       )}
 
-      {/* AI Needs Review Tray */}
       {pendingItems.length > 0 && (
-        <div className="glass-card p-5 border-amber-500/30 space-y-3">
-          <div className="flex items-center gap-2 text-amber-500">
+        <div className="glass-card p-5 border-[#F59E0B]/30 space-y-3">
+          <div className="flex items-center gap-2 text-[#F59E0B]">
             <ShieldAlert className="w-4 h-4" />
-            <h3 className="text-xs font-semibold uppercase tracking-wider">
-              AI Flagged for Review ({pendingItems.length})
-            </h3>
+            <h3 className="text-xs font-semibold uppercase tracking-wider">AI Flagged for Review ({pendingItems.length})</h3>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
             {pendingItems.map((item, idx) => {
               const isChecked = selectedIds.has(item.id);
               return (
-                <div
-                  key={item.id}
-                  className={`rounded-2xl overflow-hidden border bg-slate-900 transition-all ${
-                    isChecked
-                      ? "border-indigo-500 ring-4 ring-indigo-500/30"
-                      : "border-slate-200 dark:border-slate-800"
-                  }`}
-                >
-                  <div
-                    onClick={() => (selectMode ? toggleSelectId(item.id) : setSelectedIndex(idx))}
-                    className="aspect-square relative cursor-pointer"
-                  >
-                    <img
-                      src={item.thumb_url}
-                      alt={item.filename}
-                      className="w-full h-full object-cover"
-                    />
+                <div key={item.id} className={`rounded-2xl overflow-hidden border bg-[#0F172A] ${isChecked ? "border-[#3B82F6] ring-4 ring-[#3B82F6]/30" : "border-[#374151]"}`}>
+                  <div onClick={() => (selectMode ? toggleSelectId(item.id) : setSelectedIndex(idx))} className="aspect-square relative cursor-pointer">
+                    <img src={item.thumb_url} alt={item.filename} className="w-full h-full object-cover" />
                     {selectMode && (
                       <div className="absolute top-2 left-2 z-10">
-                        {isChecked ? (
-                          <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-lg">
-                            <Check className="w-4 h-4" />
-                          </div>
-                        ) : (
-                          <div className="w-6 h-6 rounded-lg bg-black/50 border border-white/60 text-white flex items-center justify-center">
-                            <Square className="w-3.5 h-3.5 opacity-60" />
-                          </div>
-                        )}
+                        {isChecked ? <div className="w-6 h-6 rounded-lg bg-[#3B82F6] text-white flex items-center justify-center"><Check className="w-4 h-4" /></div> : <div className="w-6 h-6 rounded-lg bg-black/50 border border-white/60 text-white flex items-center justify-center"><Square className="w-3.5 h-3.5 opacity-60" /></div>}
                       </div>
-                    )}
-                    {!selectMode && (
-                      <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-amber-400">
-                        {Math.round((item.nsfw_score || 0) * 100)}%
-                      </span>
                     )}
                   </div>
                   <div className="p-2 flex gap-1.5">
-                    <button
-                      onClick={() => handleReviewDecision(item.id, "confirm_private")}
-                      className="flex-1 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-600 text-white text-[10px] font-medium flex items-center justify-center gap-1"
-                    >
-                      <Lock className="w-3 h-3" /> Hide
-                    </button>
-                    <button
-                      onClick={() => handleReviewDecision(item.id, "mark_safe")}
-                      className="flex-1 py-1 rounded-lg bg-emerald-600/80 hover:bg-emerald-600 text-white text-[10px] font-medium flex items-center justify-center gap-1"
-                    >
-                      <Check className="w-3 h-3" /> Safe
-                    </button>
+                    <button onClick={() => handleReviewDecision(item.id, "confirm_private")} className="flex-1 py-1 rounded-lg bg-[#EF4444]/85 text-white text-[10px] font-medium flex items-center justify-center gap-1"><Lock className="w-3 h-3" /> Hide</button>
+                    <button onClick={() => handleReviewDecision(item.id, "mark_safe")} className="flex-1 py-1 rounded-lg bg-[#10B981]/85 text-white text-[10px] font-medium flex items-center justify-center gap-1"><Check className="w-3 h-3" /> Safe</button>
                   </div>
                 </div>
               );
@@ -641,15 +624,12 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
         </div>
       )}
 
-      {/* Private Media Grid */}
       {loading ? (
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-          {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="aspect-square rounded-2xl bg-slate-800/50 animate-pulse" />
-          ))}
+          {Array.from({ length: 6 }).map((_, i) => <div key={i} className="aspect-square rounded-2xl bg-[#1E293B] animate-pulse" />)}
         </div>
       ) : confirmedItems.length === 0 ? (
-        <div className="glass-card p-10 text-center text-slate-500">
+        <div className="glass-card p-10 text-center text-[#94A3B8]">
           <ImageIcon className="w-8 h-8 mx-auto mb-2 opacity-60" />
           <p className="text-xs">No confirmed private photos or videos yet.</p>
         </div>
@@ -662,39 +642,19 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
               <div
                 key={item.id}
                 onClick={() => (selectMode ? toggleSelectId(item.id) : setSelectedIndex(globalIdx))}
-                className={`group relative aspect-square rounded-2xl overflow-hidden bg-slate-900 border cursor-pointer transition-all ${
-                  isChecked
-                    ? "border-indigo-500 ring-4 ring-indigo-500/30 scale-[0.97]"
-                    : "border-slate-800 hover:border-indigo-500"
+                className={`group relative aspect-square rounded-2xl overflow-hidden bg-[#0F172A] border cursor-pointer transition-all ${
+                  isChecked ? "border-[#3B82F6] ring-4 ring-[#3B82F6]/30 scale-[0.97]" : "border-[#374151] hover:border-[#3B82F6]"
                 }`}
               >
-                {item.thumb_url && (
-                  <img
-                    src={item.thumb_url}
-                    alt={item.filename}
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                  />
-                )}
+                {item.thumb_url && <img src={item.thumb_url} alt={item.filename} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />}
                 {selectMode && (
                   <div className="absolute top-2.5 left-2.5 z-10">
-                    {isChecked ? (
-                      <div className="w-6 h-6 rounded-lg bg-indigo-600 text-white flex items-center justify-center shadow-lg">
-                        <Check className="w-4 h-4" />
-                      </div>
-                    ) : (
-                      <div className="w-6 h-6 rounded-lg bg-black/50 border border-white/60 text-white flex items-center justify-center">
-                        <Square className="w-3.5 h-3.5 opacity-60" />
-                      </div>
-                    )}
+                    {isChecked ? <div className="w-6 h-6 rounded-lg bg-[#3B82F6] text-white flex items-center justify-center"><Check className="w-4 h-4" /></div> : <div className="w-6 h-6 rounded-lg bg-black/50 border border-white/60 text-white flex items-center justify-center"><Square className="w-3.5 h-3.5 opacity-60" /></div>}
                   </div>
                 )}
-                {item.media_type === "video" && (
-                  <div className="absolute top-2 right-2 p-1.5 rounded-full bg-black/70 text-white">
-                    <Play className="w-3 h-3 fill-current" />
-                  </div>
-                )}
+                {item.media_type === "video" && <div className="absolute top-2 right-2 p-1.5 rounded-full bg-black/70 text-white"><Play className="w-3 h-3 fill-current" /></div>}
                 <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded-full bg-black/70 text-[10px] text-slate-200">
-                  {item.is_hidden_on_disk ? "Hidden on disk" : "Visible on disk"}
+                  {item.is_encrypted ? "AES-256" : item.is_hidden_on_disk ? "Hidden on disk" : "Visible on disk"}
                 </div>
               </div>
             );
@@ -702,114 +662,33 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
         </div>
       )}
 
-      {/* Batch Delete Confirmation Modal */}
       {deleteModalOpen &&
         createPortal(
-          <div
-            onClick={() => setDeleteModalOpen(false)}
-            className="fixed inset-0 z-[100] bg-slate-900/45 dark:bg-black/70 backdrop-blur-xl flex items-center justify-center p-4"
-          >
+          <div onClick={() => setDeleteModalOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xl flex items-center justify-center p-4">
             <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
-              <div className="flex items-center gap-3 text-rose-500">
-                <div className="w-10 h-10 rounded-xl bg-rose-500/15 flex items-center justify-center">
-                  <Trash2 className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Delete {selectedIds.size} Vault Item(s)?
-                  </h3>
-                  <p className="text-xs text-slate-500">Choose how you want to delete them.</p>
-                </div>
+              <h3 className="text-sm font-bold text-[#EF4444]">Delete {selectedIds.size} Vault Item(s)?</h3>
+              <div className="space-y-2.5">
+                <button onClick={() => handleBatchDelete(false)} className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-[#374151] text-xs font-semibold text-left">Remove from LuminaVault App Only</button>
+                <button onClick={() => handleBatchDelete(true)} className="w-full py-2.5 px-4 rounded-xl bg-[#EF4444] text-white text-xs font-semibold text-left">Delete Permanently from App &amp; PC Disk</button>
               </div>
-
-              <div className="space-y-2.5 pt-2">
-                <button
-                  onClick={() => handleBatchDelete(false)}
-                  className="w-full py-2.5 px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 text-xs font-semibold text-left"
-                >
-                  Remove from LuminaVault App Only
-                  <span className="block text-[11px] font-normal text-slate-500">
-                    Keeps the original files on your Windows hard drive.
-                  </span>
-                </button>
-                <button
-                  onClick={() => handleBatchDelete(true)}
-                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold text-left"
-                >
-                  Delete Permanently from App &amp; PC Disk
-                  <span className="block text-[11px] font-normal text-rose-100">
-                    Deletes the actual files from your drive permanently.
-                  </span>
-                </button>
-              </div>
-
-              <button
-                onClick={() => setDeleteModalOpen(false)}
-                className="w-full py-2 rounded-xl text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300"
-              >
-                Cancel
-              </button>
+              <button onClick={() => setDeleteModalOpen(false)} className="w-full py-2 text-xs text-[#94A3B8]">Cancel</button>
             </div>
           </div>,
           document.body
         )}
 
-      {/* Private Lightbox with Arrow Key Navigation */}
       {selectedItem &&
         createPortal(
-          <div
-            onClick={() => setSelectedIndex(null)}
-            className="fixed inset-0 z-[100] bg-black/95 backdrop-blur-xl flex flex-col items-center justify-center p-6"
-          >
-            <button
-              onClick={() => setSelectedIndex(null)}
-              className="absolute top-5 right-5 z-10 p-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white"
-              title="Close (Esc)"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            {selectedIndex > 0 && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedIndex((i) => i - 1);
-                }}
-                className="absolute left-4 top-1/2 -translate-y-1/2 z-10 p-3 rounded-full bg-white/10 hover:bg-white/20 text-white"
-              >
-                <ChevronLeft className="w-5 h-5" />
-              </button>
-            )}
-
-            {selectedIndex < orderedItems.length - 1 && (
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedIndex((i) => i + 1);
-                }}
-                className="absolute right-4 top-1/2 -translate-y-1/2 z-10 p-3 rounded-full bg-white/10 hover:bg-white/20 text-white"
-              >
-                <ChevronRight className="w-5 h-5" />
-              </button>
-            )}
-
+          <div onClick={() => setSelectedIndex(null)} className="fixed inset-0 z-[100] bg-black/95 backdrop-blur-xl flex flex-col items-center justify-center p-6">
+            <button onClick={() => setSelectedIndex(null)} className="absolute top-5 right-5 z-10 p-2.5 rounded-xl bg-white/10 text-white"><X className="w-5 h-5" /></button>
+            {selectedIndex > 0 && <button onClick={(e) => { e.stopPropagation(); setSelectedIndex((i) => i - 1); }} className="absolute left-4 top-1/2 -translate-y-1/2 z-10 p-3 rounded-full bg-white/10 text-white"><ChevronLeft className="w-5 h-5" /></button>}
+            {selectedIndex < orderedItems.length - 1 && <button onClick={(e) => { e.stopPropagation(); setSelectedIndex((i) => i + 1); }} className="absolute right-4 top-1/2 -translate-y-1/2 z-10 p-3 rounded-full bg-white/10 text-white"><ChevronRight className="w-5 h-5" /></button>}
             <div onClick={(e) => e.stopPropagation()} className="flex flex-col items-center">
               {selectedItem.media_type === "video" ? (
-                <video
-                  key={selectedItem.id}
-                  src={selectedItem.file_url}
-                  controls
-                  autoPlay
-                  className="max-h-[80vh] max-w-full rounded-xl"
-                />
+                <video key={selectedItem.id} src={selectedItem.file_url} controls autoPlay className="max-h-[80vh] max-w-full rounded-xl" />
               ) : (
-                <img
-                  src={`${selectedItem.file_url}&web=1`}
-                  alt={selectedItem.filename}
-                  className="max-h-[80vh] max-w-full object-contain rounded-xl"
-                />
+                <img src={`${selectedItem.file_url}&web=1`} alt={selectedItem.filename} className="max-h-[80vh] max-w-full object-contain rounded-xl" />
               )}
-
               <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
                 {selectedItem.vault_review_status === "pending" && (
                   <button
@@ -817,7 +696,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                       await handleReviewDecision(selectedItem.id, "confirm_private");
                       setSelectedIndex(null);
                     }}
-                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium flex items-center gap-1.5"
+                    className="px-4 py-2 rounded-xl bg-[#EF4444] text-white text-xs font-medium flex items-center gap-1.5"
                   >
                     <Lock className="w-3.5 h-3.5" /> Confirm Private &amp; Hide
                   </button>
@@ -827,7 +706,7 @@ export default function PrivateVaultView({ vaultToken, setVaultToken, onToast, o
                     await handleReviewDecision(selectedItem.id, "mark_safe");
                     setSelectedIndex(null);
                   }}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-xl bg-[#10B981] text-white text-xs font-medium flex items-center gap-1.5"
                 >
                   <UnlockKeyhole className="w-3.5 h-3.5" /> Restore to Public Gallery &amp; Disk
                 </button>

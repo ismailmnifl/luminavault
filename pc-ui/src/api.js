@@ -23,7 +23,7 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  // System, QR, Stats & Drives
+  // System, QR, Stats, Backups, Takeout & Drives
   health: () => request("/api/health"),
   stats: () => request("/api/stats"),
   qrInfo: () => request("/api/qr-info"),
@@ -37,6 +37,13 @@ export const api = {
   getSettings: () => request("/api/settings"),
   updateSettings: (payload) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(payload) }),
+  listBackups: () => request("/api/backups"),
+  createBackup: () => request("/api/backups/create", { method: "POST" }),
+  importTakeout: (folder_path, label = "Google Takeout") =>
+    request("/api/import/takeout", {
+      method: "POST",
+      body: JSON.stringify({ folder_path, label }),
+    }),
 
   // Excluded (Adult/Hidden) Folders
   listExcludedFolders: () => request("/api/excluded-folders"),
@@ -55,11 +62,59 @@ export const api = {
   scanAll: () => request("/api/scan-all", { method: "POST" }),
   stopScan: () => request("/api/scan-stop", { method: "POST" }),
 
-  // Media, Memories, Places, Duplicates, Cleanup, Delete, Search & People
+  // Media, Memories, Places, Trips, Year-in-Review, Stacks, Favorites, Archive, Trash, Edits & Cleanup
   listSources: () => request("/api/sources"),
   listMemories: (limit = 30) => request(`/api/memories?limit=${limit}`),
   listPlaces: (limit = 500) => request(`/api/places?limit=${limit}`),
+  geocodePlaces: (limit = 40) => request(`/api/places/geocode?limit=${limit}`, { method: "POST" }),
+  listTrips: () => request("/api/trips"),
+  yearInReview: (year = null) =>
+    request(`/api/year-in-review${year ? `?year=${year}` : ""}`),
   listDuplicates: () => request("/api/media/duplicates"),
+  listSimilar: (max_distance = 8) => request(`/api/media/similar?max_distance=${max_distance}`),
+  rebuildStacks: () => request("/api/media/stacks/rebuild", { method: "POST" }),
+  favoriteMedia: (ids, favorite = true) =>
+    request(`/api/media/favorite?favorite=${favorite}`, {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  archiveMedia: (ids, archived = true) =>
+    request(`/api/media/archive?archived=${archived}`, {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
+  trashMedia: (ids) =>
+    request("/api/media/trash", { method: "POST", body: JSON.stringify({ ids }) }),
+  restoreMedia: (ids) =>
+    request("/api/media/restore", { method: "POST", body: JSON.stringify({ ids }) }),
+  emptyTrash: () => request("/api/media/trash/empty", { method: "POST" }),
+  uploadBrowserFiles: (files, folderName = "PC Uploads") => {
+    const fd = new FormData();
+    Array.from(files).forEach((f) => fd.append("files", f));
+    if (folderName) fd.append("folder_name", folderName);
+    return request("/api/media/upload", { method: "POST", body: fd });
+  },
+  downloadZip: async (ids) => {
+    const res = await fetch(`${BASE}/api/media/download-zip`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    if (!res.ok) throw new Error("Failed to prepare download");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "LuminaVault_Export.zip";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+  bulkMetadata: (payload) =>
+    request("/api/media/bulk-metadata", { method: "POST", body: JSON.stringify(payload) }),
+  savePhotoEdit: (mediaId, payload) =>
+    request(`/api/media/${mediaId}/edit`, { method: "POST", body: JSON.stringify(payload) }),
   cleanupCategories: (category = "screenshots", limit = 250) =>
     request(`/api/media/cleanup-categories?category=${encodeURIComponent(category)}&limit=${limit}`),
   listMedia: (params = {}) => {
@@ -75,9 +130,33 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ ids, delete_from_disk }),
     }),
+
+  // Albums & Smart Albums
+  listAlbums: () => request("/api/albums"),
+  createAlbum: (payload) =>
+    request("/api/albums", { method: "POST", body: JSON.stringify(payload) }),
+  getAlbumMedia: (albumId) => request(`/api/albums/${albumId}/media`),
+  addAlbumItems: (albumId, media_ids) =>
+    request(`/api/albums/${albumId}/items`, {
+      method: "POST",
+      body: JSON.stringify({ media_ids }),
+    }),
+  deleteAlbum: (albumId) => request(`/api/albums/${albumId}`, { method: "DELETE" }),
+
+  // People
   listPeople: () => request("/api/people"),
   renamePerson: (id, name) =>
     request(`/api/people/${id}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+  setPersonCover: (personId, media_id) =>
+    request(`/api/people/${personId}/cover`, {
+      method: "PATCH",
+      body: JSON.stringify({ media_id }),
+    }),
+  tagFace: (personId, media_id, bbox = null) =>
+    request(`/api/people/${personId}/tag-face`, {
+      method: "POST",
+      body: JSON.stringify({ media_id, bbox }),
+    }),
   mergePeople: (source_id, target_id) =>
     request("/api/people/merge", {
       method: "POST",
@@ -88,6 +167,28 @@ export const api = {
       method: "POST",
     }),
 
+  // Workflows, Shares & Profiles
+  listWorkflows: () => request("/api/workflows"),
+  createWorkflow: (payload) =>
+    request("/api/workflows", { method: "POST", body: JSON.stringify(payload) }),
+  deleteWorkflow: (id) => request(`/api/workflows/${id}`, { method: "DELETE" }),
+  listShares: () => request("/api/shares"),
+  createShare: (payload) =>
+    request("/api/shares", { method: "POST", body: JSON.stringify(payload) }),
+  deleteShare: (id) => request(`/api/shares/${id}`, { method: "DELETE" }),
+  accessShare: (token, password = null) =>
+    request(`/api/share/${encodeURIComponent(token)}${password ? `?password=${encodeURIComponent(password)}` : ""}`),
+  uploadToShare: (token, file, password = null) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (password) fd.append("password", password);
+    return request(`/api/share/${encodeURIComponent(token)}/upload`, { method: "POST", body: fd });
+  },
+  listProfiles: () => request("/api/profiles"),
+  createProfile: (payload) =>
+    request("/api/profiles", { method: "POST", body: JSON.stringify(payload) }),
+  deleteProfile: (id) => request(`/api/profiles/${id}`, { method: "DELETE" }),
+
   // AI Engine
   aiStatus: () => request("/api/ai/status"),
   runAi: (batch = 100, continuous = true) =>
@@ -95,9 +196,39 @@ export const api = {
   pauseAi: () => request("/api/ai/pause", { method: "POST" }),
   reclusterPeople: () => request("/api/ai/recluster", { method: "POST" }),
 
-  // Movies, TV Series & Anime
-  listMovies: (q = "") =>
-    request(`/api/movies${q ? `?q=${encodeURIComponent(q)}` : ""}`),
+  // Movies, TV Series, Anime, Tracks & SyncPlay
+  listMovies: (q = "", profileId = null) => {
+    const qs = new URLSearchParams();
+    if (q) qs.set("q", q);
+    if (profileId) qs.set("profile_id", String(profileId));
+    const s = qs.toString();
+    return request(`/api/movies${s ? `?${s}` : ""}`);
+  },
+  getMovieTracks: (movieId) => request(`/api/movies/${movieId}/tracks`),
+  setMovieIntro: (movieId, intro_start, intro_end) =>
+    request(`/api/movies/${movieId}/intro`, {
+      method: "POST",
+      body: JSON.stringify({ intro_start, intro_end }),
+    }),
+  startMovieHls: (movieId, params = {}) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== "") qs.set(k, String(v));
+    });
+    return request(`/api/movies/${movieId}/hls?${qs.toString()}`, { method: "POST" });
+  },
+  createSyncPlay: (movie_id, host_name = "Host") =>
+    request("/api/syncplay/room", {
+      method: "POST",
+      body: JSON.stringify({ movie_id, host_name }),
+    }),
+  getSyncPlay: (code, participant = "") =>
+    request(`/api/syncplay/room/${encodeURIComponent(code)}${participant ? `?participant=${encodeURIComponent(participant)}` : ""}`),
+  updateSyncPlay: (code, payload) =>
+    request(`/api/syncplay/room/${encodeURIComponent(code)}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   scourMovies: (drives = null) =>
     request("/api/movies/scour", {
       method: "POST",
@@ -114,10 +245,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ movie_id }),
     }),
-  saveMovieProgress: (movieId, progress, duration = 0, completed = null) =>
+  saveMovieProgress: (movieId, progress, duration = 0, completed = null, profile_id = null) =>
     request(`/api/movies/${movieId}/progress`, {
       method: "POST",
-      body: JSON.stringify({ progress, duration, completed }),
+      body: JSON.stringify({ progress, duration, completed, profile_id }),
     }),
 
   // Private Vault
@@ -129,6 +260,16 @@ export const api = {
     request("/api/vault/pin", {
       method: "POST",
       body: JSON.stringify({ new_pin, current_pin }),
+    }),
+  setDecoyPin: (decoy_pin, current_pin) =>
+    request("/api/vault/decoy-pin", {
+      method: "POST",
+      body: JSON.stringify({ decoy_pin, current_pin }),
+    }),
+  setVaultEncryption: (enabled) =>
+    request("/api/vault/encryption", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
     }),
   unlockVault: (pin) =>
     request("/api/vault/unlock", { method: "POST", body: JSON.stringify({ pin }) }),

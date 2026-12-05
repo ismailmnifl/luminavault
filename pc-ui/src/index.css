@@ -2,21 +2,82 @@
 @tailwind components;
 @tailwind utilities;
 
+/* =================================
+   LUMINAVAULT 2.0
+   UNIFIED COLOR PALETTE & GRADIENTS
+   ================================= */
+:root {
+  /* LIGHT MODE */
+  --bg-primary: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-surface-light: #F1F5F9;
+  --bg-deep-navy: #F1F5F9;
+  --border: #E2E8F0;
+  --text-primary: #0F172A;
+  --text-secondary: #64748B;
+
+  /* SHARED BRAND & STATUS */
+  --primary: #3B82F6;
+  --primary-hover: #2563EB;
+  --accent: #8B5CF6;
+  --success: #10B981;
+  --warning: #F59E0B;
+  --error: #EF4444;
+  --cyan: #06B6D4;
+  --indigo: #6366F1;
+  --white: #FFFFFF;
+  --black: #000000;
+
+  /* GRADIENTS */
+  --gradient-primary: linear-gradient(135deg, #2563EB, #3B82F6);
+  --gradient-backup: linear-gradient(135deg, #06B6D4, #2563EB);
+  --gradient-accent: linear-gradient(135deg, #8B5CF6, #6366F1);
+  --gradient-memories: linear-gradient(135deg, #2563EB, #8B5CF6);
+}
+
+html.dark {
+  /* DARK MODE */
+  --bg-primary: #0B1020;
+  --bg-surface: #1E293B;
+  --bg-surface-light: #334155;
+  --bg-deep-navy: #0F172A;
+  --border: #374151;
+  --text-primary: #F8FAFC;
+  --text-secondary: #94A3B8;
+}
+
 @layer base {
   html,
   body {
-    font-family: "Poppins", ui-sans-serif, system-ui, sans-serif;
+    font-family: "Inter", ui-sans-serif, system-ui, sans-serif;
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 }
 
 .glass-panel {
-  @apply bg-white/80 dark:bg-slate-900/75 backdrop-blur-xl border border-slate-200/80 dark:border-slate-800/80;
+  background-color: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(20px);
+  border: 1px solid var(--border);
 }
 
 .glass-card {
-  @apply bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800/80 rounded-2xl shadow-sm transition-all duration-200;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 2px 10px -4px rgba(2, 6, 23, 0.14);
+  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.lv-btn-primary {
+  background: var(--gradient-primary);
+  color: #FFFFFF;
+}
+
+.lv-btn-primary:hover {
+  filter: brightness(1.06);
 }
 
 /* Sleek minimalist scrollbar */
@@ -30,10 +91,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.32);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(99, 102, 241, 0.6);
+  background: rgba(59, 130, 246, 0.6);
 }

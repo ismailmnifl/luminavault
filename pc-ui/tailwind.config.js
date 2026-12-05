@@ -5,10 +5,10 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        sans: ["Poppins", "ui-sans-serif", "system-ui", "sans-serif"],
+        sans: ["Inter", "ui-sans-serif", "system-ui", "sans-serif"],
       },
       boxShadow: {
-        glow: "0 0 30px -8px rgba(99, 102, 241, 0.35)",
+        glow: "0 4px 24px -6px rgba(59, 130, 246, 0.38)",
       },
     },
   },

@@ -10,6 +10,8 @@ struct ActivePlaybackItem: Identifiable {
     let fileHint: String
     let subtitleUrl: String?
     let hasSubtitles: Bool
+    var introStart: Double? = nil
+    var introEnd: Double? = nil
     let seriesContext: SeriesGroup?
     let seasonKey: String?
 }
@@ -88,7 +90,9 @@ struct WatchView: View {
                                 resumeAt: mv.watchProgress ?? 0,
                                 fileHint: mv.filename,
                                 subtitleUrl: mv.subtitleUrl,
-                                hasSubtitles: mv.hasSubtitles ?? false
+                                hasSubtitles: mv.hasSubtitles ?? false,
+                                introStart: mv.introStart,
+                                introEnd: mv.introEnd
                             )
                         }
                     },
@@ -113,6 +117,8 @@ struct WatchView: View {
                                 fileHint: ep.filename,
                                 subtitleUrl: ep.subtitleUrl,
                                 hasSubtitles: ep.hasSubtitles ?? false,
+                                introStart: ep.introStart,
+                                introEnd: ep.introEnd,
                                 seriesContext: series,
                                 seasonKey: seasonKey
                             )
@@ -145,8 +151,8 @@ struct WatchView: View {
     private var topHeaderBar: some View {
         HStack(spacing: 14) {
             Text("Watch")
-                .font(.title2.weight(.bold))
-                .foregroundStyle(Color.lvIndigo)
+                .font(.system(size: 24, weight: .bold))
+                .foregroundStyle(Color.lvText)
 
             Spacer()
 
@@ -184,7 +190,7 @@ struct WatchView: View {
                 } label: {
                     Image(systemName: searchOpen ? "xmark" : "magnifyingglass")
                         .font(.system(size: 18, weight: .medium))
-                        .foregroundStyle(searchOpen ? Color.lvIndigo : Color.lvText)
+                        .foregroundStyle(searchOpen ? Color.lvPrimary : Color.lvText)
                         .padding(6)
                 }
             }
@@ -238,7 +244,7 @@ struct WatchView: View {
                         HStack(spacing: 12) {
                             Image(systemName: "play.circle.fill")
                                 .font(.title)
-                                .foregroundStyle(Color.lvIndigo)
+                                .foregroundStyle(Color.lvPrimary)
 
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(offItem.title)
@@ -333,11 +339,11 @@ struct WatchView: View {
                             .font(.caption.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 9)
-                            .background(subTab == val ? Color.lvIndigo : Color.lvCard.opacity(0.65))
+                            .background(subTab == val ? Color.lvPrimary : Color.lvCard.opacity(0.65))
                             .foregroundStyle(subTab == val ? .white : Color.lvText)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12)
-                                    .stroke(subTab == val ? Color.lvIndigo : Color.lvBorder, lineWidth: 1)
+                                    .stroke(subTab == val ? Color.lvPrimary : Color.lvBorder, lineWidth: 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
@@ -427,7 +433,7 @@ struct WatchView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("CONTINUE WATCHING")
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(Color.lvIndigo)
+                .foregroundStyle(Color.lvPrimary)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
@@ -449,7 +455,7 @@ struct WatchView: View {
                                     )
 
                                 ProgressView(value: pct)
-                                    .tint(Color.lvIndigo)
+                                    .tint(Color.lvPrimary)
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 14))
 
@@ -505,7 +511,7 @@ struct WatchView: View {
                     } else {
                         Image(systemName: "film")
                             .font(.system(size: 30))
-                            .foregroundStyle(Color.lvIndigo)
+                            .foregroundStyle(Color.lvPrimary)
                     }
                 }
                 .clipped()
@@ -577,6 +583,8 @@ struct WatchView: View {
         fileHint: String,
         subtitleUrl: String? = nil,
         hasSubtitles: Bool = false,
+        introStart: Double? = nil,
+        introEnd: Double? = nil,
         seriesContext: SeriesGroup? = nil,
         seasonKey: String? = nil
     ) {
@@ -588,6 +596,8 @@ struct WatchView: View {
             fileHint: fileHint,
             subtitleUrl: subtitleUrl,
             hasSubtitles: hasSubtitles,
+            introStart: introStart,
+            introEnd: introEnd,
             seriesContext: seriesContext,
             seasonKey: seasonKey
         )
@@ -638,7 +648,7 @@ struct OfflineDownloadsSheet: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "play.circle.fill")
                                     .font(.title2)
-                                    .foregroundStyle(Color.lvIndigo)
+                                    .foregroundStyle(Color.lvPrimary)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.title)
                                         .font(.caption.weight(.semibold))
@@ -789,9 +799,7 @@ struct MovieDetailSheet: View {
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(
-                                LinearGradient(colors: [Color.lvIndigo, Color.lvCyan.opacity(0.9)], startPoint: .leading, endPoint: .trailing)
-                            )
+                            .background(LinearGradient.lvPrimary)
                             .foregroundStyle(.white)
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -879,8 +887,8 @@ struct MovieDetailSheet: View {
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(movie.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
-                            .foregroundStyle(movie.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
+                            .background(movie.mediaKind == kind ? Color.lvPrimary.opacity(0.25) : Color.lvSurface)
+                            .foregroundStyle(movie.mediaKind == kind ? Color.lvPrimary : Color.lvMuted)
                             .clipShape(Capsule())
                         }
                         Spacer()
@@ -1021,9 +1029,7 @@ struct SeriesDetailSheet: View {
                             .font(.subheadline.weight(.bold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 13)
-                            .background(
-                                LinearGradient(colors: [Color.lvIndigo, Color.lvCyan.opacity(0.9)], startPoint: .leading, endPoint: .trailing)
-                            )
+                            .background(LinearGradient.lvPrimary)
                             .foregroundStyle(.white)
                             .clipShape(RoundedRectangle(cornerRadius: 16))
                         }
@@ -1038,7 +1044,7 @@ struct SeriesDetailSheet: View {
                                 .font(.caption.weight(.bold))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
-                                .background(activeSeason == sKey ? Color.lvIndigo : Color.lvSurface)
+                                .background(activeSeason == sKey ? Color.lvPrimary : Color.lvSurface)
                                 .foregroundStyle(activeSeason == sKey ? .white : Color.lvText)
                                 .clipShape(Capsule())
                             }
@@ -1059,8 +1065,8 @@ struct SeriesDetailSheet: View {
                                             Text("E\(ep.episodeNumber ?? 1)")
                                                 .font(.caption.weight(.bold))
                                                 .frame(width: 36, height: 36)
-                                                .background(ep.watchCompleted == true ? Color.lvEmerald.opacity(0.18) : Color.lvIndigo.opacity(0.16))
-                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvIndigo)
+                                                .background(ep.watchCompleted == true ? Color.lvEmerald.opacity(0.18) : Color.lvPrimary.opacity(0.16))
+                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvPrimary)
                                                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                                             VStack(alignment: .leading, spacing: 3) {
@@ -1086,7 +1092,7 @@ struct SeriesDetailSheet: View {
                                                 } else if prog > 10 {
                                                     Text("Resume at \(formatWatchTime(prog))")
                                                         .font(.caption2)
-                                                        .foregroundStyle(Color.lvIndigo)
+                                                        .foregroundStyle(Color.lvPrimary)
                                                 } else {
                                                     Text(ep.filename)
                                                         .font(.caption2)
@@ -1099,12 +1105,12 @@ struct SeriesDetailSheet: View {
 
                                             Image(systemName: ep.watchCompleted == true ? "checkmark.circle.fill" : "play.circle.fill")
                                                 .font(.title3)
-                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvIndigo)
+                                                .foregroundStyle(ep.watchCompleted == true ? Color.lvEmerald : Color.lvPrimary)
                                         }
 
                                         if pct > 0 {
                                             ProgressView(value: pct)
-                                                .tint(Color.lvIndigo)
+                                                .tint(Color.lvPrimary)
                                         }
                                     }
                                 }
@@ -1162,8 +1168,8 @@ struct SeriesDetailSheet: View {
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(series.mediaKind == kind ? Color.lvIndigo.opacity(0.25) : Color.lvSurface)
-                            .foregroundStyle(series.mediaKind == kind ? Color.lvIndigo : Color.lvMuted)
+                            .background(series.mediaKind == kind ? Color.lvPrimary.opacity(0.25) : Color.lvSurface)
+                            .foregroundStyle(series.mediaKind == kind ? Color.lvPrimary : Color.lvMuted)
                             .clipShape(Capsule())
                         }
                         Spacer()
@@ -1244,7 +1250,7 @@ private enum WebVTTParser {
     }
 }
 
-// MARK: - Full-Screen Video Player (Offline + Direct + HLS + AirPlay + PiP + Subtitles)
+// MARK: - Full-Screen Video Player (Smart HLS, Tracks, Quality, HDR Tone-Map, Skip Intro & SyncPlay)
 struct WatchPlayerView: View {
     let item: ActivePlaybackItem
     let onSwitchEpisode: (ActivePlaybackItem) -> Void
@@ -1252,6 +1258,12 @@ struct WatchPlayerView: View {
 
     @State private var player: AVPlayer? = nil
     @State private var transcode = false
+    @State private var hlsMode = "auto"
+    @State private var quality = "original"
+    @State private var selectedAudioTrack = 0
+    @State private var toneMap = false
+    @State private var tracksInfo: MovieTracksResponse? = nil
+
     @State private var isPlayingOffline = false
     @State private var activeHLSPlaylist: String? = nil
     @State private var timeObserver: Any? = nil
@@ -1262,6 +1274,10 @@ struct WatchPlayerView: View {
 
     @State private var subtitleCues: [SubtitleCue] = []
     @State private var subtitlesEnabled = true
+
+    @State private var syncPlayRoom: SyncPlayRoom? = nil
+    @State private var showJoinSyncPlay = false
+    @State private var joinCodeInput = ""
 
     private var nextEpisode: (EpisodeItem, String)? {
         guard let series = item.seriesContext, let sKey = item.seasonKey else { return nil }
@@ -1282,6 +1298,11 @@ struct WatchPlayerView: View {
     private var activeSubtitleText: String? {
         guard subtitlesEnabled, !subtitleCues.isEmpty else { return nil }
         return subtitleCues.first(where: { currentSec >= $0.start && currentSec <= $0.end })?.text
+    }
+
+    private var showSkipIntro: Bool {
+        guard let s = item.introStart, let e = item.introEnd else { return false }
+        return currentSec >= s && currentSec < e
     }
 
     var body: some View {
@@ -1307,7 +1328,7 @@ struct WatchPlayerView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 16)
                             .padding(.vertical, 9)
-                            .background(Color.lvIndigo)
+                            .background(Color.lvPrimary)
                             .foregroundStyle(.white)
                             .clipShape(Capsule())
 
@@ -1350,6 +1371,36 @@ struct WatchPlayerView: View {
                 .allowsHitTesting(false)
             }
 
+            if showSkipIntro, let introEnd = item.introEnd {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            if transcode {
+                                Task { await setupPlayer(startAt: introEnd) }
+                            } else {
+                                player?.seek(to: CMTime(seconds: introEnd, preferredTimescale: 1))
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "forward.fill")
+                                Text("Skip Intro")
+                            }
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.lvPrimary)
+                            .foregroundStyle(.white)
+                            .clipShape(Capsule())
+                            .shadow(radius: 6)
+                        }
+                        .padding(.trailing, 20)
+                        .padding(.bottom, 78)
+                    }
+                }
+            }
+
             VStack {
                 HStack(spacing: 8) {
                     Button {
@@ -1374,6 +1425,16 @@ struct WatchPlayerView: View {
 
                     Spacer()
 
+                    if let room = syncPlayRoom {
+                        Text("Sync: \(room.code)")
+                            .font(.caption2.weight(.bold).monospaced())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color.lvEmerald.opacity(0.25))
+                            .foregroundStyle(Color.lvEmerald)
+                            .clipShape(Capsule())
+                    }
+
                     if !subtitleCues.isEmpty {
                         Button {
                             subtitlesEnabled.toggle()
@@ -1385,6 +1446,82 @@ struct WatchPlayerView: View {
                                 .background(subtitlesEnabled ? Color.lvCyan : Color.white.opacity(0.15))
                                 .foregroundStyle(subtitlesEnabled ? .black : .white)
                                 .clipShape(Capsule())
+                        }
+                    }
+
+                    if !isPlayingOffline {
+                        Menu {
+                            Menu("Quality (\(quality))") {
+                                ForEach(["original", "1080p", "720p", "480p"], id: \.self) { q in
+                                    Button {
+                                        quality = q
+                                        if q != "original" { transcode = true }
+                                        Task { await setupPlayer(startAt: currentSec) }
+                                    } label: {
+                                        Label(q, systemImage: quality == q ? "checkmark" : "film")
+                                    }
+                                }
+                            }
+
+                            if let audios = tracksInfo?.audioTracks, audios.count > 1 {
+                                Menu("Audio Track") {
+                                    ForEach(audios) { tr in
+                                        Button {
+                                            selectedAudioTrack = tr.index
+                                            transcode = true
+                                            Task { await setupPlayer(startAt: currentSec) }
+                                        } label: {
+                                            Label(tr.title, systemImage: selectedAudioTrack == tr.index ? "checkmark" : "speaker.wave.2")
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let subs = tracksInfo?.subtitleTracks, !subs.isEmpty {
+                                Menu("Embedded Subtitles") {
+                                    ForEach(subs) { st in
+                                        Button(st.title) {
+                                            Task {
+                                                if let vtt = await APIClient.shared.fetchSubtitles(pathOrURL: "/api/movies/\(item.id)/subtitles?track=\(st.index)") {
+                                                    subtitleCues = WebVTTParser.parse(vtt)
+                                                    subtitlesEnabled = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Button {
+                                toneMap.toggle()
+                                transcode = true
+                                Task { await setupPlayer(startAt: currentSec) }
+                            } label: {
+                                Label(toneMap ? "HDR → SDR: ON" : "HDR → SDR: OFF", systemImage: "sun.max")
+                            }
+
+                            Divider()
+
+                            Button {
+                                Task {
+                                    syncPlayRoom = try? await APIClient.shared.createSyncPlay(movieId: item.id)
+                                }
+                            } label: {
+                                Label("Start SyncPlay Room", systemImage: "person.2.wave.2")
+                            }
+
+                            Button {
+                                showJoinSyncPlay = true
+                            } label: {
+                                Label("Join SyncPlay Code", systemImage: "number")
+                            }
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.white)
+                                .padding(8)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Circle())
                         }
                     }
 
@@ -1404,7 +1541,7 @@ struct WatchPlayerView: View {
                         .font(.caption2.weight(.bold))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(transcode ? Color.lvIndigo : Color.white.opacity(0.15))
+                        .background(transcode ? Color.lvPrimary : Color.white.opacity(0.15))
                         .foregroundStyle(.white)
                         .clipShape(Capsule())
                     }
@@ -1423,6 +1560,8 @@ struct WatchPlayerView: View {
                                         fileHint: nextEp.filename,
                                         subtitleUrl: nextEp.subtitleUrl,
                                         hasSubtitles: nextEp.hasSubtitles ?? false,
+                                        introStart: nextEp.introStart,
+                                        introEnd: nextEp.introEnd,
                                         seriesContext: item.seriesContext,
                                         seasonKey: nextS
                                     )
@@ -1436,7 +1575,7 @@ struct WatchPlayerView: View {
                             .font(.caption2.weight(.bold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.lvIndigo)
+                            .background(Color.lvPrimary)
                             .foregroundStyle(.white)
                             .clipShape(Capsule())
                         }
@@ -1448,12 +1587,51 @@ struct WatchPlayerView: View {
                 Spacer()
             }
         }
+        .alert("Join SyncPlay Room", isPresented: $showJoinSyncPlay) {
+            TextField("Room Code", text: $joinCodeInput)
+                .textInputAutocapitalization(.characters)
+            Button("Join") {
+                let code = joinCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !code.isEmpty else { return }
+                Task {
+                    syncPlayRoom = try? await APIClient.shared.getSyncPlay(code: code)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .task(id: syncPlayRoom?.code) {
+            guard let code = syncPlayRoom?.code else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if let room = try? await APIClient.shared.getSyncPlay(code: code) {
+                    syncPlayRoom = room
+                    if let p = player {
+                        let livePos = room.livePosition ?? room.position
+                        if !transcode && abs(currentSec - livePos) > 2.5 {
+                            await p.seek(to: CMTime(seconds: livePos, preferredTimescale: 1))
+                        }
+                        if room.playing && p.timeControlStatus == .paused { p.play() }
+                        if !room.playing && p.timeControlStatus != .paused { p.pause() }
+                    }
+                }
+            }
+        }
         .task(id: item.id) {
             isPlayingOffline = OfflineManager.shared.localVideoURL(for: item.id) != nil
-            let needsTx = !isPlayingOffline && ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
-                item.fileHint.lowercased().hasSuffix(".\($0)")
+            if !isPlayingOffline {
+                tracksInfo = try? await APIClient.shared.getMovieTracks(movieId: item.id)
+                if let rec = tracksInfo?.recommendedMode, rec != "direct" {
+                    hlsMode = rec
+                    transcode = true
+                } else {
+                    transcode = ["mkv", "avi", "wmv", "flv", "ts", "mts", "webm"].contains {
+                        item.fileHint.lowercased().hasSuffix(".\($0)")
+                    }
+                }
+            } else {
+                transcode = false
             }
-            transcode = needsTx
+
             subtitleCues = []
             if let localSub = OfflineManager.shared.localSubtitleText(for: item.id) {
                 subtitleCues = WebVTTParser.parse(localSub)
@@ -1485,7 +1663,14 @@ struct WatchPlayerView: View {
                 isPlayingOffline = false
                 let url: URL?
                 if transcode {
-                    let res = try await APIClient.shared.startHLS(movieId: item.id, startAt: startAt)
+                    let res = try await APIClient.shared.startHLS(
+                        movieId: item.id,
+                        startAt: startAt,
+                        mode: hlsMode,
+                        quality: quality,
+                        audioTrack: selectedAudioTrack,
+                        toneMap: toneMap
+                    )
                     activeHLSPlaylist = res.playlistUrl
                     url = APIClient.shared.authenticatedURL(for: res.playlistUrl)
                 } else {

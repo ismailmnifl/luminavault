@@ -1,0 +1,48 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    font-family: "Poppins", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+.safe-top {
+  padding-top: max(12px, env(safe-area-inset-top));
+}
+
+.safe-bottom {
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+}
+
+.ios-glass {
+  @apply bg-white/85 dark:bg-[#0c1220]/90 backdrop-blur-2xl border border-slate-200/80 dark:border-slate-800/80;
+}
+
+.ios-card {
+  @apply bg-white dark:bg-[#111827] border border-slate-200/80 dark:border-slate-800/80 rounded-3xl shadow-sm transition-all duration-200;
+}
+
+.primary-btn,
+.gold-btn {
+  @apply bg-indigo-600 hover:bg-indigo-500 text-white font-semibold shadow-glow active:scale-[0.98] transition-all;
+}
+
+.primary-pill-active,
+.gold-pill-active {
+  @apply bg-indigo-600 text-white font-semibold shadow-glow;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

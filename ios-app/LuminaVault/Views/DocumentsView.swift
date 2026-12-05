@@ -237,6 +237,7 @@ struct DocumentsView: View {
                 HStack(spacing: 8) {
                     ForEach([
                         ("library", "All Docs", "doc.fill"),
+                        ("phone", "Phone Uploads", "iphone"),
                         ("favorites", "Favorites", "heart.fill"),
                         ("recent", "Recent", "clock")
                     ], id: \.0) { val, title, icon in
@@ -544,7 +545,7 @@ struct DocumentsView: View {
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if (try? await APIClient.shared.uploadDocument(fileURL: url, folderName: "Documents")) != nil {
+            if (try? await APIClient.shared.uploadDocument(fileURL: url, folderName: "Phone Uploads")) != nil {
                 uploaded += 1
             }
         }

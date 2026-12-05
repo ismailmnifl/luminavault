@@ -151,10 +151,11 @@ export const api = {
     });
     return request(`/api/documents?${qs.toString()}`);
   },
-  uploadDocuments: (files, folderName = "Documents") => {
+  uploadDocuments: (files, folderName = "Documents", drive = null) => {
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("files", f));
     if (folderName) fd.append("folder_name", folderName);
+    if (drive) fd.append("drive", drive);
     return request("/api/documents/upload", { method: "POST", body: fd });
   },
   revealDocument: (id) => request(`/api/documents/${id}/reveal`, { method: "POST" }),

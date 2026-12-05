@@ -30,6 +30,7 @@ import {
   HardDrive,
   ArrowUp,
   Square,
+  Smartphone,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -94,6 +95,9 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   const [scanStatus, setScanStatus] = useState({ scanning: false, scanned_files: 0, new_docs: 0 });
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [uploadDrive, setUploadDrive] = useState("");
+  const [uploadFolder, setUploadFolder] = useState("Documents");
 
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [browseOpen, setBrowseOpen] = useState(false);
@@ -264,8 +268,9 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
     if (!files?.length) return;
     setUploading(true);
     try {
-      const res = await api.uploadDocuments(files, "Documents");
-      onToast?.(`Saved ${res.uploaded} document(s) to LuminaVaultBackups\\Documents`, "success");
+      const res = await api.uploadDocuments(files, uploadFolder.trim() || "Documents", uploadDrive || null);
+      onToast?.(`Saved ${res.uploaded} document(s) to ${res.destination || "LuminaVaultBackups"}`, "success");
+      setUploadModalOpen(false);
       loadData();
       onDocumentsChanged?.();
     } catch (err) {
@@ -535,7 +540,13 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
             className="hidden"
           />
           <button
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (!uploadDrive && drives.length > 0) {
+                const pref = drives.find((d) => d.mountpoint?.toUpperCase().startsWith("D")) || drives[0];
+                setUploadDrive(pref.mountpoint);
+              }
+              setUploadModalOpen(true);
+            }}
             disabled={uploading}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
           >
@@ -615,6 +626,7 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
         <div className="flex flex-wrap items-center gap-5">
           {[
             { id: "library", label: `All Docs (${total})`, icon: FileText },
+            { id: "phone", label: "Phone Uploads", icon: Smartphone },
             { id: "favorites", label: "Favorites", icon: Heart },
             { id: "recent", label: "Recent", icon: Clock },
             { id: "archive", label: "Archive", icon: Archive },
@@ -1083,6 +1095,75 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                   Scan This Folder ({browsePath})
                 </button>
               </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Upload Destination Modal */}
+      {uploadModalOpen &&
+        createPortal(
+          <div onClick={() => setUploadModalOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+            <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-[#3B82F6]" /> Upload Documents
+                </h3>
+                <button onClick={() => setUploadModalOpen(false)} className="p-1 rounded-lg text-[#94A3B8] hover:text-slate-900 dark:hover:text-white">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#94A3B8] mb-1.5">
+                    Destination Drive
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {drives.map((d) => (
+                      <button
+                        key={d.mountpoint}
+                        type="button"
+                        onClick={() => setUploadDrive(d.mountpoint)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
+                          uploadDrive.toUpperCase() === d.mountpoint.toUpperCase()
+                            ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
+                            : "border-slate-200 dark:border-[#374151]"
+                        }`}
+                      >
+                        <HardDrive className="w-3 h-3" />
+                        {d.mountpoint} ({d.free_gb} GB free)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-[#94A3B8] mb-1.5">
+                    Folder Name (inside LuminaVaultBackups)
+                  </label>
+                  <input
+                    value={uploadFolder}
+                    onChange={(e) => setUploadFolder(e.target.value)}
+                    placeholder="Documents"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+                  />
+                </div>
+
+                <p className="text-[11px] text-[#94A3B8] font-mono truncate">
+                  Path: {(uploadDrive || "D:\\").replace(/\\$/, "")}\LuminaVaultBackups\{uploadFolder.trim() || "Documents"}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+                className="w-full py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-2"
+              >
+                {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                {uploading ? "Uploading..." : "Choose Files & Upload"}
+              </button>
             </div>
           </div>,
           document.body

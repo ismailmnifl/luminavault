@@ -2280,7 +2280,7 @@ async def upload_media_from_pc_browser(
         res = _finalize_uploaded_file(dest_path, base_folder_dir, safe_folder, "PC Browser", None, background_tasks)
         uploaded.append(res)
 
-    return {"uploaded": len(uploaded), "items": uploaded}
+    return {"uploaded": len(uploaded), "items": uploaded, "destination": str(dest_dir)}
 
 
 @app.post("/api/media/download-zip")
@@ -3178,6 +3178,10 @@ def list_documents_api(
         clauses.append("deleted_at IS NULL")
         clauses.append("is_archived = 0")
         clauses.append("is_favorite = 1")
+    elif view == "phone":
+        clauses.append("deleted_at IS NULL")
+        clauses.append("is_archived = 0")
+        clauses.append("source_label = 'Phone Uploads'")
     else:
         clauses.append("deleted_at IS NULL")
         clauses.append("is_archived = 0")
@@ -3223,9 +3227,18 @@ async def upload_documents_api(
     files: List[UploadFile] = File(...),
     folder_name: Optional[str] = Form(None),
     x_folder_name: Optional[str] = Header(None),
+    drive: Optional[str] = Form(None),
+    x_drive: Optional[str] = Header(None),
 ):
     default_drv = _pick_largest_drive()
-    chosen_drive = str(get_setting("default_upload_drive", default_drv) or default_drv)
+    requested_drv = (drive or x_drive or "").strip()
+    if requested_drv and len(requested_drv) == 2 and requested_drv[1] == ":":
+        requested_drv = requested_drv + "\\"
+    chosen_drive = (
+        requested_drv
+        if requested_drv and Path(requested_drv).exists()
+        else str(get_setting("default_upload_drive", default_drv) or default_drv)
+    )
     chosen_folder = _clean_label(folder_name or x_folder_name or "Documents", "Documents")
     safe_folder = "".join(c for c in chosen_folder if c not in '<>:"/\\|?*').strip() or "Documents"
 
@@ -3250,7 +3263,7 @@ async def upload_documents_api(
         doc_id = documents_manager.index_single_document(dest_path, source_label=safe_folder)
         uploaded.append({"id": doc_id, "filename": dest_path.name, "duplicate": False})
 
-    return {"uploaded": len(uploaded), "items": uploaded}
+    return {"uploaded": len(uploaded), "items": uploaded, "destination": str(dest_dir)}
 
 
 @app.api_route("/api/documents/{doc_id}/file", methods=["GET", "HEAD"])

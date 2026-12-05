@@ -1300,7 +1300,7 @@ struct LibraryView: View {
                         .foregroundStyle(Color.lvCyan)
                         .clipShape(Capsule())
                         .padding(5)
-                } else if stackCount > 1 && !selectMode {
+                } else if let stackItems, stackCount > 1 && !selectMode {
                     Button {
                         activeStack = StackSelection(items: stackItems)
                     } label: {

@@ -152,7 +152,17 @@ struct LibraryView: View {
 
     var body: some View {
         NavigationStack {
-            rootContent
+            withLifecycleHooks(
+                withLibrarySheets(
+                    withPickersAndCovers(rootContent)
+                )
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func withPickersAndCovers<Content: View>(_ content: Content) -> some View {
+        content
             .photosPicker(isPresented: $showPhotosPicker, selection: $pickedItems, maxSelectionCount: 25, matching: .any(of: [.images, .videos]))
             .onChange(of: pickedItems) { _, newItems in
                 guard !newItems.isEmpty else { return }
@@ -182,6 +192,11 @@ struct LibraryView: View {
                     onDeleted: { handleLightboxDeleted($0, fromMemories: true) }
                 )
             }
+    }
+
+    @ViewBuilder
+    private func withLibrarySheets<Content: View>(_ content: Content) -> some View {
+        content
             .sheet(isPresented: $showPlacesMap) { PlacesMapSheet() }
             .sheet(isPresented: $showDuplicatesCleaner) {
                 DuplicatesCleanerSheet { Task { await loadPage(reset: true) } }
@@ -225,6 +240,11 @@ struct LibraryView: View {
             .sheet(isPresented: $showYearInReview) {
                 YearInReviewSheet()
             }
+    }
+
+    @ViewBuilder
+    private func withLifecycleHooks<Content: View>(_ content: Content) -> some View {
+        content
             .task {
                 await applyExternalRouting()
                 await loadSources()
@@ -252,7 +272,6 @@ struct LibraryView: View {
                     await loadPage(reset: true)
                 }
             }
-        }
     }
 
     private func handleLightboxDeleted(_ deletedId: Int, fromMemories: Bool = false) {

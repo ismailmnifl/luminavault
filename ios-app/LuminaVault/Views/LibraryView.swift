@@ -14,6 +14,11 @@ private struct DateMediaSection: Identifiable {
     let items: [MediaItem]
 }
 
+private struct StackSelection: Identifiable {
+    let id = UUID()
+    let items: [MediaItem]
+}
+
 struct LibraryView: View {
     let pcOnline: Bool
     @Binding var externalSearchQuery: String
@@ -63,7 +68,7 @@ struct LibraryView: View {
     @State private var showBulkMetadata = false
     @State private var showShareSheet = false
     @State private var showYearInReview = false
-    @State private var activeStackItems: [MediaItem]? = nil
+    @State private var activeStack: StackSelection? = nil
     @State private var startSlideshowOnOpen = false
 
     @State private var scrubbingSectionTitle: String? = nil
@@ -225,9 +230,9 @@ struct LibraryView: View {
                     Task { await loadPage(reset: true) }
                 }
             }
-            .sheet(item: $activeStackItems) { stackItems in
-                PhotoStackSheet(items: stackItems) { target in
-                    activeStackItems = nil
+            .sheet(item: $activeStack) { stack in
+                PhotoStackSheet(items: stack.items) { target in
+                    activeStack = nil
                     lightboxItem = target
                 }
             }
@@ -1297,7 +1302,7 @@ struct LibraryView: View {
                         .padding(5)
                 } else if stackCount > 1 && !selectMode {
                     Button {
-                        activeStackItems = stackItems
+                        activeStack = StackSelection(items: stackItems)
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "square.stack.3d.up")

@@ -863,6 +863,7 @@ class DocDeleteReq(BaseModel):
 
 class DocScourReq(BaseModel):
     drives: Optional[List[str]] = None
+    paths: Optional[List[str]] = None
 
 
 # ---------------- Helper Functions ----------------
@@ -958,6 +959,7 @@ def _format_doc_row(row: Dict[str, Any]) -> Dict[str, Any]:
         "id": row["id"],
         "filename": row["filename"],
         "source_label": _clean_label(row["source_label"], row["source_label"]),
+        "drive_root": row.get("drive_root"),
         "doc_category": row["doc_category"],
         "extension": row["extension"],
         "file_size": row["file_size"],
@@ -3118,7 +3120,19 @@ def list_document_sources():
             ORDER BY count DESC
             """
         ).fetchall()
-    return {"sources": [{"source_label": _clean_label(r["source_label"], r["source_label"]), "count": r["count"]} for r in rows]}
+        drive_rows = conn.execute(
+            """
+            SELECT UPPER(drive_root) AS drive_root, COUNT(*) AS count
+            FROM documents
+            WHERE deleted_at IS NULL AND is_archived = 0
+            GROUP BY UPPER(drive_root)
+            ORDER BY count DESC
+            """
+        ).fetchall()
+    return {
+        "sources": [{"source_label": _clean_label(r["source_label"], r["source_label"]), "count": r["count"]} for r in rows],
+        "drives": [{"drive_root": r["drive_root"], "count": r["count"]} for r in drive_rows if r["drive_root"]],
+    }
 
 
 @app.get("/api/documents/duplicates")
@@ -3130,14 +3144,24 @@ def list_duplicate_documents():
 
 @app.post("/api/documents/scour")
 def scour_documents_api(background_tasks: BackgroundTasks, req: Optional[DocScourReq] = None):
-    background_tasks.add_task(documents_manager.scour_pc_for_documents, req.drives if req else None)
+    if documents_manager.get_doc_scan_status().get("scanning"):
+        return {"status": "already_scanning"}
+    targets = (req.paths or req.drives) if req else None
+    background_tasks.add_task(documents_manager.scour_pc_for_documents, targets)
     return {"status": "document_scour_started"}
+
+
+@app.post("/api/documents/scour/stop")
+def stop_scour_documents_api():
+    st = documents_manager.request_doc_scan_stop()
+    return {"status": "stopping", **st}
 
 
 @app.get("/api/documents")
 def list_documents_api(
     category: str = Query("all"),
     source_label: Optional[str] = Query(None),
+    drive_root: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     sort: str = Query("newest"),
     view: str = Query("library"),
@@ -3162,6 +3186,10 @@ def list_documents_api(
     if category and category != "all":
         clauses.append("doc_category = ?")
         params.append(category)
+    if drive_root and drive_root.strip():
+        drv = drive_root.strip().rstrip("/\\") + "\\"
+        clauses.append("UPPER(drive_root) = UPPER(?)")
+        params.append(drv)
     if source_label and source_label != "All":
         clauses.append("source_label = ?")
         params.append(_clean_label(source_label, source_label))

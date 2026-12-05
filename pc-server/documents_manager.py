@@ -10,8 +10,12 @@ from typing import Any, Dict, List, Optional, Set
 
 import psutil
 
-from config import IGNORED_DIR_NAMES
+from config import DATA_DIR, IGNORED_DIR_NAMES
 from database import db_session
+
+_WIN_REPARSE_MOUNT_POINT = 0xA0000003
+_WIN_REPARSE_SYMLINK = 0xA000000C
+_WIN_CLOUD_PLACEHOLDER_ATTRS = 0x00400000 | 0x00040000 | 0x00001000
 
 DOC_CATEGORY_EXTENSIONS: Dict[str, Set[str]] = {
     "pdf": {".pdf"},
@@ -34,11 +38,20 @@ EXT_TO_CATEGORY: Dict[str, str] = {
     ext: cat for cat, exts in DOC_CATEGORY_EXTENSIONS.items() for ext in exts
 }
 
+# Ignore system junctions, game libraries, and dev caches that trigger WinError 5 or bloat index
 EXTRA_DOC_IGNORED_DIRS = IGNORED_DIR_NAMES | {
     "venv", ".venv", "env", "site-packages", "dist", "build",
-    "luminavault", "temp_chunks", "thumbs", "vault_thumbs",
+    "temp_chunks", "thumbs", "vault_thumbs",
     "faces", "movie_posters", "ai_models", "cache", "logs",
     "$windows.~bt", "recovery", "perflogs", "msocache",
+    "documents and settings", "all users", "default user",
+    "application data", "local settings", "my documents",
+    "nethood", "net hood", "printhood", "print hood",
+    "recent", "sendto", "start menu", "templates",
+    "intel", "nvidia", "amd", "windowsapps", "xboxgames",
+    "steamlibrary", "epic games", "riot games", "onedrivetemp",
+    "target", ".gradle", ".m2", ".cargo", ".npm", ".nuget",
+    "$recycle.bin", "system volume information",
 }
 
 _doc_scan_lock = threading.Lock()
@@ -48,6 +61,7 @@ _doc_scan_state: Dict[str, Any] = {
     "scanned_files": 0,
     "new_docs": 0,
     "current_path": "",
+    "target": "",
     "last_completed_at": None,
     "last_error": None,
 }
@@ -62,24 +76,48 @@ def request_doc_scan_stop() -> Dict[str, Any]:
     return dict(_doc_scan_state)
 
 
-def _compute_doc_hash(file_path: Path) -> str:
-    size = file_path.stat().st_size
-    h = hashlib.sha256()
-    if size <= 40 * 1024 * 1024:
+def _is_cloud_placeholder(file_path: Path) -> bool:
+    """Detect Windows OneDrive / cloud-only files so reading bytes won't stall on download."""
+    if os.name != "nt":
+        return False
+    try:
+        attrs = getattr(os.stat(file_path, follow_symlinks=False), "st_file_attributes", 0)
+        return bool(attrs & _WIN_CLOUD_PLACEHOLDER_ATTRS)
+    except Exception:
+        return False
+
+
+def _compute_doc_hash(file_path: Path, cloud_placeholder: bool = False) -> str:
+    try:
+        st = file_path.stat()
+        size = st.st_size
+        if cloud_placeholder:
+            return f"stat_{size}_{int(st.st_mtime)}"
+        h = hashlib.sha256()
+        if size <= 40 * 1024 * 1024:
+            with open(file_path, "rb") as f:
+                while chunk := f.read(1024 * 1024):
+                    h.update(chunk)
+            return h.hexdigest()
+        h.update(str(size).encode("utf-8"))
         with open(file_path, "rb") as f:
-            while chunk := f.read(1024 * 1024):
-                h.update(chunk)
-        return h.hexdigest()
-    h.update(str(size).encode("utf-8"))
-    with open(file_path, "rb") as f:
-        h.update(f.read(2 * 1024 * 1024))
-        f.seek(max(0, size - 2 * 1024 * 1024))
-        h.update(f.read(2 * 1024 * 1024))
-    return f"fast_{h.hexdigest()}"
+            h.update(f.read(2 * 1024 * 1024))
+            f.seek(max(0, size - 2 * 1024 * 1024))
+            h.update(f.read(2 * 1024 * 1024))
+        return f"fast_{h.hexdigest()}"
+    except Exception:
+        # Fallback to stat hash if file is locked by Word/OneDrive/System
+        try:
+            st = file_path.stat()
+            return f"stat_{st.st_size}_{int(st.st_mtime)}"
+        except Exception:
+            return f"name_{file_path.name}"
 
 
-def _extract_document_text(file_path: Path, ext: str) -> str:
+def _extract_document_text(file_path: Path, ext: str, cloud_placeholder: bool = False) -> str:
     """Lightweight text extraction for search using Python stdlib (+ pypdf if installed)."""
+    if cloud_placeholder:
+        return ""
     try:
         if ext in DOC_CATEGORY_EXTENSIONS["text"] or ext in {".csv", ".tsv"}:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -127,88 +165,146 @@ def _extract_document_text(file_path: Path, ext: str) -> str:
 
 def _get_excluded_prefixes() -> List[str]:
     prefixes: List[str] = []
+    try:
+        prefixes.append(str(DATA_DIR.resolve()).lower())
+    except Exception:
+        prefixes.append(str(DATA_DIR).lower())
     with db_session() as conn:
         for r in conn.execute("SELECT path FROM excluded_folders").fetchall():
-            prefixes.append(str(Path(r["path"]).resolve()).lower())
+            try:
+                prefixes.append(str(Path(r["path"]).resolve()).lower())
+            except Exception:
+                prefixes.append(str(r["path"]).lower())
         for r in conn.execute("SELECT path FROM watched_folders WHERE is_private = 1").fetchall():
-            prefixes.append(str(Path(r["path"]).resolve()).lower())
+            try:
+                prefixes.append(str(Path(r["path"]).resolve()).lower())
+            except Exception:
+                prefixes.append(str(r["path"]).lower())
     return prefixes
 
 
-def _is_excluded(path: Path, prefixes: List[str]) -> bool:
-    p = str(path.resolve()).lower()
-    return any(p == pref or p.startswith(pref + os.sep) or p.startswith(pref + "/") for pref in prefixes)
+def _is_reparse_junction_or_symlink(full_path: str) -> bool:
+    if os.path.islink(full_path):
+        return True
+    if os.name == "nt":
+        try:
+            st = os.stat(full_path, follow_symlinks=False)
+            tag = getattr(st, "st_reparse_tag", 0)
+            if tag in (_WIN_REPARSE_MOUNT_POINT, _WIN_REPARSE_SYMLINK):
+                return True
+        except Exception:
+            return True
+    return False
+
+
+def _is_excluded_dir(
+    dirpath: str,
+    d: str,
+    excluded_prefixes: List[str],
+    visited_dirs: Optional[Set[str]] = None,
+) -> bool:
+    d_lower = d.lower()
+    if d_lower in EXTRA_DOC_IGNORED_DIRS or d.startswith(".") or d.startswith("$"):
+        return True
+    full_path = os.path.join(dirpath, d)
+    try:
+        # Stop Windows NTFS junction/symlink loops & permission errors without skipping OneDrive
+        if _is_reparse_junction_or_symlink(full_path):
+            return True
+        p_res = str(Path(full_path).resolve()).lower()
+        if visited_dirs is not None and p_res in visited_dirs:
+            return True
+        for pref in excluded_prefixes:
+            if p_res == pref or p_res.startswith(pref + os.sep) or p_res.startswith(pref + "/"):
+                return True
+    except Exception:
+        return True
+    return False
 
 
 def index_single_document(
     file_path: Path,
     source_folder_id: Optional[int] = None,
     source_label: Optional[str] = None,
+    skip_db_check: bool = False,
 ) -> Optional[int]:
-    if not file_path.exists() or not file_path.is_file():
-        return None
-    ext = file_path.suffix.lower()
-    if ext not in ALL_DOC_EXTENSIONS:
-        return None
-
     try:
-        fsize = file_path.stat().st_size
-        mtime = datetime.fromtimestamp(file_path.stat().st_mtime).isoformat()
+        if not file_path.exists() or not file_path.is_file():
+            return None
+        ext = file_path.suffix.lower()
+        if ext not in ALL_DOC_EXTENSIONS:
+            return None
+
+        st = file_path.stat()
+        fsize = st.st_size
+        if fsize <= 0:
+            return None
+
+        mtime = datetime.fromtimestamp(st.st_mtime).isoformat()
+        try:
+            resolved_str = str(file_path.resolve())
+        except Exception:
+            resolved_str = str(file_path)
+
+        drive_str = file_path.drive
+        if not drive_str and len(resolved_str) >= 2 and resolved_str[1] == ":":
+            drive_str = resolved_str[:2]
+        drive_root = (drive_str.upper() + "\\") if drive_str else "C:\\"
+
+        category = EXT_TO_CATEGORY.get(ext, "other")
+        parent_name = file_path.parent.name.strip() if file_path.parent else ""
+        default_label = parent_name or f"Drive {drive_root[0]}"
+        label = (source_label or default_label).strip()
+
+        if not skip_db_check:
+            with db_session() as conn:
+                existing = conn.execute(
+                    "SELECT id FROM documents WHERE current_path = ? OR original_path = ?",
+                    (resolved_str, resolved_str),
+                ).fetchone()
+                if existing:
+                    return existing["id"]
+
+        cloud_only = _is_cloud_placeholder(file_path)
+        fhash = _compute_doc_hash(file_path, cloud_placeholder=cloud_only)
+        extracted = _extract_document_text(file_path, ext, cloud_placeholder=cloud_only)
+
+        with db_session() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO documents (
+                    file_hash, filename, original_path, current_path, drive_root,
+                    source_folder_id, source_label, doc_category, extension,
+                    file_size, extracted_text, modified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fhash,
+                    file_path.name,
+                    resolved_str,
+                    resolved_str,
+                    drive_root,
+                    source_folder_id,
+                    label,
+                    category,
+                    ext.lstrip("."),
+                    fsize,
+                    extracted,
+                    mtime,
+                ),
+            )
+            if cur.lastrowid:
+                return cur.lastrowid
+            row = conn.execute(
+                "SELECT id FROM documents WHERE current_path = ?",
+                (resolved_str,),
+            ).fetchone()
+            return row["id"] if row else None
     except Exception:
         return None
 
-    if fsize <= 0:
-        return None
-
-    resolved_str = str(file_path.resolve())
-    drive_root = (
-        (file_path.resolve().drive + "\\")
-        if file_path.resolve().drive
-        else (str(file_path.resolve().anchor) or "C:\\")
-    )
-    category = EXT_TO_CATEGORY.get(ext, "other")
-    label = (source_label or file_path.parent.name or "Documents").strip()
-
-    with db_session() as conn:
-        existing = conn.execute(
-            "SELECT id FROM documents WHERE current_path = ? OR original_path = ?",
-            (resolved_str, resolved_str),
-        ).fetchone()
-        if existing:
-            return existing["id"]
-
-    fhash = _compute_doc_hash(file_path)
-    extracted = _extract_document_text(file_path, ext)
-
-    with db_session() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO documents (
-                file_hash, filename, original_path, current_path, drive_root,
-                source_folder_id, source_label, doc_category, extension,
-                file_size, extracted_text, modified_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                fhash,
-                file_path.name,
-                resolved_str,
-                resolved_str,
-                drive_root,
-                source_folder_id,
-                label,
-                category,
-                ext.lstrip("."),
-                fsize,
-                extracted,
-                mtime,
-            ),
-        )
-        return cur.lastrowid
-
 
 def find_duplicate_documents() -> List[Dict[str, Any]]:
-    """Finds exact duplicate non-deleted documents using SHA-256 file_hash."""
     groups: List[Dict[str, Any]] = []
     with db_session() as conn:
         dup_hashes = conn.execute(
@@ -247,7 +343,6 @@ def find_duplicate_documents() -> List[Dict[str, Any]]:
 
 
 def purge_expired_doc_trash(days: int = 30) -> List[int]:
-    """Returns document IDs that have been in Trash longer than `days` days."""
     cutoff = (datetime.now() - timedelta(days=days)).isoformat()
     with db_session() as conn:
         rows = conn.execute(
@@ -257,69 +352,143 @@ def purge_expired_doc_trash(days: int = 30) -> List[int]:
         return [r["id"] for r in rows]
 
 
+def _normalize_target_path(raw: str) -> Path:
+    val = str(raw or "").strip()
+    if os.name == "nt" and len(val) == 2 and val[1] == ":":
+        val = val + "\\"
+    return Path(val)
+
+
+def _user_priority_dirs() -> List[Path]:
+    home = Path.home()
+    candidates = [
+        home / "Documents",
+        home / "Desktop",
+        home / "Downloads",
+        home / "OneDrive" / "Documents",
+        home / "OneDrive" / "Desktop",
+        home / "OneDrive" / "Bureau",
+        home / "OneDrive",
+    ]
+    out: List[Path] = []
+    seen: Set[str] = set()
+    for p in candidates:
+        try:
+            if p.exists() and p.is_dir():
+                key = str(p.resolve()).lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(p)
+        except Exception:
+            continue
+    return out
+
+
 def scour_pc_for_documents(drives: Optional[List[str]] = None) -> Dict[str, Any]:
     with _doc_scan_lock:
         _cancel_doc_scan.clear()
+        target_label = ", ".join(drives) if drives else "All PC Drives"
         _doc_scan_state.update(
             {
                 "scanning": True,
                 "scanned_files": 0,
                 "new_docs": 0,
                 "current_path": "",
+                "target": target_label,
                 "last_error": None,
             }
         )
         try:
             excluded = _get_excluded_prefixes()
             with db_session() as conn:
-                known_paths = {
-                    r["current_path"].lower()
-                    for r in conn.execute("SELECT current_path FROM documents").fetchall()
-                    if r["current_path"]
-                }
+                known_paths: Set[str] = set()
+                for r in conn.execute("SELECT current_path, original_path FROM documents").fetchall():
+                    if r["current_path"]:
+                        known_paths.add(r["current_path"].lower())
+                    if r["original_path"]:
+                        known_paths.add(r["original_path"].lower())
 
             roots: List[Path] = []
             if drives:
-                roots = [Path(d) for d in drives if Path(d).exists()]
+                requested = [_normalize_target_path(d) for d in drives if _normalize_target_path(d).exists()]
+                # If scanning C:\ root explicitly, check user's Documents/Desktop/Downloads first
+                has_c_root = any(str(p).upper().rstrip("\\") == "C:" for p in requested)
+                if has_c_root:
+                    for p in _user_priority_dirs():
+                        if str(p).upper().startswith("C:"):
+                            roots.append(p)
+                roots.extend(requested)
             else:
+                drive_roots: List[Path] = []
                 for part in psutil.disk_partitions(all=False):
                     if "cdrom" in part.opts.lower() or not part.fstype:
                         continue
-                    roots.append(Path(part.mountpoint))
+                    drive_roots.append(Path(part.mountpoint))
+                # Prioritize user folders first, then non-C data drives (D:\, E:\), then rest of C:\
+                drive_roots.sort(key=lambda r: 1 if str(r).upper().startswith("C:") else 0)
+                roots.extend(_user_priority_dirs())
+                roots.extend(drive_roots)
+
+            visited_dirs: Set[str] = set()
 
             for root in roots:
                 if _cancel_doc_scan.is_set():
                     break
-                for dirpath, dirnames, filenames in os.walk(root):
+                if not root.exists() or not root.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(str(root)):
                     if _cancel_doc_scan.is_set():
                         break
+
+                    try:
+                        resolved_dir = str(Path(dirpath).resolve()).lower()
+                    except Exception:
+                        resolved_dir = dirpath.lower()
+                    if resolved_dir in visited_dirs:
+                        dirnames[:] = []
+                        continue
+                    visited_dirs.add(resolved_dir)
+
+                    # Filter out junction points, hidden folders, already-visited priority dirs, and ignored dirs
                     dirnames[:] = [
-                        d
-                        for d in dirnames
-                        if d.lower() not in EXTRA_DOC_IGNORED_DIRS
-                        and not d.startswith(".")
-                        and not _is_excluded(Path(dirpath) / d, excluded)
+                        d for d in dirnames
+                        if not _is_excluded_dir(dirpath, d, excluded, visited_dirs)
                     ]
+
                     for fname in filenames:
                         if _cancel_doc_scan.is_set():
                             break
-                        ext = Path(fname).suffix.lower()
-                        if ext not in ALL_DOC_EXTENSIONS:
+                        try:
+                            fpath = Path(dirpath) / fname
+                            ext = fpath.suffix.lower()
+                            if ext not in ALL_DOC_EXTENSIONS:
+                                continue
+
+                            _doc_scan_state["scanned_files"] += 1
+                            _doc_scan_state["current_path"] = str(fpath)
+
+                            try:
+                                norm = str(fpath.resolve()).lower()
+                            except Exception:
+                                norm = str(fpath).lower()
+
+                            if norm in known_paths:
+                                continue
+
+                            if index_single_document(fpath, skip_db_check=True):
+                                known_paths.add(norm)
+                                _doc_scan_state["new_docs"] += 1
+                        except Exception:
                             continue
-                        fpath = Path(dirpath) / fname
-                        _doc_scan_state["scanned_files"] += 1
-                        _doc_scan_state["current_path"] = str(fpath)
-                        norm = str(fpath.resolve()).lower()
-                        if norm in known_paths:
-                            continue
-                        if index_single_document(fpath):
-                            known_paths.add(norm)
-                            _doc_scan_state["new_docs"] += 1
 
             _doc_scan_state["last_completed_at"] = datetime.now().isoformat()
+            _doc_scan_state["scanning"] = False
+            _doc_scan_state["current_path"] = ""
             return dict(_doc_scan_state)
         except Exception as exc:
             _doc_scan_state["last_error"] = str(exc)
+            _doc_scan_state["scanning"] = False
+            _doc_scan_state["current_path"] = ""
             return dict(_doc_scan_state)
         finally:
             _doc_scan_state["scanning"] = False

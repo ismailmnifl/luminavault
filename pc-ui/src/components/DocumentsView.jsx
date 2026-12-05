@@ -24,8 +24,12 @@ import {
   X,
   Loader2,
   ChevronDown,
+  ChevronRight,
   CopyCheck,
   CheckCircle2,
+  HardDrive,
+  ArrowUp,
+  Square,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -73,10 +77,11 @@ function docIcon(category) {
   }
 }
 
-export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged }) {
+export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 0, onDocumentsChanged }) {
   const [view, setView] = useState("library"); // library | favorites | recent | archive | trash
   const [category, setCategory] = useState("all");
   const [sourceLabel, setSourceLabel] = useState("All");
+  const [selectedDrive, setSelectedDrive] = useState(null); // null | "C:\\" | "D:\\" ...
   const [sort, setSort] = useState("newest");
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
@@ -84,9 +89,18 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   const [sources, setSources] = useState([]);
+  const [drives, setDrives] = useState([]);
+  const [driveCounts, setDriveCounts] = useState({});
   const [scanStatus, setScanStatus] = useState({ scanning: false, scanned_files: 0, new_docs: 0 });
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const [browseOpen, setBrowseOpen] = useState(false);
+  const [browsePath, setBrowsePath] = useState("D:\\");
+  const [browseParent, setBrowseParent] = useState(null);
+  const [browseDirs, setBrowseDirs] = useState([]);
+  const [browseLoading, setBrowseLoading] = useState(false);
 
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -101,19 +115,34 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
   const [dupDeleting, setDupDeleting] = useState(false);
 
   const fileInputRef = useRef(null);
+  const folderMenuRef = useRef(null);
+  const lastNewDocsRef = useRef(0);
+  const lastScanTriggerRef = useRef(scanTriggerTick);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQuery(query), 250);
     return () => clearTimeout(t);
   }, [query]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    if (!folderMenuOpen) return;
+    const onDocClick = (e) => {
+      if (folderMenuRef.current && !folderMenuRef.current.contains(e.target)) {
+        setFolderMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [folderMenuOpen]);
+
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
-      const [docsRes, srcRes, stRes] = await Promise.all([
+      const [docsRes, srcRes, stRes, drvRes] = await Promise.all([
         api.listDocuments({
           view,
           category,
+          drive_root: selectedDrive || undefined,
           source_label: sourceLabel !== "All" ? sourceLabel : undefined,
           q: debouncedQuery || undefined,
           sort,
@@ -121,17 +150,24 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
         }),
         api.listDocumentSources(),
         api.documentsStatus(),
+        api.drives().catch(() => ({ drives: [] })),
       ]);
       setItems(docsRes.items || []);
       setTotal(docsRes.total || 0);
       setSources(srcRes.sources || []);
+      const countsMap = {};
+      for (const d of srcRes.drives || []) {
+        if (d.drive_root) countsMap[d.drive_root.toUpperCase()] = d.count || 0;
+      }
+      setDriveCounts(countsMap);
+      setDrives(drvRes.drives || []);
       setScanStatus(stRes || {});
     } catch (err) {
       onToast?.(err.message, "error");
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }, [view, category, sourceLabel, debouncedQuery, sort, onToast]);
+  }, [view, category, selectedDrive, sourceLabel, debouncedQuery, sort, onToast]);
 
   useEffect(() => {
     loadData();
@@ -143,16 +179,53 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
       try {
         const st = await api.documentsStatus();
         setScanStatus(st);
+        if ((st.new_docs || 0) > lastNewDocsRef.current) {
+          lastNewDocsRef.current = st.new_docs || 0;
+          loadData(true);
+        }
         if (!st.scanning) {
-          loadData();
+          loadData(false);
           onDocumentsChanged?.();
+          if (st.last_error) {
+            onToast?.(`Document scan error: ${st.last_error}`, "error");
+          } else if (st.new_docs > 0) {
+            onToast?.(`Indexed ${st.new_docs} new document(s) (${(st.scanned_files || 0).toLocaleString()} checked).`, "success");
+          } else {
+            onToast?.(`Document scan complete (${(st.scanned_files || 0).toLocaleString()} checked, 0 new).`, "info");
+          }
         }
       } catch {
         // ignore
       }
-    }, 2000);
+    }, 1500);
     return () => clearInterval(t);
-  }, [scanStatus.scanning, loadData, onDocumentsChanged]);
+  }, [scanStatus.scanning, loadData, onDocumentsChanged, onToast]);
+
+  const browseTo = async (path) => {
+    setBrowseLoading(true);
+    try {
+      const res = await api.browseFs(path);
+      setBrowsePath(res.current);
+      setBrowseParent(res.parent);
+      setBrowseDirs(res.directories || []);
+    } catch (err) {
+      onToast?.(err.message, "error");
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  const openFolderBrowser = (initialPath = null) => {
+    setFolderMenuOpen(false);
+    const preferred =
+      initialPath ||
+      selectedDrive ||
+      drives.find((d) => d.mountpoint?.toUpperCase().startsWith("D"))?.mountpoint ||
+      drives[0]?.mountpoint ||
+      "C:\\";
+    setBrowseOpen(true);
+    browseTo(preferred);
+  };
 
   const openDuplicatesModal = async () => {
     setDupOpen(true);
@@ -203,15 +276,54 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
     }
   };
 
-  const handleScour = async () => {
+  const handleScour = useCallback(async (targets = null) => {
+    const effective = targets ?? (selectedDrive ? [selectedDrive] : null);
     try {
-      await api.scourDocuments(null);
-      setScanStatus((s) => ({ ...s, scanning: true }));
-      onToast?.("Scouring PC drives for documents...", "info");
+      lastNewDocsRef.current = 0;
+      const res = await api.scourDocuments(effective);
+      setScanStatus((s) => ({
+        ...s,
+        scanning: true,
+        new_docs: res?.status === "already_scanning" ? s.new_docs : 0,
+        target: effective ? effective.join(", ") : "All PC Drives",
+      }));
+      if (res?.status === "already_scanning") {
+        onToast?.("A document scan is already running.", "info");
+      } else {
+        onToast?.(
+          effective
+            ? `Scanning ${effective.join(", ")} for documents...`
+            : "Scouring PC drives for documents...",
+          "info"
+        );
+      }
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  }, [selectedDrive, onToast]);
+
+  const handleStopScour = async () => {
+    try {
+      await api.stopDocumentsScour();
+      onToast?.("Stopping document scan...", "info");
     } catch (err) {
       onToast?.(err.message, "error");
     }
   };
+
+  useEffect(() => {
+    if (scanTriggerTick > 0 && scanTriggerTick !== lastScanTriggerRef.current) {
+      lastScanTriggerRef.current = scanTriggerTick;
+      handleScour();
+    }
+  }, [scanTriggerTick, handleScour]);
+
+  const folderButtonLabel =
+    sourceLabel !== "All"
+      ? sourceLabel
+      : selectedDrive
+      ? `Drive ${selectedDrive}`
+      : "All Folders";
 
   const toggleFavorite = async (doc, e) => {
     e?.stopPropagation();
@@ -260,21 +372,147 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] rounded-xl px-3 py-1.5 text-xs">
-            <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6] mr-2" />
-            <select
-              value={sourceLabel}
-              onChange={(e) => setSourceLabel(e.target.value)}
-              className="bg-transparent outline-none font-medium text-xs cursor-pointer pr-4 appearance-none"
+          {/* Folders & Drives Dropdown */}
+          <div ref={folderMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setFolderMenuOpen((v) => !v)}
+              className={`flex items-center gap-2 bg-white dark:bg-[#1E293B] border rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                selectedDrive || sourceLabel !== "All"
+                  ? "border-[#3B82F6] text-[#3B82F6]"
+                  : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+              }`}
             >
-              <option value="All" className="dark:bg-[#1E293B]">All Folders</option>
-              {sources.map((s) => (
-                <option key={s.source_label} value={s.source_label} className="dark:bg-[#1E293B]">
-                  {s.source_label} ({s.count})
-                </option>
-              ))}
-            </select>
-            <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] pointer-events-none -ml-3" />
+              {selectedDrive ? (
+                <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
+              ) : (
+                <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6]" />
+              )}
+              <span className="max-w-[140px] truncate">{folderButtonLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8]" />
+            </button>
+
+            {folderMenuOpen && (
+              <div className="absolute left-0 mt-2 w-72 rounded-2xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] shadow-xl p-2 z-50 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedDrive(null);
+                    setSourceLabel("All");
+                    setFolderMenuOpen(false);
+                  }}
+                  className={`w-full px-3 py-2 rounded-xl text-xs text-left flex items-center justify-between ${
+                    !selectedDrive && sourceLabel === "All"
+                      ? "bg-[#3B82F6]/15 text-[#3B82F6] font-semibold"
+                      : "hover:bg-slate-100 dark:hover:bg-[#0F172A]"
+                  }`}
+                >
+                  <span>All Folders &amp; Drives</span>
+                  {!selectedDrive && sourceLabel === "All" && <Check className="w-3.5 h-3.5" />}
+                </button>
+
+                <div className="pt-1 border-t border-slate-200 dark:border-[#374151]/80">
+                  <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                    PC Drives
+                  </p>
+                  {drives.length === 0 ? (
+                    <p className="px-3 py-1.5 text-[11px] text-[#94A3B8]">No drives detected</p>
+                  ) : (
+                    drives.map((d) => {
+                      const mp = d.mountpoint;
+                      const cnt = driveCounts[mp.toUpperCase()] ?? 0;
+                      const isSel = selectedDrive?.toUpperCase() === mp.toUpperCase() && sourceLabel === "All";
+                      return (
+                        <div
+                          key={mp}
+                          className={`flex items-center justify-between gap-2 px-2 py-1 rounded-xl ${
+                            isSel ? "bg-[#3B82F6]/15" : "hover:bg-slate-100 dark:hover:bg-[#0F172A]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedDrive(mp);
+                              setSourceLabel("All");
+                              setFolderMenuOpen(false);
+                            }}
+                            className="flex-1 flex items-center gap-2 px-1 py-1 text-left min-w-0"
+                          >
+                            <HardDrive className={`w-3.5 h-3.5 shrink-0 ${isSel ? "text-[#3B82F6]" : "text-[#94A3B8]"}`} />
+                            <div className="min-w-0 flex-1">
+                              <p className={`text-xs font-medium truncate ${isSel ? "text-[#3B82F6]" : ""}`}>
+                                Drive {mp} {cnt > 0 ? `(${cnt})` : ""}
+                              </p>
+                              <p className="text-[10px] text-[#94A3B8] truncate">
+                                {d.free_gb} GB free of {d.total_gb} GB
+                              </p>
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={scanStatus.scanning}
+                            onClick={() => {
+                              setSelectedDrive(mp);
+                              setSourceLabel("All");
+                              setFolderMenuOpen(false);
+                              handleScour([mp]);
+                            }}
+                            className="px-2 py-1 rounded-lg bg-[#3B82F6]/10 text-[#3B82F6] hover:bg-[#3B82F6] hover:text-white text-[10px] font-semibold transition-colors disabled:opacity-40 shrink-0"
+                            title={`Scan ${mp} for documents`}
+                          >
+                            Scan
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="pt-1 border-t border-slate-200 dark:border-[#374151]/80">
+                  <button
+                    type="button"
+                    onClick={() => openFolderBrowser()}
+                    className="w-full px-3 py-2 rounded-xl text-xs font-medium text-[#3B82F6] hover:bg-[#3B82F6]/10 flex items-center justify-between"
+                  >
+                    <span className="flex items-center gap-2">
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Browse &amp; Scan Folder...
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {sources.length > 0 && (
+                  <div className="pt-1 border-t border-slate-200 dark:border-[#374151]/80 max-h-48 overflow-y-auto">
+                    <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                      Indexed Folders
+                    </p>
+                    {sources.map((s) => {
+                      const isSel = sourceLabel === s.source_label;
+                      return (
+                        <button
+                          key={s.source_label}
+                          type="button"
+                          onClick={() => {
+                            setSourceLabel(s.source_label);
+                            setSelectedDrive(null);
+                            setFolderMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 rounded-xl text-xs text-left flex items-center justify-between ${
+                            isSel
+                              ? "bg-[#3B82F6]/15 text-[#3B82F6] font-semibold"
+                              : "hover:bg-slate-100 dark:hover:bg-[#0F172A]"
+                          }`}
+                        >
+                          <span className="truncate">{s.source_label}</span>
+                          <span className="text-[10px] text-[#94A3B8] shrink-0 ml-2">({s.count})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <select
@@ -326,16 +564,51 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
             {selectMode ? "Done" : "Select"}
           </button>
 
-          <button
-            onClick={handleScour}
-            disabled={scanStatus.scanning}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl lv-btn-primary text-xs font-semibold shadow-glow"
-          >
-            <Radar className={`w-3.5 h-3.5 ${scanStatus.scanning ? "animate-spin" : ""}`} />
-            {scanStatus.scanning ? `Scanning (${scanStatus.new_docs} new)` : "Scour PC Docs"}
-          </button>
+          {scanStatus.scanning ? (
+            <button
+              onClick={handleStopScour}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#EF4444] text-white text-xs font-semibold"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              Stop ({scanStatus.new_docs || 0} found)
+            </button>
+          ) : (
+            <button
+              onClick={() => handleScour()}
+              className="flex items-center gap-1.5 px-4 py-2 rounded-xl lv-btn-primary text-xs font-semibold shadow-glow"
+            >
+              <Radar className="w-3.5 h-3.5" />
+              {selectedDrive ? `Scour ${selectedDrive}` : "Scour PC Docs"}
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Live Scanning Progress Banner */}
+      {scanStatus.scanning && (
+        <div className="glass-card p-3.5 flex flex-wrap items-center justify-between gap-3 border-[#3B82F6]/45 bg-[#3B82F6]/5">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
+            <Loader2 className="w-4 h-4 animate-spin text-[#3B82F6] shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-semibold">
+                Scanning {scanStatus.target || "PC drives"} • {(scanStatus.scanned_files || 0).toLocaleString()} candidate files checked •{" "}
+                <span className="text-[#3B82F6]">{scanStatus.new_docs || 0} new indexed</span>
+              </p>
+              {scanStatus.current_path && (
+                <p className="text-[10px] text-[#94A3B8] font-mono truncate mt-0.5">
+                  {scanStatus.current_path}
+                </p>
+              )}
+            </div>
+          </div>
+          <button
+            onClick={handleStopScour}
+            className="px-3 py-1.5 rounded-xl bg-[#EF4444]/15 text-[#EF4444] hover:bg-[#EF4444] hover:text-white text-xs font-semibold transition-colors shrink-0"
+          >
+            Stop Scan
+          </button>
+        </div>
+      )}
 
       {/* Sub-Tabs + Category Chips */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-[#374151]/80 pb-2.5">
@@ -442,12 +715,49 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
           <Loader2 className="w-6 h-6 animate-spin text-[#3B82F6]" />
         </div>
       ) : items.length === 0 ? (
-        <div className="glass-card p-12 text-center space-y-3">
-          <FileText className="w-10 h-10 text-[#3B82F6] mx-auto" />
-          <h3 className="text-sm font-semibold">No documents found</h3>
-          <p className="text-xs text-[#94A3B8]">
-            Click "Scour PC Docs" to index PDFs, Word, Excel, PowerPoint &amp; Text files on your PC, or upload files.
-          </p>
+        <div className="glass-card p-12 text-center space-y-4">
+          {scanStatus.scanning ? (
+            <>
+              <Loader2 className="w-10 h-10 text-[#3B82F6] mx-auto animate-spin" />
+              <h3 className="text-sm font-semibold">Scanning your PC for documents...</h3>
+              <p className="text-xs text-[#94A3B8]">
+                {(scanStatus.scanned_files || 0).toLocaleString()} candidate files checked so far. Found documents will appear here automatically.
+              </p>
+            </>
+          ) : (
+            <>
+              <FileText className="w-10 h-10 text-[#3B82F6] mx-auto" />
+              <h3 className="text-sm font-semibold">No documents found</h3>
+              <p className="text-xs text-[#94A3B8]">
+                Select a PC drive or folder below, or click "Scour PC Docs" to index PDFs, Word, Excel, PowerPoint &amp; Text files.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                {drives.map((d) => (
+                  <button
+                    key={d.mountpoint}
+                    type="button"
+                    onClick={() => {
+                      setSelectedDrive(d.mountpoint);
+                      setSourceLabel("All");
+                      handleScour([d.mountpoint]);
+                    }}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
+                  >
+                    <HardDrive className="w-3.5 h-3.5 text-[#3B82F6]" />
+                    Scan {d.mountpoint}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => openFolderBrowser()}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6]" />
+                  Browse Folder...
+                </button>
+              </div>
+            </>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -677,6 +987,102 @@ export default function DocumentsView({ onToast, refreshTick, onDocumentsChanged
                 </button>
               </div>
               <button onClick={() => setDeleteModalOpen(false)} className="w-full py-2 text-xs text-[#94A3B8]">Cancel</button>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Drive & Folder Browser Modal for Document Scanning */}
+      {browseOpen &&
+        createPortal(
+          <div onClick={() => setBrowseOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
+            <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-lg p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-semibold flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-[#3B82F6]" /> Select Drive or Folder to Scan
+                </h3>
+                <button onClick={() => setBrowseOpen(false)} className="p-1 rounded-lg text-[#94A3B8] hover:text-slate-900 dark:hover:text-white">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {/* Drive Chips */}
+              <div className="flex flex-wrap gap-1.5">
+                {drives.map((d) => (
+                  <button
+                    key={d.mountpoint}
+                    type="button"
+                    onClick={() => browseTo(d.mountpoint)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
+                      browsePath.toUpperCase().startsWith(d.mountpoint.toUpperCase())
+                        ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
+                        : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+                    }`}
+                  >
+                    <HardDrive className="w-3 h-3" />
+                    {d.mountpoint} ({d.free_gb} GB free)
+                  </button>
+                ))}
+              </div>
+
+              {/* Current Path Bar */}
+              <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs">
+                {browseParent && (
+                  <button
+                    type="button"
+                    onClick={() => browseTo(browseParent)}
+                    className="p-1 rounded hover:bg-slate-200 dark:hover:bg-[#1E293B]"
+                    title="Up one level"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <span className="truncate font-mono text-[11px]">{browsePath}</span>
+              </div>
+
+              {/* Directory List */}
+              <div className="max-h-56 overflow-y-auto divide-y divide-slate-200 dark:divide-[#374151] border border-slate-200 dark:border-[#374151] rounded-xl">
+                {browseLoading ? (
+                  <div className="py-8 flex justify-center">
+                    <Loader2 className="w-5 h-5 animate-spin text-[#3B82F6]" />
+                  </div>
+                ) : browseDirs.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-[#94A3B8]">No subfolders here</p>
+                ) : (
+                  browseDirs.map((dir) => (
+                    <button
+                      key={dir.path}
+                      type="button"
+                      onClick={() => browseTo(dir.path)}
+                      className="w-full px-3 py-2 flex items-center justify-between text-xs hover:bg-[#3B82F6]/10 text-left"
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6] shrink-0" />
+                        <span className="truncate">{dir.name}</span>
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = browsePath;
+                    const drv = target.length >= 2 && target[1] === ":" ? target.slice(0, 2).toUpperCase() + "\\" : null;
+                    if (drv) setSelectedDrive(drv);
+                    setSourceLabel("All");
+                    setBrowseOpen(false);
+                    handleScour([target]);
+                  }}
+                  className="flex-1 py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-1.5"
+                >
+                  <Radar className="w-3.5 h-3.5" />
+                  Scan This Folder ({browsePath})
+                </button>
+              </div>
             </div>
           </div>,
           document.body

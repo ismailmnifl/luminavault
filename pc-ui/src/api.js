@@ -140,6 +140,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ drives }),
     }),
+  stopDocumentsScour: () =>
+    request("/api/documents/scour/stop", {
+      method: "POST",
+    }),
   listDocuments: (params = {}) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {

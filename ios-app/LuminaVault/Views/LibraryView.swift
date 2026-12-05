@@ -165,20 +165,14 @@ struct LibraryView: View {
                     items: displayItems,
                     initialItem: item,
                     startSlideshow: startSlideshowOnOpen,
-                    onDeleted: { deletedId in
-                        items.removeAll { $0.id == deletedId }
-                        total = max(0, total - 1)
-                    }
+                    onDeleted: { handleLightboxDeleted($0) }
                 )
             }
             .fullScreenCover(item: $memoriesLightboxItem) { item in
                 MediaLightboxView(
                     items: memories,
                     initialItem: item,
-                    onDeleted: { deletedId in
-                        memories.removeAll { $0.id == deletedId }
-                        items.removeAll { $0.id == deletedId }
-                    }
+                    onDeleted: { handleLightboxDeleted($0, fromMemories: true) }
                 )
             }
             .sheet(isPresented: $showPlacesMap) { PlacesMapSheet() }
@@ -252,6 +246,15 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+
+    private func handleLightboxDeleted(_ deletedId: Int, fromMemories: Bool = false) {
+        if fromMemories {
+            memories.removeAll { $0.id == deletedId }
+        } else {
+            total = max(0, total - 1)
+        }
+        items.removeAll { $0.id == deletedId }
     }
 
     private func applyExternalRouting() async {

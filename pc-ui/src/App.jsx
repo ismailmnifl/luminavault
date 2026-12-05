@@ -234,6 +234,7 @@ export default function App() {
   const [serverOnline, setServerOnline] = useState(true);
   const [vaultToken, setVaultToken] = useState(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [docScanTick, setDocScanTick] = useState(0);
   const [toast, setToast] = useState(null);
   const toastTimerRef = useRef(null);
 
@@ -359,6 +360,10 @@ export default function App() {
   }, [loadDisplaySettings, loadHealth]);
 
   const handleScanAll = async () => {
+    if (activeTab === "documents") {
+      setDocScanTick((t) => t + 1);
+      return;
+    }
     try {
       await api.scanAll();
       showToast("Quick incremental check started (skipping existing files)...", "info");
@@ -808,6 +813,7 @@ export default function App() {
               <DocumentsView
                 onToast={showToast}
                 refreshTick={refreshTick}
+                scanTriggerTick={docScanTick}
                 onDocumentsChanged={() => {
                   loadHealth();
                   setRefreshTick((t) => t + 1);

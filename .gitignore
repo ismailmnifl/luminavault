@@ -12,6 +12,9 @@ node_modules/
 dist/
 .wrangler/
 
+# Sideloaded iOS builds
+ipa/
+
 # iOS / Xcode
 ios-app/build/
 ios-app/output/

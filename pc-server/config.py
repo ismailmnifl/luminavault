@@ -5,6 +5,29 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_LOCATION_FILE = BASE_DIR / "data_location.txt"
 
 
+def is_installed_build() -> bool:
+    """True when running from the packaged Windows installer.
+
+    The installed layout keeps a private, relocatable Python runtime next to
+    the application folder::
+
+        <install dir>\\python\\pythonw.exe
+        <install dir>\\pc-server\\config.py
+    """
+    if os.environ.get("LUMINAVAULT_INSTALLED") == "1":
+        return True
+    return (BASE_DIR.parent / "python" / "pythonw.exe").exists()
+
+
+def _default_user_data_dir() -> Path:
+    """Writable per-user location that survives app upgrades and moves."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        if base:
+            return Path(base) / "LuminaVault" / "Data"
+    return Path.home() / ".luminavault"
+
+
 def resolve_data_dir() -> Path:
     env_override = os.environ.get("LUMINAVAULT_DATA_DIR", "").strip()
     if env_override:
@@ -13,6 +36,10 @@ def resolve_data_dir() -> Path:
         custom = DATA_LOCATION_FILE.read_text(encoding="utf-8").strip()
         if custom:
             return Path(custom)
+    # Installed builds keep data outside the install folder so that upgrades
+    # and moving the app never touch the user's library.
+    if is_installed_build():
+        return _default_user_data_dir()
     if Path("D:\\").exists() and not (BASE_DIR / "data" / "luminavault.db").exists():
         return Path("D:\\LuminaVaultData")
     return BASE_DIR / "data"

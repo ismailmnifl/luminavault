@@ -2,13 +2,40 @@ import os
 import sys
 from pathlib import Path
 
+
+def _resolve_log_dir() -> Path:
+    """Pick a writable place for pythonw.exe logs before config is imported."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("LUMINAVAULT_DATA_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    local = os.environ.get("LOCALAPPDATA", "").strip()
+    if local:
+        candidates.append(Path(local) / "LuminaVault")
+    candidates.append(Path(__file__).resolve().parent / "data")
+    candidates.append(Path(os.environ.get("TEMP", ".")) / "LuminaVault")
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return candidate
+        except Exception:
+            continue
+    return Path(os.environ.get("TEMP", "."))
+
+
 # Fix pythonw.exe (zero-terminal mode) where sys.stdout / sys.stderr are None
 if sys.stdout is None or sys.stderr is None:
-    _log_dir = Path(os.environ.get("LUMINAVAULT_DATA_DIR", r"D:\LuminaVaultData"))
-    if not _log_dir.exists():
-        _log_dir = Path(__file__).resolve().parent / "data"
-    _log_dir.mkdir(parents=True, exist_ok=True)
-    _log_file = open(_log_dir / "tray.log", "a", encoding="utf-8", buffering=1)
+    _log_dir = _resolve_log_dir()
+    _log_path = _log_dir / "tray.log"
+    try:
+        if _log_path.exists() and _log_path.stat().st_size > 5 * 1024 * 1024:
+            _log_path.replace(_log_dir / "tray.log.old")
+    except Exception:
+        pass
+    _log_file = open(_log_path, "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = _log_file
     if sys.stderr is None:
@@ -28,11 +55,37 @@ from PIL import Image, ImageDraw
 import ai_engine
 import push_service
 import scanner
-from config import BASE_DIR, HOST, PORT, STATIC_DIR
+from config import BASE_DIR, DATA_DIR, HOST, PORT, STATIC_DIR
 from main import app
 
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "LuminaVault"
+
+SKIP_INSTALL_HOOKS = os.environ.get("LUMINAVAULT_SKIP_INSTALL_HOOKS") == "1"
+APP_MUTEX_NAME = "LuminaVaultTraySingleton" + os.environ.get("LUMINAVAULT_INSTANCE_SUFFIX", "")
+_APP_MUTEX_HANDLE = None
+_SERVER_STOP = threading.Event()
+
+
+def _is_installed_build() -> bool:
+    if os.environ.get("LUMINAVAULT_INSTALLED") == "1":
+        return True
+    return (BASE_DIR.parent / "python" / "pythonw.exe").exists()
+
+
+def _acquire_single_instance() -> bool:
+    """Return False when another LuminaVault tray/server already owns the mutex."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        global _APP_MUTEX_HANDLE
+        kernel32 = ctypes.windll.kernel32
+        _APP_MUTEX_HANDLE = kernel32.CreateMutexW(None, False, APP_MUTEX_NAME)
+        return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return True
 
 
 def _is_port_open(host: str = "127.0.0.1", port: int = PORT, timeout: float = 0.4) -> bool:
@@ -245,6 +298,8 @@ def _wait_and_open_window():
 
 
 def _start_tailscale_serve():
+    if os.environ.get("LUMINAVAULT_SKIP_TAILSCALE") == "1":
+        return
     if shutil.which("tailscale"):
         try:
             subprocess.Popen(
@@ -258,7 +313,15 @@ def _start_tailscale_serve():
 
 
 def _run_server():
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning", use_colors=False)
+    while not _SERVER_STOP.is_set():
+        try:
+            uvicorn.run(app, host=HOST, port=PORT, log_level="warning", use_colors=False)
+            if _SERVER_STOP.is_set():
+                return
+            print("[LuminaVault] Server stopped unexpectedly; restarting in 3s", flush=True)
+        except Exception as exc:
+            print(f"[LuminaVault] Server crashed: {exc!r}; restarting in 3s", flush=True)
+        time.sleep(3)
 
 
 def main():
@@ -267,15 +330,22 @@ def main():
         while time.time() < deadline and _is_port_open("127.0.0.1", PORT, timeout=0.25):
             time.sleep(0.2)
 
-    # Single-instance check: if already running, just open the app window and exit
-    if _is_port_open("127.0.0.1", PORT, timeout=0.35):
+    # Single-instance check: if already running, just open the app window and exit.
+    # The named mutex covers the small window before uvicorn starts listening.
+    already_running = _is_port_open("127.0.0.1", PORT, timeout=0.35) or not _acquire_single_instance()
+    if already_running:
         if "--silent" not in sys.argv:
             _open_borderless_window()
         return
 
+    print(
+        f"[LuminaVault] Starting tray (installed={_is_installed_build()}, data={DATA_DIR}, port={PORT})",
+        flush=True,
+    )
     _ensure_web_icons()
-    _register_windows_protocol()
-    ensure_desktop_shortcut()
+    if not SKIP_INSTALL_HOOKS:
+        _register_windows_protocol()
+        ensure_desktop_shortcut()
 
     server_thread = threading.Thread(target=_run_server, daemon=True)
     server_thread.start()
@@ -304,6 +374,15 @@ def main():
     def on_shortcut(icon, item):
         ensure_desktop_shortcut()
 
+    def on_toggle_autostart(icon, item):
+        set_autostart_enabled(not is_autostart_enabled())
+
+    def on_open_data(icon, item):
+        try:
+            os.startfile(str(DATA_DIR))
+        except Exception:
+            pass
+
     def on_restart(icon, item):
         launcher, script = _get_silent_launcher_command()
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -312,10 +391,12 @@ def main():
             cwd=str(BASE_DIR),
             creationflags=flags,
         )
+        _SERVER_STOP.set()
         icon.stop()
         os._exit(0)
 
     def on_quit(icon, item):
+        _SERVER_STOP.set()
         icon.stop()
         os._exit(0)
 
@@ -325,6 +406,8 @@ def main():
         pystray.MenuItem("Scan All Folders", on_scan),
         pystray.MenuItem("Run AI Face & Search Indexer", on_ai),
         pystray.MenuItem("Send Online Ping to iPhone", on_ping_phone),
+        pystray.MenuItem("Start with Windows", on_toggle_autostart, checked=lambda item: is_autostart_enabled()),
+        pystray.MenuItem("Open Data Folder", on_open_data),
         pystray.MenuItem("Refresh Desktop Shortcut", on_shortcut),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Restart Server", on_restart),

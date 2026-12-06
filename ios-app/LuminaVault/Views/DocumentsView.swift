@@ -27,9 +27,13 @@ struct DocumentsView: View {
     @State private var isLoading = false
     @State private var isScouring = false
     @State private var isUploading = false
+    @State private var isScanningPhone = false
     @State private var showSyncCard = true
+    @State private var showDocDetailsSheet = false
+    @State private var phoneQueuedURLs: [URL] = []
     @State private var docConfig: DocConfigResponse? = nil
     @State private var totalDocCount = 0
+    @State private var phoneUploadedCount = 0
     @State private var uploadCompletedCount = 0
     @State private var uploadTotalCount = 0
     @State private var selectMode = false
@@ -49,6 +53,7 @@ struct DocumentsView: View {
         ("word", "Word"),
         ("spreadsheet", "Excel"),
         ("presentation", "Slides"),
+        ("design", "SVG"),
         ("text", "Text"),
         ("ebook", "eBooks"),
         ("archive", "ZIP")
@@ -98,9 +103,25 @@ struct DocumentsView: View {
                 allowedContentTypes: [.item],
                 allowsMultipleSelection: true
             ) { result in
-                if case .success(let urls) = result {
-                    Task { await uploadPickedFiles(urls) }
+                if case .success(let urls) = result, !urls.isEmpty {
+                    queuePhoneFiles(urls)
                 }
+            }
+            .sheet(isPresented: $showDocDetailsSheet) {
+                DocDetailsSheet(
+                    docConfig: $docConfig,
+                    showSyncCard: $showSyncCard,
+                    phoneCount: phoneQueuedURLs.count + phoneUploadedCount,
+                    uploadedCount: phoneUploadedCount,
+                    pendingCount: phoneQueuedURLs.count,
+                    onRefresh: {
+                        Task {
+                            await loadDocConfig()
+                            await loadSources()
+                            await loadDocuments()
+                        }
+                    }
+                )
             }
             .fullScreenCover(item: $quickLookTarget) { target in
                 QuickLookPreviewSheet(url: target.url)
@@ -136,6 +157,26 @@ struct DocumentsView: View {
             Spacer()
 
             if pcOnline {
+                if !showSyncCard {
+                    Button {
+                        withAnimation(.spring(response: 0.3)) {
+                            showSyncCard = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.stack.fill")
+                                .font(.caption2)
+                            Text("Sync Card")
+                                .font(.caption2.weight(.bold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.lvPrimary.opacity(0.15))
+                        .foregroundStyle(Color.lvPrimary)
+                        .clipShape(Capsule())
+                    }
+                }
+
                 Button {
                     withAnimation(.spring(response: 0.28)) {
                         searchOpen.toggle()
@@ -219,14 +260,142 @@ struct DocumentsView: View {
 
     // MARK: - Hero Document Sync Card (SyncView style)
     private var heroDocSyncCard: some View {
+        let totalPhone = phoneQueuedURLs.count + phoneUploadedCount
         let progressValue: Double = {
             if isUploading && uploadTotalCount > 0 {
                 return Double(uploadCompletedCount) / Double(uploadTotalCount)
             }
-            return isScouring ? 0.45 : (totalDocCount > 0 ? 1.0 : 0.0)
+            if totalPhone > 0 {
+                return Double(phoneUploadedCount) / Double(totalPhone)
+            }
+            return totalDocCount > 0 ? 1.0 : 0.0
         }()
 
-        return ZStack(alignment: .leading) {
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16)
+                        .fill(LinearGradient.lvBackup)
+                        .frame(width: 54, height: 54)
+                        .shadow(color: Color.lvPrimary.opacity(0.32), radius: 8, y: 3)
+                    Image(systemName: isUploading ? "arrow.up.doc.fill" : "checkmark.icloud.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Int(progressValue * 100))%")
+                        .font(.system(size: 30, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Color.lvText)
+                    Text(
+                        isScanningPhone
+                            ? "Scanning iPhone documents..."
+                            : isUploading
+                            ? "Uploading \(uploadCompletedCount)/\(uploadTotalCount) documents..."
+                            : (!phoneQueuedURLs.isEmpty
+                                ? "\(phoneQueuedURLs.count) document(s) ready to sync"
+                                : "\(phoneUploadedCount) uploaded • \(max(totalDocCount, items.count).formatted()) on PC")
+                    )
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.lvText.opacity(0.92))
+                    .lineLimit(1)
+                }
+                Spacer()
+            }
+
+            GeometryReader { barGeo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.lvSurface)
+                    Capsule()
+                        .fill(LinearGradient.lvBackup)
+                        .frame(width: max(8, barGeo.size.width * CGFloat(min(1.0, max(0.0, progressValue)))))
+                        .animation(.spring(response: 0.45), value: progressValue)
+                }
+            }
+            .frame(height: 8)
+
+            Text(
+                totalPhone > 0
+                    ? "\(totalPhone) on iPhone • \(phoneUploadedCount) uploaded • \(phoneQueuedURLs.count) pending"
+                    : (docConfig.map { "Destination: \($0.destination)" } ?? "Tap Scan to pick or scan iPhone documents")
+            )
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Color.lvText.opacity(0.8))
+            .lineLimit(1)
+
+            HStack(spacing: 10) {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    if isUploading {
+                        return
+                    } else if !phoneQueuedURLs.isEmpty {
+                        Task { await uploadPickedFiles(phoneQueuedURLs) }
+                    } else {
+                        Task { await scanPhoneDocuments() }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isScanningPhone || isUploading {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: !phoneQueuedURLs.isEmpty ? "arrow.triangle.2.circlepath" : "doc.text.magnifyingglass")
+                        }
+                        Text(
+                            isScanningPhone
+                                ? "Scanning..."
+                                : isUploading
+                                ? "Syncing..."
+                                : (!phoneQueuedURLs.isEmpty ? "Sync Now" : "Scan")
+                        )
+                    }
+                    .font(.caption.weight(.bold))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Color.lvPrimary)
+                    .foregroundStyle(.white)
+                    .clipShape(Capsule())
+                }
+                .disabled(isScanningPhone || isUploading)
+
+                if !phoneQueuedURLs.isEmpty && !isUploading {
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Text("Add More")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(Color.lvCard.opacity(0.9))
+                            .foregroundStyle(Color.lvText)
+                            .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                            .clipShape(Capsule())
+                    }
+                }
+
+                Spacer()
+
+                Button {
+                    showDocDetailsSheet = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("View Details")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.lvCard.opacity(0.9))
+                    .foregroundStyle(Color.lvText)
+                    .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .padding(18)
+        .background {
             GeometryReader { geo in
                 ZStack {
                     Color.lvCard
@@ -243,125 +412,15 @@ struct DocumentsView: View {
                     }
                     LinearGradient(
                         stops: [
-                            .init(color: Color.lvCard.opacity(0.82), location: 0.0),
-                            .init(color: Color.lvCard.opacity(0.56), location: 0.48),
-                            .init(color: Color.lvCard.opacity(0.20), location: 1.0)
+                            .init(color: Color.lvCard.opacity(0.78), location: 0.0),
+                            .init(color: Color.lvCard.opacity(0.52), location: 0.45),
+                            .init(color: Color.lvCard.opacity(0.18), location: 1.0)
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
                 }
             }
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16)
-                            .fill(LinearGradient.lvBackup)
-                            .frame(width: 50, height: 50)
-                            .shadow(color: Color.lvPrimary.opacity(0.32), radius: 8, y: 3)
-                        Image(systemName: isUploading ? "arrow.up.doc.fill" : "doc.on.doc.fill")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(
-                            isUploading
-                                ? "Uploading \(uploadCompletedCount)/\(uploadTotalCount)"
-                                : (isScouring ? "Scanning PC..." : "\(max(totalDocCount, items.count).formatted()) Docs")
-                        )
-                        .font(.system(size: 24, weight: .bold).monospacedDigit())
-                        .foregroundStyle(Color.lvText)
-
-                        Text(
-                            docConfig.map { "Destination: \($0.destination)" }
-                                ?? "Scan PC documents or sync files from iPhone"
-                        )
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(Color.lvText.opacity(0.88))
-                        .lineLimit(1)
-                    }
-                    Spacer()
-                }
-
-                GeometryReader { barGeo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.lvSurface)
-                        Capsule()
-                            .fill(LinearGradient.lvBackup)
-                            .frame(width: max(8, barGeo.size.width * CGFloat(min(1.0, max(0.0, progressValue)))))
-                            .animation(.spring(response: 0.4), value: progressValue)
-                    }
-                }
-                .frame(height: 7)
-
-                HStack(spacing: 8) {
-                    Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        Task { await scourPC() }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isScouring {
-                                ProgressView().scaleEffect(0.68).tint(.white)
-                            } else {
-                                Image(systemName: "doc.text.magnifyingglass")
-                            }
-                            Text(isScouring ? "Scanning..." : "Scan")
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.lvPrimary)
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
-                    }
-                    .disabled(isScouring)
-
-                    Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        showFileImporter = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            if isUploading {
-                                ProgressView().scaleEffect(0.68).tint(.white)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            Text(isUploading ? "Syncing..." : "Sync")
-                        }
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(LinearGradient.lvAccent)
-                        .foregroundStyle(.white)
-                        .clipShape(Capsule())
-                    }
-                    .disabled(isUploading)
-
-                    Spacer()
-
-                    Button {
-                        withAnimation(.spring(response: 0.3)) {
-                            showSyncCard = false
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("Classic View")
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                        }
-                        .font(.caption2.weight(.semibold))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(Color.lvCard.opacity(0.9))
-                        .foregroundStyle(Color.lvText)
-                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
-                        .clipShape(Capsule())
-                    }
-                }
-            }
-            .padding(16)
         }
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .overlay(
@@ -709,6 +768,42 @@ struct DocumentsView: View {
         }
     }
 
+    private func scanPhoneDocuments() async {
+        isScanningPhone = true
+        defer { isScanningPhone = false }
+
+        let fm = FileManager.default
+        if let appDocsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first,
+           let entries = try? fm.contentsOfDirectory(at: appDocsDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            let excluded = Set(["ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log"])
+            let existingNames = Set(items.map { $0.filename.lowercased() })
+            let found = entries.filter { url in
+                let ext = url.pathExtension.lowercased()
+                return !excluded.contains(ext) && !existingNames.contains(url.lastPathComponent.lowercased())
+            }
+            if !found.isEmpty {
+                phoneQueuedURLs = found
+                showToast("Found \(found.count) document(s) on iPhone ready to sync")
+                return
+            }
+        }
+        // Prompt user to pick documents from iPhone Files / iCloud Drive
+        showFileImporter = true
+    }
+
+    private func queuePhoneFiles(_ urls: [URL]) {
+        let excluded = Set(["ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log"])
+        let filtered = urls.filter { !excluded.contains($0.pathExtension.lowercased()) }
+        let existing = Set(phoneQueuedURLs.map { $0.lastPathComponent })
+        let added = filtered.filter { !existing.contains($0.lastPathComponent) }
+        phoneQueuedURLs.append(contentsOf: added)
+        if !added.isEmpty {
+            showToast("Queued \(added.count) iPhone document(s) — tap Sync Now to upload")
+        } else if urls.count > filtered.count {
+            showToast("Skipped system/dev file types (.ini, .yaml, .json, .md)")
+        }
+    }
+
     private func uploadPickedFiles(_ urls: [URL]) async {
         isUploading = true
         uploadCompletedCount = 0
@@ -719,6 +814,7 @@ struct DocumentsView: View {
             uploadTotalCount = 0
         }
         var uploaded = 0
+        var remaining: [URL] = []
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -729,8 +825,12 @@ struct DocumentsView: View {
             )) != nil {
                 uploaded += 1
                 uploadCompletedCount = uploaded
+                phoneUploadedCount += 1
+            } else {
+                remaining.append(url)
             }
         }
+        phoneQueuedURLs = remaining
         if uploaded > 0 {
             showToast("Uploaded \(uploaded) document(s) to PC!")
             await loadSources()
@@ -741,6 +841,9 @@ struct DocumentsView: View {
     private func loadDocConfig() async {
         if let cfg = try? await APIClient.shared.getDocConfig() {
             docConfig = cfg
+        }
+        if let phoneRes = try? await APIClient.shared.listDocuments(view: "phone", limit: 1) {
+            phoneUploadedCount = phoneRes.total
         }
     }
 
@@ -907,6 +1010,136 @@ private struct QuickLookPreviewSheet: UIViewControllerRepresentable {
         }
         @objc func closeTapped() {
             onDismiss()
+        }
+    }
+}
+
+private struct DocDetailsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var docConfig: DocConfigResponse?
+    @Binding var showSyncCard: Bool
+    let phoneCount: Int
+    let uploadedCount: Int
+    let pendingCount: Int
+    let onRefresh: () -> Void
+
+    @State private var folderInput = ""
+    @State private var selectedDrive = "D:\\"
+    @State private var drives: [DriveInfo] = []
+    @State private var isSaving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Text("On iPhone")
+                        Spacer()
+                        Text("\(phoneCount)")
+                            .foregroundStyle(Color.lvText)
+                            .fontWeight(.bold)
+                    }
+                    HStack {
+                        Text("Uploaded to PC")
+                        Spacer()
+                        Text("\(uploadedCount)")
+                            .foregroundStyle(Color.lvEmerald)
+                            .fontWeight(.bold)
+                    }
+                    HStack {
+                        Text("Pending Queue")
+                        Spacer()
+                        Text("\(pendingCount)")
+                            .foregroundStyle(pendingCount > 0 ? Color.lvAmber : Color.lvMuted)
+                            .fontWeight(.bold)
+                    }
+                } header: {
+                    Text("Document Sync Summary")
+                }
+                .listRowBackground(Color.lvCard)
+
+                Section {
+                    if !drives.isEmpty {
+                        Picker("Target PC Drive", selection: $selectedDrive) {
+                            ForEach(drives) { drv in
+                                Text("\(drv.mountpoint) (\(Int(drv.freeGb)) GB free)").tag(drv.mountpoint)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Folder Name (inside LuminaVaultBackups)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.lvMuted)
+                        TextField("iPhone Documents", text: $folderInput)
+                            .font(.subheadline)
+                    }
+
+                    Button {
+                        Task { await saveDestination() }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isSaving { ProgressView().scaleEffect(0.8) }
+                            Text(isSaving ? "Saving..." : "Save Destination")
+                                .fontWeight(.bold)
+                            Spacer()
+                        }
+                    }
+                    .disabled(isSaving)
+                } header: {
+                    Text("PC Upload Destination")
+                }
+                .listRowBackground(Color.lvCard)
+
+                Section {
+                    Button {
+                        withAnimation(.spring(response: 0.3)) {
+                            showSyncCard.toggle()
+                        }
+                        dismiss()
+                    } label: {
+                        Label(
+                            showSyncCard ? "Switch to Classic View" : "Show Sync Card",
+                            systemImage: showSyncCard ? "list.bullet" : "rectangle.stack.fill"
+                        )
+                        .foregroundStyle(Color.lvPrimary)
+                    }
+                }
+                .listRowBackground(Color.lvCard)
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.lvBg.ignoresSafeArea())
+            .navigationTitle("Document Details")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.bold)
+                }
+            }
+            .task {
+                if let cfg = docConfig {
+                    selectedDrive = cfg.drive
+                    folderInput = cfg.folderName
+                }
+                if let drvRes = try? await APIClient.shared.drives() {
+                    drives = drvRes.drives
+                }
+            }
+        }
+    }
+
+    private func saveDestination() async {
+        isSaving = true
+        defer { isSaving = false }
+        let name = folderInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let saved = try? await APIClient.shared.saveDocConfig(
+            drive: selectedDrive,
+            folderName: name.isEmpty ? "iPhone Documents" : name
+        ) {
+            docConfig = saved
+            onRefresh()
         }
     }
 }

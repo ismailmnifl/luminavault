@@ -267,13 +267,22 @@ struct StatsView: View {
     }
 
     private func pcFoldersCard(_ pc: PCStorageStats) -> some View {
-        let maxBytes = max(Int64(1), pc.bySource.map { $0.totalBytes }.max() ?? 1)
+        let totalSourceBytes = pc.bySource.reduce(Int64(0)) { $0 + $1.totalBytes }
+        let denominator = max(Int64(1), max(pc.grandTotalBytes, totalSourceBytes))
         return VStack(alignment: .leading, spacing: 12) {
-            Text("PC FOLDERS BREAKDOWN")
-                .font(.caption2.weight(.bold))
-                .foregroundStyle(Color.lvIndigo)
+            HStack {
+                Text("PC FOLDERS BREAKDOWN")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Color.lvIndigo)
+                Spacer()
+                Text("% of PC library")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+            }
 
             ForEach(pc.bySource) { src in
+                let frac = min(1.0, max(0.0, Double(src.totalBytes) / Double(denominator)))
+                let pct = Int((frac * 100).rounded())
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text(src.sourceLabel)
@@ -281,17 +290,18 @@ struct StatsView: View {
                             .foregroundStyle(Color.lvText)
                             .lineLimit(1)
                         Spacer()
-                        Text("\(src.totalCount) items • \(ByteFormat.string(src.totalBytes))")
+                        Text("\(src.totalCount) items • \(ByteFormat.string(src.totalBytes)) (\(pct)%)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Color.lvMuted)
                     }
                     GeometryReader { geo in
-                        let frac = Double(src.totalBytes) / Double(maxBytes)
                         ZStack(alignment: .leading) {
                             Capsule().fill(Color.lvSurface)
-                            Capsule()
-                                .fill(Color.lvIndigo)
-                                .frame(width: max(6, geo.size.width * CGFloat(min(1, frac))))
+                            if src.totalBytes > 0 {
+                                Capsule()
+                                    .fill(Color.lvIndigo)
+                                    .frame(width: max(4, geo.size.width * CGFloat(frac)))
+                            }
                         }
                     }
                     .frame(height: 6)
@@ -311,20 +321,39 @@ struct StatsView: View {
                 .foregroundStyle(Color.lvCyan)
 
             ForEach(pc.drives) { drv in
+                let usedFrac = min(1.0, max(0.0, drv.usedPercent / 100.0))
+                let totalBytes = max(1.0, drv.totalGb * 1_073_741_824.0)
+                let mediaFrac = min(usedFrac, max(0.0, Double(drv.mediaBytes) / totalBytes))
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Drive \(drv.mountpoint)")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Color.lvText)
                         Spacer()
-                        Text("\(String(format: "%.1f", drv.freeGb)) GB free / \(String(format: "%.0f", drv.totalGb)) GB")
+                        Text("\(String(format: "%.1f", drv.freeGb)) GB free / \(String(format: "%.0f", drv.totalGb)) GB (\(Int(drv.usedPercent.rounded()))% used)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(Color.lvMuted)
                     }
-                    ProgressView(value: min(1.0, drv.usedPercent / 100.0))
-                        .tint(Color.lvCyan)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.lvCard)
+                            if usedFrac > 0 {
+                                Capsule()
+                                    .fill(Color.lvMuted.opacity(0.35))
+                                    .frame(width: max(4, geo.size.width * CGFloat(usedFrac)))
+                            }
+                            if mediaFrac > 0 {
+                                Capsule()
+                                    .fill(Color.lvCyan)
+                                    .frame(width: max(4, geo.size.width * CGFloat(mediaFrac)))
+                            }
+                        }
+                    }
+                    .frame(height: 7)
+
                     if drv.mediaBytes > 0 {
-                        Text("LuminaVault media on this drive: \(ByteFormat.string(drv.mediaBytes))")
+                        let mediaPct = Int(((Double(drv.mediaBytes) / totalBytes) * 100).rounded())
+                        Text("LuminaVault media: \(ByteFormat.string(drv.mediaBytes)) (\(mediaPct)% of drive)")
                             .font(.caption2)
                             .foregroundStyle(Color.lvIndigo)
                     }

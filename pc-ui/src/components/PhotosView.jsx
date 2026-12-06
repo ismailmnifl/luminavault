@@ -196,6 +196,7 @@ export default function PhotosView({
   const [memories, setMemories] = useState([]);
   const [memoriesDateLabel, setMemoriesDateLabel] = useState("");
   const [memoryPreview, setMemoryPreview] = useState(null);
+  const [memoryGroup, setMemoryGroup] = useState(null); // { year, items, idx }
 
   const [placesOpen, setPlacesOpen] = useState(false);
   const [placeItems, setPlaceItems] = useState([]);
@@ -384,13 +385,25 @@ export default function PhotosView({
   const loadMemories = useCallback(async () => {
     if (currentPhoneOnly) return;
     try {
-      const res = await api.listMemories(30);
+      const res = await api.listMemories(100);
       setMemories(res.items || []);
       setMemoriesDateLabel(res.date_label || "Today");
     } catch {
       // ignore
     }
   }, [currentPhoneOnly]);
+
+  const memoriesByYear = useMemo(() => {
+    const map = new Map();
+    for (const m of memories) {
+      const yr = m.taken_at && String(m.taken_at).length >= 4 ? String(m.taken_at).slice(0, 4) : "Memories";
+      if (!map.has(yr)) map.set(yr, []);
+      map.get(yr).push(m);
+    }
+    return Array.from(map.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([year, items]) => ({ year, items, cover: items[0] }));
+  }, [memories]);
 
   const loadAlbums = useCallback(async () => {
     try {
@@ -1405,8 +1418,9 @@ export default function PhotosView({
         </div>
       )}
 
-      {/* Primary Action Toolbar Row */}
-      <div className="flex flex-wrap items-center gap-2">
+      {/* Primary Action Toolbar Row (uniform with DocumentsView) */}
+      <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
         {!currentPhoneOnly && (
           <div className="relative flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] rounded-xl px-3 py-1.5 text-xs">
             <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6] mr-2 shrink-0" />
@@ -1569,6 +1583,7 @@ export default function PhotosView({
             </div>
           )}
         </div>
+        </div>
       </div>
 
       {/* Sub-Tabs Row */}
@@ -1696,15 +1711,24 @@ export default function PhotosView({
             </div>
           ) : (
             <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-              {memories.map((m) => (
+              {memoriesByYear.map((grp) => (
                 <div
-                  key={m.id}
-                  onClick={() => setMemoryPreview(m)}
+                  key={grp.year}
+                  onClick={() => setMemoryGroup({ year: grp.year, items: grp.items, idx: 0 })}
                   className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-[#1E293B] border border-[#374151] hover:border-[#8B5CF6] cursor-pointer group"
                 >
-                  {m.thumb_url && <img src={m.thumb_url} alt={m.filename} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />}
-                  <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/80 to-transparent text-[11px] font-semibold text-white">
-                    {m.taken_at ? new Date(m.taken_at).getFullYear() : ""} • {m.source_label}
+                  {grp.cover?.thumb_url && (
+                    <img
+                      src={grp.cover.thumb_url}
+                      alt={grp.year}
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                    />
+                  )}
+                  <div className="absolute inset-x-0 bottom-0 p-2.5 bg-gradient-to-t from-black/80 to-transparent flex items-center justify-between text-[11px] font-semibold text-white">
+                    <span>{grp.year}</span>
+                    <span className="text-[10px] text-white/80">
+                      {grp.items.length} item{grp.items.length === 1 ? "" : "s"}
+                    </span>
                   </div>
                 </div>
               ))}
@@ -1725,28 +1749,27 @@ export default function PhotosView({
             </button>
           </div>
           <div className="flex gap-3 overflow-x-auto pb-1">
-            {memories.slice(0, 12).map((m) => {
-              const yr = m.taken_at ? new Date(m.taken_at).getFullYear() : "";
-              return (
-                <div
-                  key={m.id}
-                  onClick={() => setMemoryPreview(m)}
-                  className="relative shrink-0 w-44 h-28 rounded-2xl overflow-hidden bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#8B5CF6] cursor-pointer group"
-                >
-                  {m.thumb_url && (
-                    <img
-                      src={m.thumb_url}
-                      alt={m.filename}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  )}
-                  <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent flex items-center justify-between text-[10px] font-semibold text-white">
-                    <span className="truncate">{m.source_label}</span>
-                    <span>{yr}</span>
-                  </div>
+            {memoriesByYear.map((grp) => (
+              <div
+                key={grp.year}
+                onClick={() => setMemoryGroup({ year: grp.year, items: grp.items, idx: 0 })}
+                className="relative shrink-0 w-44 h-28 rounded-2xl overflow-hidden bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#8B5CF6] cursor-pointer group"
+              >
+                {grp.cover?.thumb_url && (
+                  <img
+                    src={grp.cover.thumb_url}
+                    alt={grp.year}
+                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                )}
+                <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/80 to-transparent flex items-center justify-between text-[10px] font-semibold text-white">
+                  <span>{grp.year}</span>
+                  <span className="text-white/80">
+                    {grp.items.length} item{grp.items.length === 1 ? "" : "s"}
+                  </span>
                 </div>
-              );
-            })}
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -2653,7 +2676,7 @@ export default function PhotosView({
           document.body
         )}
 
-      {/* Memory Quick Preview Modal */}
+      {/* Memory Quick Preview Modal (single item) */}
       {memoryPreview &&
         createPortal(
           <div onClick={() => setMemoryPreview(null)} className="fixed inset-0 z-[100] bg-black/90 backdrop-blur-xl flex flex-col items-center justify-center p-4">
@@ -2665,6 +2688,72 @@ export default function PhotosView({
                 <img src={`${memoryPreview.file_url}?web=1`} alt={memoryPreview.filename} className="max-h-[82vh] max-w-full object-contain rounded-2xl" />
               )}
             </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Grouped Year Memory Viewer Modal */}
+      {memoryGroup &&
+        createPortal(
+          <div onClick={() => setMemoryGroup(null)} className="fixed inset-0 z-[100] bg-black/92 backdrop-blur-xl flex flex-col items-center justify-between p-4 sm:p-6">
+            <div onClick={(e) => e.stopPropagation()} className="w-full max-w-5xl flex items-center justify-between text-white">
+              <div>
+                <p className="text-sm font-bold flex items-center gap-2">
+                  <Star className="w-4 h-4 text-[#8B5CF6] fill-current" />
+                  On This Day • {memoriesDateLabel} {memoryGroup.year}
+                </p>
+                <p className="text-xs text-white/60">
+                  {memoryGroup.idx + 1} of {memoryGroup.items.length}
+                </p>
+              </div>
+              <button onClick={() => setMemoryGroup(null)} className="p-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div onClick={(e) => e.stopPropagation()} className="relative flex-1 w-full max-w-5xl flex items-center justify-center my-3 min-h-0">
+              {memoryGroup.idx > 0 && (
+                <button
+                  onClick={() => setMemoryGroup((g) => ({ ...g, idx: Math.max(0, g.idx - 1) }))}
+                  className="absolute left-2 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+              )}
+              {(() => {
+                const cur = memoryGroup.items[memoryGroup.idx];
+                if (!cur) return null;
+                return cur.media_type === "video" ? (
+                  <video key={cur.id} src={cur.file_url} controls autoPlay className="max-h-[68vh] max-w-full rounded-2xl" />
+                ) : (
+                  <img key={cur.id} src={`${cur.file_url}?web=1`} alt={cur.filename} className="max-h-[68vh] max-w-full object-contain rounded-2xl" />
+                );
+              })()}
+              {memoryGroup.idx < memoryGroup.items.length - 1 && (
+                <button
+                  onClick={() => setMemoryGroup((g) => ({ ...g, idx: Math.min(g.items.length - 1, g.idx + 1) }))}
+                  className="absolute right-2 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              )}
+            </div>
+
+            {memoryGroup.items.length > 1 && (
+              <div onClick={(e) => e.stopPropagation()} className="flex gap-2 overflow-x-auto max-w-full py-1 px-2">
+                {memoryGroup.items.map((item, i) => (
+                  <button
+                    key={item.id}
+                    onClick={() => setMemoryGroup((g) => ({ ...g, idx: i }))}
+                    className={`w-12 h-12 rounded-xl overflow-hidden shrink-0 border-2 transition-all ${
+                      i === memoryGroup.idx ? "border-[#8B5CF6] scale-105" : "border-transparent opacity-60 hover:opacity-100"
+                    }`}
+                  >
+                    {item.thumb_url && <img src={item.thumb_url} alt="" className="w-full h-full object-cover" />}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>,
           document.body
         )}

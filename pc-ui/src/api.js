@@ -134,10 +134,15 @@ export const api = {
   // Documents
   documentsStatus: () => request("/api/documents/status"),
   getDocConfig: () => request("/api/documents/config"),
-  saveDocConfig: (drive, folder_name) =>
+  saveDocConfig: (drive, folder_name, excluded_extensions = null, enabled_categories = null) =>
     request("/api/documents/config", {
       method: "POST",
-      body: JSON.stringify({ drive, folder_name }),
+      body: JSON.stringify({
+        drive,
+        folder_name,
+        ...(excluded_extensions !== null ? { excluded_extensions } : {}),
+        ...(enabled_categories !== null ? { enabled_categories } : {}),
+      }),
     }),
   listDocumentSources: () => request("/api/documents/sources"),
   listDuplicateDocuments: () => request("/api/documents/duplicates"),
@@ -215,6 +220,11 @@ export const api = {
     request("/api/people/merge", {
       method: "POST",
       body: JSON.stringify({ source_id, target_id }),
+    }),
+  removePeopleClusters: (ids) =>
+    request("/api/people/remove-clusters", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
     }),
   deletePersonMedia: (personId, delete_from_disk = false) =>
     request(`/api/people/${personId}/delete-media?delete_from_disk=${delete_from_disk}`, {

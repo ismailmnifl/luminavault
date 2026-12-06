@@ -762,6 +762,11 @@ final class APIClient: @unchecked Sendable {
         )
     }
 
+    func removePeopleClusters(ids: [Int]) async throws {
+        let data = try JSONEncoder().encode(["ids": ids])
+        try await requestVoid("/api/people/remove-clusters", method: "POST", body: data)
+    }
+
     // MARK: - Watch (Movies, Series, Anime, SyncPlay)
     func listMovies(query: String = "", profileId: Int? = nil) async throws -> MoviesResponse {
         var comps = URLComponents()

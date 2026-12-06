@@ -70,12 +70,14 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .listRowBackground(Color.lvCard)
                 }
 
                 Section("Library Display") {
                     Toggle("Group by Date & Floating Bar", isOn: $config.showTimelineGrouping)
                     Toggle("Show \"On This Day\" Memories", isOn: $config.showMemories)
                 }
+                .listRowBackground(Color.lvCard)
 
                 Section("Storage & Cleanup") {
                     Button {
@@ -122,6 +124,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.lvCard)
 
                 Section("PC Connection") {
                     Button {
@@ -179,6 +182,7 @@ struct SettingsView: View {
                     }
                     .disabled(isTesting || config.pcUrl.isEmpty)
                 }
+                .listRowBackground(Color.lvCard)
 
                 Section("Sync Preferences") {
                     Toggle("Auto-Sync when PC is Online", isOn: $config.autoSyncOnOpen)
@@ -206,6 +210,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .listRowBackground(Color.lvCard)
 
                 if pcReachable {
                     Section("Advanced Management") {
@@ -242,6 +247,7 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .listRowBackground(Color.lvCard)
                 }
 
                 Section {
@@ -289,6 +295,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Backup Recovery")
                 }
+                .listRowBackground(Color.lvCard)
 
                 if config.vaultPin != nil {
                     Section("Private Vault Security") {
@@ -296,6 +303,7 @@ struct SettingsView: View {
                             config.vaultPin = nil
                         }
                     }
+                    .listRowBackground(Color.lvCard)
                 }
             }
             .scrollContentBackground(.hidden)

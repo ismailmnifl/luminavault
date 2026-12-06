@@ -23,6 +23,7 @@ struct SyncView: View {
     @State private var showStats = false
     @State private var showDestinationSheet = false
     @State private var memoriesLightboxItem: MediaItem? = nil
+    @State private var memoriesLightboxItems: [MediaItem] = []
 
     private var totalCount: Int {
         if syncManager.totalOnPhone > 0 { return syncManager.totalOnPhone }
@@ -122,8 +123,10 @@ struct SyncView: View {
             BackupDestinationSheet(drives: drives, onRefreshHealth: onRefreshHealth)
         }
         .fullScreenCover(item: $memoriesLightboxItem) { item in
-            MediaLightboxView(items: memories, initialItem: item) { deletedId in
+            let scope = memoriesLightboxItems.isEmpty ? memories : memoriesLightboxItems
+            MediaLightboxView(items: scope, initialItem: item) { deletedId in
                 memories.removeAll { $0.id == deletedId }
+                memoriesLightboxItems.removeAll { $0.id == deletedId }
             }
         }
     }
@@ -452,6 +455,15 @@ struct SyncView: View {
         }
     }
 
+    private var memoriesByYear: [(year: String, items: [MediaItem])] {
+        var dict: [String: [MediaItem]] = [:]
+        for item in memories {
+            let yr = (item.takenAt ?? "").count >= 4 ? String((item.takenAt ?? "").prefix(4)) : "Memories"
+            dict[yr, default: []].append(item)
+        }
+        return dict.keys.sorted(by: >).map { (year: $0, items: dict[$0] ?? []) }
+    }
+
     // MARK: - Memories Carousel
     private var memoriesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -478,41 +490,42 @@ struct SyncView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(memories.prefix(12)) { item in
-                        ZStack(alignment: .bottomLeading) {
-                            Rectangle()
-                                .fill(Color.lvSurface)
-                                .frame(width: 170, height: 118)
-                                .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
-                                .clipped()
+                    ForEach(memoriesByYear, id: \.year) { group in
+                        if let cover = group.items.first {
+                            ZStack(alignment: .bottomLeading) {
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .frame(width: 170, height: 118)
+                                    .overlay(AuthAsyncImage(pathOrURL: cover.thumbUrl))
+                                    .clipped()
 
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.75)],
-                                startPoint: .center,
-                                endPoint: .bottom
-                            )
+                                LinearGradient(
+                                    colors: [.clear, .black.opacity(0.78)],
+                                    startPoint: .center,
+                                    endPoint: .bottom
+                                )
 
-                            HStack {
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text("On This Day")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                    if let taken = item.takenAt, taken.count >= 4 {
-                                        Text(String(taken.prefix(4)))
-                                            .font(.system(size: 10))
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text("On This Day")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(.white)
+                                        Text("\(group.year) • \(group.items.count) item\(group.items.count == 1 ? "" : "s")")
+                                            .font(.system(size: 10, weight: .medium))
                                             .foregroundStyle(.white.opacity(0.85))
                                     }
+                                    Spacer()
+                                    Image(systemName: "photo.stack.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.white)
                                 }
-                                Spacer()
-                                Image(systemName: item.mediaType == "video" ? "play.circle.fill" : "photo.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.white)
+                                .padding(10)
                             }
-                            .padding(10)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 18))
-                        .onTapGesture {
-                            memoriesLightboxItem = item
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                            .onTapGesture {
+                                memoriesLightboxItems = group.items
+                                memoriesLightboxItem = cover
+                            }
                         }
                     }
                 }
@@ -734,7 +747,7 @@ struct SyncView: View {
         if let mediaRes = try? await APIClient.shared.listMedia(sourceLabel: config.targetFolder, limit: 9, offset: 0) {
             self.recentSynced = mediaRes.items
         }
-        if let memRes = try? await APIClient.shared.listMemories(limit: 12) {
+        if let memRes = try? await APIClient.shared.listMemories(limit: 100) {
             self.memories = memRes.items
         }
         if let albRes = try? await APIClient.shared.listAlbums() {
@@ -786,66 +799,316 @@ private struct BackupDestinationSheet: View {
         return nil
     }
 
+    private var backupProgress: Double {
+        guard syncManager.totalOnPhone > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(syncManager.alreadySyncedCount) / Double(syncManager.totalOnPhone)))
+    }
+
+    private var backupPct: Int {
+        Int((backupProgress * 100).rounded())
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                Section("PC Destination") {
-                    Picker("Target Drive", selection: $config.targetDrive) {
-                        if drives.isEmpty {
-                            Text(config.targetDrive).tag(config.targetDrive)
-                        } else {
-                            ForEach(drives) { drv in
-                                Text("\(drv.mountpoint) (\(Int(drv.freeGb ?? 0)) GB free)").tag(drv.mountpoint)
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 16) {
+                    // Backup Overview Card
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Label("BACKUP OVERVIEW", systemImage: "icloud.and.arrow.up.fill")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(Color.lvPrimary)
+                            Spacer()
+                            let allDone = syncManager.totalOnPhone > 0 && syncManager.pendingAssets.isEmpty
+                            Text(syncManager.isSyncing ? "Syncing \(backupPct)%" : allDone ? "Up to Date" : "Ready")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    syncManager.isSyncing
+                                        ? Color.lvPrimary.opacity(0.16)
+                                        : allDone ? Color.lvEmerald.opacity(0.16) : Color.lvCyan.opacity(0.16)
+                                )
+                                .foregroundStyle(
+                                    syncManager.isSyncing
+                                        ? Color.lvPrimary
+                                        : allDone ? Color.lvEmerald : Color.lvCyan
+                                )
+                                .clipShape(Capsule())
+                        }
+
+                        if syncManager.totalOnPhone > 0 {
+                            VStack(alignment: .leading, spacing: 6) {
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule().fill(Color.lvSurface)
+                                        Capsule()
+                                            .fill(LinearGradient.lvBackup)
+                                            .frame(width: max(backupProgress > 0 ? 8 : 0, geo.size.width * CGFloat(backupProgress)))
+                                    }
+                                }
+                                .frame(height: 8)
+
+                                HStack {
+                                    Text("\(backupPct)% backed up")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.lvText)
+                                    Spacer()
+                                    Text(syncManager.statusMessage)
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.lvMuted)
+                                        .lineLimit(1)
+                                }
                             }
                         }
-                    }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Phone Folder Name")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
-                        TextField(config.deviceName, text: $config.targetFolder)
-                    }
+                        HStack(spacing: 10) {
+                            detailMetricTile(
+                                title: "On iPhone",
+                                value: "\(syncManager.totalOnPhone)",
+                                subtitle: ByteFormat.string(syncManager.phoneTotalBytes),
+                                color: Color.lvText
+                            )
+                            detailMetricTile(
+                                title: "Backed Up",
+                                value: "\(syncManager.alreadySyncedCount)",
+                                subtitle: syncManager.uploadedThisSession > 0 ? "+\(syncManager.uploadedThisSession) now" : "Verified",
+                                color: Color.lvEmerald
+                            )
+                            detailMetricTile(
+                                title: "Pending",
+                                value: "\(syncManager.pendingAssets.count)",
+                                subtitle: syncManager.pendingBytes > 0 ? ByteFormat.string(syncManager.pendingBytes) : "0 B",
+                                color: syncManager.pendingAssets.isEmpty ? Color.lvMuted : Color.lvAmber
+                            )
+                        }
 
-                    if let err = folderValidationError {
-                        Label(err, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvRose)
-                    }
-                }
+                        if syncManager.isSyncing && !syncManager.currentFilename.isEmpty {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .scaleEffect(0.75)
+                                Text("Uploading \(syncManager.currentFilename)")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.lvText)
+                                    .lineLimit(1)
+                                Spacer()
+                                if syncManager.uploadSpeedBytesPerSec > 0 {
+                                    Text("\(ByteFormat.string(Int64(syncManager.uploadSpeedBytesPerSec)))/s")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(Color.lvCyan)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.lvSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
 
-                Section("Privacy") {
-                    Toggle(isOn: $syncManager.syncDirectlyToVault) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Upload Directly to Private Vault")
-                                .font(.subheadline.weight(.semibold))
-                            Text("New uploads bypass public gallery & hide on PC disk")
-                                .font(.caption2)
+                        if let err = syncManager.lastError, !err.isEmpty {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvRose)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+
+                    // Media & Connection Details Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("DEVICE & LIBRARY DETAILS", systemImage: "iphone.gen3")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.lvAccent)
+
+                        VStack(spacing: 10) {
+                            detailInfoRow(
+                                label: "Photos & Videos",
+                                value: "\(syncManager.phonePhotosCount) photos • \(syncManager.phoneVideosCount) videos"
+                            )
+                            if syncManager.phoneLivePhotosCount > 0 {
+                                Divider().overlay(Color.lvBorder)
+                                detailInfoRow(
+                                    label: "Live Photos",
+                                    value: "\(syncManager.phoneLivePhotosCount) paired clips"
+                                )
+                            }
+                            Divider().overlay(Color.lvBorder)
+                            detailInfoRow(label: "Device Name", value: config.deviceName)
+                            Divider().overlay(Color.lvBorder)
+                            detailInfoRow(
+                                label: "Network",
+                                value: syncManager.isOnWiFi ? "Wi-Fi Connected" : "Cellular Data",
+                                valueColor: syncManager.isOnWiFi ? Color.lvEmerald : Color.lvAmber
+                            )
+                            Divider().overlay(Color.lvBorder)
+                            detailInfoRow(label: "PC Endpoint", value: config.pcBaseURL)
+                        }
+                    }
+                    .padding(16)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+
+                    // PC Destination Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("PC DESTINATION", systemImage: "externaldrive.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.lvCyan)
+
+                        if !drives.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(drives) { drv in
+                                        let active = config.targetDrive.uppercased() == drv.mountpoint.uppercased()
+                                        Button {
+                                            config.targetDrive = drv.mountpoint
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text("Drive \(drv.mountpoint)")
+                                                    .font(.caption.weight(.bold))
+                                                Text("\(String(format: "%.0f", drv.freeGb ?? 0)) GB free")
+                                                    .font(.caption2)
+                                                    .opacity(0.85)
+                                            }
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(active ? Color.lvPrimary.opacity(0.16) : Color.lvSurface)
+                                            .foregroundStyle(active ? Color.lvPrimary : Color.lvText)
+                                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
+                                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Phone Folder Name")
+                                .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color.lvMuted)
+                            TextField(config.deviceName, text: $config.targetFolder)
+                                .font(.subheadline)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(Color.lvSurface)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.lvBorder, lineWidth: 1))
+                        }
+
+                        let cleanFolder = config.targetFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Backup Path")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.lvMuted)
+                            Text("\(config.targetDrive.trimmingCharacters(in: CharacterSet(charactersIn: "\\")))\\LuminaVaultBackups\\\(cleanFolder.isEmpty ? config.deviceName : cleanFolder)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(Color.lvText)
+                                .lineLimit(2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .background(Color.lvSurface)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                        if let err = folderValidationError {
+                            Label(err, systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(Color.lvRose)
                         }
                     }
-                    .tint(Color.lvAmber)
-                }
+                    .padding(16)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
 
-                Section("Verify & Recovery") {
-                    Button {
-                        dismiss()
-                        Task {
-                            await syncManager.verifyPCBackupsAndResync(autoStartSync: true)
-                            onRefreshHealth()
+                    // Privacy & Sync Card
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("PRIVACY & PREFERENCES", systemImage: "lock.shield.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.lvAmber)
+
+                        Toggle(isOn: $syncManager.syncDirectlyToVault) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Upload Directly to Private Vault")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("New uploads bypass public gallery & hide on PC disk")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
                         }
-                    } label: {
-                        Label("Verify PC Backups on Disk & Re-Sync", systemImage: "checkmark.shield.fill")
+                        .tint(Color.lvAmber)
+
+                        Divider().overlay(Color.lvBorder)
+
+                        Toggle(isOn: $config.wifiOnlySync) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Sync on Wi-Fi Only")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.lvText)
+                                Text("Pause automatic uploads over cellular")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.lvMuted)
+                            }
+                        }
+                        .tint(Color.lvPrimary)
+                    }
+                    .padding(16)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
+
+                    // Verify & Recovery Card
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("VERIFY & RECOVERY", systemImage: "checkmark.shield.fill")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Color.lvEmerald)
+
+                        Button {
+                            dismiss()
+                            Task {
+                                await syncManager.verifyPCBackupsAndResync(autoStartSync: true)
+                                onRefreshHealth()
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.shield.fill")
+                                Text("Verify PC Backups on Disk & Re-Sync")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                            .padding(12)
+                            .background(Color.lvPrimary.opacity(0.14))
                             .foregroundStyle(Color.lvPrimary)
-                    }
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
 
-                    Button(role: .destructive) {
-                        showResetConfirm = true
-                    } label: {
-                        Label("Reset Sync & Re-Backup Everything", systemImage: "arrow.counterclockwise.circle.fill")
+                        Button {
+                            showResetConfirm = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.counterclockwise.circle.fill")
+                                Text("Reset Sync & Re-Backup Everything")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption)
+                            }
+                            .padding(12)
+                            .background(Color.lvRose.opacity(0.14))
+                            .foregroundStyle(Color.lvRose)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
                     }
+                    .padding(16)
+                    .background(Color.lvCard)
+                    .overlay(RoundedRectangle(cornerRadius: 22).stroke(Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 22))
                 }
+                .padding(16)
             }
+            .background(Color.lvBg.ignoresSafeArea())
             .navigationTitle("Backup Details")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -877,6 +1140,40 @@ private struct BackupDestinationSheet: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
+        }
+    }
+
+    private func detailMetricTile(title: String, value: String, subtitle: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.lvText)
+            Text(subtitle)
+                .font(.caption2)
+                .foregroundStyle(Color.lvMuted)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(11)
+        .background(Color.lvSurface)
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvBorder, lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func detailInfoRow(label: String, value: String, valueColor: Color = Color.lvText) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.lvMuted)
+            Spacer()
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
     }
 }

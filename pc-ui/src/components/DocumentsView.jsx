@@ -40,9 +40,22 @@ const CATEGORIES = [
   { id: "word", label: "Word" },
   { id: "spreadsheet", label: "Excel & CSV" },
   { id: "presentation", label: "Slides" },
-  { id: "text", label: "Text & Code" },
+  { id: "design", label: "SVG" },
+  { id: "text", label: "Text" },
   { id: "ebook", label: "eBooks" },
   { id: "archive", label: "Archives" },
+];
+
+const SYSTEM_EXCLUDABLE_EXTS = [
+  "ini",
+  "yaml",
+  "yml",
+  "json",
+  "md",
+  "markdown",
+  "xml",
+  "conf",
+  "log",
 ];
 
 function formatBytes(bytes) {
@@ -100,6 +113,8 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   const [uploadFolder, setUploadFolder] = useState("iPhone Documents");
   const [docConfig, setDocConfig] = useState(null);
   const [savingDocConfig, setSavingDocConfig] = useState(false);
+  const [excludedExts, setExcludedExts] = useState(["ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log"]);
+  const [enabledCategories, setEnabledCategories] = useState([]);
 
   const [folderMenuOpen, setFolderMenuOpen] = useState(false);
   const [browseOpen, setBrowseOpen] = useState(false);
@@ -163,6 +178,12 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
         setDocConfig(cfgRes);
         setUploadDrive((prev) => prev || cfgRes.drive || "");
         setUploadFolder((prev) => (prev === "iPhone Documents" && cfgRes.folder_name ? cfgRes.folder_name : prev));
+        if (Array.isArray(cfgRes.excluded_extensions)) {
+          setExcludedExts(cfgRes.excluded_extensions);
+        }
+        if (Array.isArray(cfgRes.enabled_categories)) {
+          setEnabledCategories(cfgRes.enabled_categories);
+        }
       }
       setItems(docsRes.items || []);
       setTotal(docsRes.total || 0);
@@ -1162,6 +1183,64 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                 <p className="text-[11px] text-[#94A3B8] font-mono truncate">
                   Path: {(uploadDrive || "D:\\").replace(/\\$/, "")}\LuminaVaultBackups\{uploadFolder.trim() || "Documents"}
                 </p>
+
+                <div className="pt-2 border-t border-slate-200 dark:border-[#374151] space-y-2">
+                  <label className="block text-[11px] font-semibold text-[#94A3B8]">
+                    Excluded System / Dev File Types (checked = hidden)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SYSTEM_EXCLUDABLE_EXTS.map((ext) => {
+                      const excluded = excludedExts.includes(ext);
+                      return (
+                        <button
+                          key={ext}
+                          type="button"
+                          onClick={() =>
+                            setExcludedExts((prev) =>
+                              prev.includes(ext) ? prev.filter((x) => x !== ext) : [...prev, ext]
+                            )
+                          }
+                          className={`px-2 py-1 rounded-lg text-[10px] font-semibold border transition-colors ${
+                            excluded
+                              ? "border-rose-500/50 bg-rose-500/15 text-rose-400"
+                              : "border-slate-200 dark:border-[#374151] text-[#94A3B8]"
+                          }`}
+                        >
+                          {excluded ? "✕ " : "✓ "}.{ext}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-200 dark:border-[#374151] space-y-2">
+                  <label className="block text-[11px] font-semibold text-[#94A3B8]">
+                    Visible Document Types (leave all unchecked to show all)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CATEGORIES.filter((c) => c.id !== "all").map((c) => {
+                      const checked = enabledCategories.includes(c.id);
+                      return (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() =>
+                            setEnabledCategories((prev) =>
+                              prev.includes(c.id) ? prev.filter((x) => x !== c.id) : [...prev, c.id]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border transition-colors ${
+                            checked
+                              ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
+                              : "border-slate-200 dark:border-[#374151] text-[#94A3B8]"
+                          }`}
+                        >
+                          {checked ? "✓ " : ""}{c.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               <div className="flex items-center gap-2">
@@ -1171,9 +1250,15 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                   onClick={async () => {
                     setSavingDocConfig(true);
                     try {
-                      const saved = await api.saveDocConfig(uploadDrive || "D:\\", uploadFolder.trim() || "iPhone Documents");
+                      const saved = await api.saveDocConfig(
+                        uploadDrive || "D:\\",
+                        uploadFolder.trim() || "iPhone Documents",
+                        excludedExts,
+                        enabledCategories
+                      );
                       setDocConfig(saved);
-                      onToast?.(`Phone documents will save to ${saved.destination}`, "success");
+                      loadData();
+                      onToast?.(`Saved destination & document filters (${saved.destination})`, "success");
                     } catch (err) {
                       onToast?.(err.message, "error");
                     } finally {

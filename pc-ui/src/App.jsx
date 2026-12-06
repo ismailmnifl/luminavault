@@ -444,7 +444,7 @@ export default function App() {
     { id: "watch", label: "Watch", icon: Film },
     { id: "documents", label: "Documents", icon: FileText, count: health?.counts?.documents },
     { id: "private", label: "Private Vault", icon: Lock },
-    { id: "sync", label: "Drives & Sync", icon: HardDrive },
+    { id: "sync", label: "Settings", icon: Settings },
   ];
 
   const statusPillLabel = syncSessionError
@@ -715,7 +715,7 @@ export default function App() {
               <button
                 onClick={() => setActiveTab("sync")}
                 className="p-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
-                title="Drives & Settings"
+                title="Settings"
               >
                 <Settings className="w-4 h-4 text-[#94A3B8]" />
               </button>

@@ -869,6 +869,8 @@ class DocScourReq(BaseModel):
 class DocConfigReq(BaseModel):
     drive: str
     folder_name: str
+    excluded_extensions: Optional[List[str]] = None
+    enabled_categories: Optional[List[str]] = None
 
 
 # ---------------- Helper Functions ----------------
@@ -2897,6 +2899,22 @@ def merge_people(req: PersonMergeReq):
     return {"merged": True, "target_id": req.target_id}
 
 
+class PeopleRemoveReq(BaseModel):
+    ids: List[int]
+
+
+@app.post("/api/people/remove-clusters")
+def remove_people_clusters(req: PeopleRemoveReq):
+    ids = [int(i) for i in req.ids if i]
+    if not ids:
+        return {"removed": 0}
+    placeholders = ",".join("?" for _ in ids)
+    with db_session() as conn:
+        conn.execute(f"DELETE FROM faces WHERE person_id IN ({placeholders})", ids)
+        conn.execute(f"DELETE FROM people WHERE id IN ({placeholders})", ids)
+    return {"removed": len(ids)}
+
+
 @app.post("/api/people/{person_id}/delete-media")
 def delete_person_media(person_id: int, delete_from_disk: bool = Query(False)):
     with db_session() as conn:
@@ -3119,10 +3137,18 @@ def get_document_config():
     drive = get_setting("doc_upload_drive", get_setting("default_upload_drive", default_drv)) or default_drv
     folder_name = _clean_label(get_setting("doc_upload_folder", "iPhone Documents"), "iPhone Documents")
     dest = str(Path(drive) / "LuminaVaultBackups" / folder_name)
+    excluded_exts = sorted(documents_manager.get_excluded_doc_extensions())
+    enabled_cats_raw = get_setting("doc_enabled_categories", "")
+    try:
+        enabled_cats = json.loads(enabled_cats_raw) if enabled_cats_raw else []
+    except Exception:
+        enabled_cats = []
     return {
         "drive": drive,
         "folder_name": folder_name,
         "destination": dest,
+        "excluded_extensions": excluded_exts,
+        "enabled_categories": enabled_cats,
     }
 
 
@@ -3137,6 +3163,12 @@ def save_document_config(req: DocConfigReq):
     safe_folder = "".join(c for c in clean_folder if c not in '<>:"/\\|?*').strip() or "iPhone Documents"
     set_setting("doc_upload_drive", drv)
     set_setting("doc_upload_folder", safe_folder)
+    if req.excluded_extensions is not None:
+        cleaned_exts = sorted({str(x).lower().lstrip(".") for x in req.excluded_extensions if str(x).strip()})
+        set_setting("doc_excluded_extensions", json.dumps(cleaned_exts))
+    if req.enabled_categories is not None:
+        cleaned_cats = [str(c).lower().strip() for c in req.enabled_categories if str(c).strip()]
+        set_setting("doc_enabled_categories", json.dumps(cleaned_cats))
     return get_document_config()
 
 
@@ -3245,9 +3277,26 @@ def list_documents_api(
         clauses.append("deleted_at IS NULL")
         clauses.append("is_archived = 0")
 
+    excluded_exts = sorted(documents_manager.get_excluded_doc_extensions())
+    if excluded_exts:
+        placeholders = ",".join("?" for _ in excluded_exts)
+        clauses.append(f"LOWER(extension) NOT IN ({placeholders})")
+        params.extend(excluded_exts)
+
     if category and category != "all":
         clauses.append("doc_category = ?")
         params.append(category)
+    else:
+        enabled_cats_raw = get_setting("doc_enabled_categories", "")
+        if enabled_cats_raw:
+            try:
+                enabled_cats = [str(c).lower().strip() for c in json.loads(enabled_cats_raw) if str(c).strip()]
+                if enabled_cats:
+                    cat_ph = ",".join("?" for _ in enabled_cats)
+                    clauses.append(f"doc_category IN ({cat_ph})")
+                    params.extend(enabled_cats)
+            except Exception:
+                pass
     if drive_root and drive_root.strip():
         drv = drive_root.strip().rstrip("/\\") + "\\"
         clauses.append("UPPER(drive_root) = UPPER(?)")

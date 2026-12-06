@@ -17,6 +17,7 @@ import {
   CheckSquare,
   UserCheck,
   UserPlus,
+  UserMinus,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -58,6 +59,13 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [deleteSelectedModalOpen, setDeleteSelectedModalOpen] = useState(false);
   const [marqueeBox, setMarqueeBox] = useState(null);
+
+  // Multi-select faces on the main People grid (long-click or Select button)
+  const [peopleSelectMode, setPeopleSelectMode] = useState(false);
+  const [selectedPeopleIds, setSelectedPeopleIds] = useState(() => new Set());
+  const [removeFacesModalOpen, setRemoveFacesModalOpen] = useState(false);
+  const longPressTimerRef = useRef(null);
+  const longPressedRef = useRef(false);
 
   const gridAreaRef = useRef(null);
   const dragStateRef = useRef(null);
@@ -147,7 +155,38 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
     };
   }, []);
 
+  const toggleSelectPersonId = (id) => {
+    setSelectedPeopleIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleRemoveFacesOnly = async (ids) => {
+    if (!ids?.length) return;
+    try {
+      const res = await api.removePeopleClusters(ids);
+      setPeople((prev) => prev.filter((p) => !ids.includes(p.id)));
+      setSelectedPeopleIds(new Set());
+      setPeopleSelectMode(false);
+      setRemoveFacesModalOpen(false);
+      onToast?.(`Removed ${res.removed} face(s) — all photos kept in library`, "success");
+    } catch (err) {
+      onToast?.(err.message, "error");
+    }
+  };
+
   const openPersonFolder = async (person) => {
+    if (longPressedRef.current) {
+      longPressedRef.current = false;
+      return;
+    }
+    if (peopleSelectMode) {
+      toggleSelectPersonId(person.id);
+      return;
+    }
     if (mergeMode) {
       if (!mergeSource) {
         setMergeSource(person);
@@ -531,11 +570,30 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => {
+              setPeopleSelectMode((m) => {
+                if (m) setSelectedPeopleIds(new Set());
+                return !m;
+              });
+              setMergeMode(false);
+              setMergeSource(null);
+            }}
+            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border ${
+              peopleSelectMode ? "border-[#3B82F6] bg-[#3B82F6] text-white" : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+            }`}
+          >
+            <CheckSquare className="w-3.5 h-3.5" />
+            {peopleSelectMode ? "Done" : "Select Faces"}
+          </button>
+
           <button
             onClick={() => {
               setMergeMode((m) => !m);
               setMergeSource(null);
+              setPeopleSelectMode(false);
+              setSelectedPeopleIds(new Set());
             }}
             className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border ${
               mergeMode ? "border-[#3B82F6] bg-[#3B82F6] text-white" : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
@@ -557,6 +615,32 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
           </button>
         </div>
       </div>
+
+      {peopleSelectMode && (
+        <div className="glass-card p-3 flex flex-wrap items-center justify-between gap-3 border-[#3B82F6]/35">
+          <div className="flex items-center gap-3 text-xs">
+            <span className="font-bold text-[#3B82F6]">{selectedPeopleIds.size} face(s) selected</span>
+            <button
+              onClick={() => {
+                if (selectedPeopleIds.size === people.length) setSelectedPeopleIds(new Set());
+                else setSelectedPeopleIds(new Set(people.map((p) => p.id)));
+              }}
+              className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-[#374151] font-medium hover:border-[#3B82F6]"
+            >
+              {selectedPeopleIds.size === people.length ? "Deselect All" : "Select All"}
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setRemoveFacesModalOpen(true)}
+              disabled={selectedPeopleIds.size === 0}
+              className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-[#EF4444] text-white text-xs font-semibold disabled:opacity-40"
+            >
+              <UserMinus className="w-3.5 h-3.5" /> Remove Face(s) (Keep Photos)
+            </button>
+          </div>
+        </div>
+      )}
 
       {loading ? (
         <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-4">
@@ -582,12 +666,33 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
           {people.map((person) => {
             const isMergeFirst = mergeSource?.id === person.id;
+            const isPersonSelected = peopleSelectMode && selectedPeopleIds.has(person.id);
             return (
               <div
                 key={person.id}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 || mergeMode) return;
+                  if (e.target.closest("button, input")) return;
+                  longPressedRef.current = false;
+                  clearTimeout(longPressTimerRef.current);
+                  longPressTimerRef.current = setTimeout(() => {
+                    longPressedRef.current = true;
+                    setPeopleSelectMode(true);
+                    setSelectedPeopleIds((prev) => {
+                      const next = new Set(prev);
+                      next.add(person.id);
+                      return next;
+                    });
+                  }, 450);
+                }}
+                onPointerUp={() => clearTimeout(longPressTimerRef.current)}
+                onPointerLeave={() => clearTimeout(longPressTimerRef.current)}
+                onPointerCancel={() => clearTimeout(longPressTimerRef.current)}
                 onClick={() => openPersonFolder(person)}
-                className={`group glass-card p-3 cursor-pointer hover:-translate-y-0.5 transition-all ${
-                  isMergeFirst ? "border-[#3B82F6] ring-4 ring-[#3B82F6]/30" : "hover:border-[#3B82F6]/60"
+                className={`group glass-card p-3 cursor-pointer hover:-translate-y-0.5 transition-all select-none ${
+                  isMergeFirst || isPersonSelected
+                    ? "border-[#3B82F6] ring-4 ring-[#3B82F6]/30"
+                    : "hover:border-[#3B82F6]/60"
                 }`}
               >
                 <div className="relative aspect-square rounded-2xl overflow-hidden bg-[#0F172A] mb-3">
@@ -596,16 +701,40 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-[#94A3B8]"><ImageIcon className="w-8 h-8" /></div>
                   )}
-                  {!mergeMode && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPersonToDelete(person);
-                      }}
-                      className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/70 hover:bg-[#EF4444] text-white opacity-0 group-hover:opacity-100"
+                  {peopleSelectMode && (
+                    <div
+                      className={`absolute top-2 left-2 w-6 h-6 rounded-full flex items-center justify-center border-2 ${
+                        isPersonSelected
+                          ? "bg-[#3B82F6] border-white text-white"
+                          : "bg-black/50 border-white/80 text-transparent"
+                      }`}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                      <Check className="w-3.5 h-3.5" />
+                    </div>
+                  )}
+                  {!mergeMode && !peopleSelectMode && (
+                    <div className="absolute top-2 right-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <button
+                        title="Remove Face Only (Keep Photos)"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveFacesOnly([person.id]);
+                        }}
+                        className="p-1.5 rounded-lg bg-black/75 hover:bg-[#F59E0B] text-white"
+                      >
+                        <UserMinus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        title="Delete Person Photos"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setPersonToDelete(person);
+                        }}
+                        className="p-1.5 rounded-lg bg-black/75 hover:bg-[#EF4444] text-white"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   )}
                   <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/75 text-white text-[10px] font-semibold">
                     {person.photo_count}
@@ -666,6 +795,35 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
       </div>
 
       {deletePersonModal}
+
+      {removeFacesModalOpen &&
+        createPortal(
+          <div onClick={() => setRemoveFacesModalOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-xl flex items-center justify-center p-4">
+            <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
+              <h3 className="text-sm font-bold text-[#EF4444]">
+                Remove {selectedPeopleIds.size} Face(s)?
+              </h3>
+              <p className="text-xs text-[#94A3B8] leading-relaxed">
+                Your photos and videos will remain untouched in your library. Only the selected face clusters will be removed.
+              </p>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => setRemoveFacesModalOpen(false)}
+                  className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-[#374151] text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => handleRemoveFacesOnly(Array.from(selectedPeopleIds))}
+                  className="flex-1 py-2.5 rounded-xl bg-[#EF4444] text-white text-xs font-semibold"
+                >
+                  Remove Faces Only
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

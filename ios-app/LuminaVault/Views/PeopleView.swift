@@ -15,6 +15,9 @@ struct PeopleView: View {
 
     @State private var mergeMode = false
     @State private var mergeSource: PersonCluster? = nil
+    @State private var selectMode = false
+    @State private var selectedIds: Set<Int> = []
+    @State private var showRemoveFacesConfirm = false
 
     private let smartCategories: [(String, String)] = [
         ("Dogs", "dog"),
@@ -42,6 +45,42 @@ struct PeopleView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 18) {
                             quickActionButtons
+
+                            if selectMode {
+                                HStack(spacing: 10) {
+                                    Text("\(selectedIds.count) selected")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Color.lvPrimary)
+                                    Spacer()
+                                    Button(selectedIds.count == sortedPeople.count ? "Deselect" : "All") {
+                                        if selectedIds.count == sortedPeople.count {
+                                            selectedIds.removeAll()
+                                        } else {
+                                            selectedIds = Set(sortedPeople.map { $0.id })
+                                        }
+                                    }
+                                    .font(.caption.weight(.semibold))
+
+                                    Button("Remove Faces") {
+                                        showRemoveFacesConfirm = true
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.lvRose)
+                                    .disabled(selectedIds.isEmpty)
+
+                                    Button("Done") {
+                                        selectMode = false
+                                        selectedIds.removeAll()
+                                    }
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.lvText)
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .background(Color.lvPrimary.opacity(0.14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.lvPrimary.opacity(0.35), lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 14))
+                            }
 
                             if mergeMode {
                                 HStack(spacing: 10) {
@@ -109,7 +148,18 @@ struct PeopleView: View {
                                     spacing: 18
                                 ) {
                                     ForEach(sortedPeople) { person in
-                                        if mergeMode {
+                                        if selectMode {
+                                            Button {
+                                                if selectedIds.contains(person.id) {
+                                                    selectedIds.remove(person.id)
+                                                } else {
+                                                    selectedIds.insert(person.id)
+                                                }
+                                            } label: {
+                                                personCard(person)
+                                            }
+                                            .buttonStyle(.plain)
+                                        } else if mergeMode {
                                             Button {
                                                 handleMergeTap(person)
                                             } label: {
@@ -130,6 +180,13 @@ struct PeopleView: View {
                                             .buttonStyle(.plain)
                                             .contextMenu {
                                                 Button {
+                                                    selectMode = true
+                                                    selectedIds = [person.id]
+                                                } label: {
+                                                    Label("Select Multiple Faces", systemImage: "checkmark.circle")
+                                                }
+
+                                                Button {
                                                     newNameText = person.isNamed ? person.name : ""
                                                     renamingPerson = person
                                                 } label: {
@@ -141,6 +198,12 @@ struct PeopleView: View {
                                                     mergeSource = person
                                                 } label: {
                                                     Label("Merge Into Another Face...", systemImage: "arrow.triangle.merge")
+                                                }
+
+                                                Button(role: .destructive) {
+                                                    Task { await removeFacesOnly(ids: [person.id]) }
+                                                } label: {
+                                                    Label("Remove Face (Keep Photos)", systemImage: "person.crop.circle.badge.minus")
                                                 }
 
                                                 Button(role: .destructive) {
@@ -214,6 +277,19 @@ struct PeopleView: View {
                 Button("Cancel", role: .cancel) { renamingPerson = nil }
             }
             .confirmationDialog(
+                "Remove \(selectedIds.count) selected face(s)?",
+                isPresented: $showRemoveFacesConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("Remove Faces Only (Keep All Photos)", role: .destructive) {
+                    let ids = Array(selectedIds)
+                    Task { await removeFacesOnly(ids: ids) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your photos will remain untouched in your library. Only the face clusters will be removed.")
+            }
+            .confirmationDialog(
                 "Delete all \(deletingPerson?.photoCount ?? 0) photo(s) of \(deletingPerson?.name ?? "this person")?",
                 isPresented: Binding(
                     get: { deletingPerson != nil },
@@ -268,11 +344,39 @@ struct PeopleView: View {
 
     private var quickActionButtons: some View {
         HStack(spacing: 10) {
+            if !people.isEmpty {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    selectMode.toggle()
+                    if !selectMode { selectedIds.removeAll() }
+                    mergeMode = false
+                    mergeSource = nil
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: selectMode ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(selectMode ? Color.lvPrimary : Color.lvPrimary)
+                        Text(selectMode ? "Done" : "Select")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.lvText)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity)
+                    .background(selectMode ? Color.lvPrimary.opacity(0.16) : Color.lvCard.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(selectMode ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
             if people.count >= 2 {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     mergeMode.toggle()
                     if !mergeMode { mergeSource = nil }
+                    selectMode = false
+                    selectedIds.removeAll()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.merge")
@@ -353,6 +457,7 @@ struct PeopleView: View {
 
     private func personCard(_ person: PersonCluster) -> some View {
         let isMergeSource = mergeSource?.id == person.id
+        let isSelected = selectMode && selectedIds.contains(person.id)
         return VStack(alignment: .leading, spacing: 8) {
             Rectangle()
                 .fill(Color.lvSurface)
@@ -364,10 +469,16 @@ struct PeopleView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 18))
                 .overlay(
                     RoundedRectangle(cornerRadius: 18)
-                        .stroke(isMergeSource ? Color.lvPrimary : Color.lvBorder.opacity(0.6), lineWidth: isMergeSource ? 3 : 1)
+                        .stroke((isMergeSource || isSelected) ? Color.lvPrimary : Color.lvBorder.opacity(0.6), lineWidth: (isMergeSource || isSelected) ? 3 : 1)
                 )
                 .overlay(alignment: .topLeading) {
-                    if isMergeSource {
+                    if selectMode {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 22))
+                            .foregroundStyle(isSelected ? Color.lvPrimary : .white.opacity(0.85))
+                            .background(Circle().fill(isSelected ? Color.white : Color.black.opacity(0.35)))
+                            .padding(8)
+                    } else if isMergeSource {
                         Text("Selected")
                             .font(.system(size: 10, weight: .bold))
                             .padding(.horizontal, 8)
@@ -442,6 +553,14 @@ struct PeopleView: View {
         try? await APIClient.shared.renamePerson(id: person.id, name: trimmed)
         renamingPerson = nil
         await loadPeople()
+    }
+
+    private func removeFacesOnly(ids: [Int]) async {
+        guard !ids.isEmpty else { return }
+        try? await APIClient.shared.removePeopleClusters(ids: ids)
+        people.removeAll { ids.contains($0.id) }
+        selectedIds.removeAll()
+        selectMode = false
     }
 
     private func deleteAllForPerson(_ person: PersonCluster, fromDisk: Bool) async {

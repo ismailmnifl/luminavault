@@ -26,8 +26,13 @@ DOC_CATEGORY_EXTENSIONS: Dict[str, Set[str]] = {
         ".txt", ".md", ".markdown", ".log", ".json", ".xml",
         ".yaml", ".yml", ".ini", ".conf",
     },
+    "design": {".svg"},
     "ebook": {".epub", ".mobi"},
     "archive": {".zip", ".rar", ".7z", ".tar", ".gz"},
+}
+
+DEFAULT_EXCLUDED_DOC_EXTENSIONS: Set[str] = {
+    "ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log",
 }
 
 ALL_DOC_EXTENSIONS: Set[str] = {
@@ -67,12 +72,25 @@ _doc_scan_state: Dict[str, Any] = {
 }
 
 
+def get_excluded_doc_extensions() -> Set[str]:
+    try:
+        import json
+        with db_session() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'doc_excluded_extensions'").fetchone()
+        if row and row["value"] is not None:
+            parsed = json.loads(row["value"])
+            if isinstance(parsed, list):
+                return {str(x).lower().lstrip(".") for x in parsed if str(x).strip()}
+    except Exception:
+        pass
+    return set(DEFAULT_EXCLUDED_DOC_EXTENSIONS)
 def get_doc_scan_status() -> Dict[str, Any]:
     return dict(_doc_scan_state)
 
 
 def request_doc_scan_stop() -> Dict[str, Any]:
     _cancel_doc_scan.set()
+def get_doc_scan_status() -> Dict[str, Any]:
     return dict(_doc_scan_state)
 
 
@@ -233,6 +251,8 @@ def index_single_document(
             return None
         ext = file_path.suffix.lower()
         if ext not in ALL_DOC_EXTENSIONS:
+            return None
+        if ext.lstrip(".") in get_excluded_doc_extensions():
             return None
 
         st = file_path.stat()
@@ -433,6 +453,7 @@ def scour_pc_for_documents(drives: Optional[List[str]] = None) -> Dict[str, Any]
                 roots.extend(_user_priority_dirs())
                 roots.extend(drive_roots)
 
+            excluded_exts = get_excluded_doc_extensions()
             visited_dirs: Set[str] = set()
 
             for root in roots:
@@ -465,7 +486,7 @@ def scour_pc_for_documents(drives: Optional[List[str]] = None) -> Dict[str, Any]
                         try:
                             fpath = Path(dirpath) / fname
                             ext = fpath.suffix.lower()
-                            if ext not in ALL_DOC_EXTENSIONS:
+                            if ext not in ALL_DOC_EXTENSIONS or ext.lstrip(".") in excluded_exts:
                                 continue
 
                             _doc_scan_state["scanned_files"] += 1

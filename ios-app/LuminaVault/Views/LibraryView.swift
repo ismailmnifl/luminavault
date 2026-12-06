@@ -60,6 +60,7 @@ struct LibraryView: View {
 
     @State private var lightboxItem: MediaItem? = nil
     @State private var memoriesLightboxItem: MediaItem? = nil
+    @State private var memoriesLightboxItems: [MediaItem] = []
     @State private var showPlacesMap = false
     @State private var showDuplicatesCleaner = false
     @State private var showReviewClean = false
@@ -191,8 +192,9 @@ struct LibraryView: View {
                 )
             }
             .fullScreenCover(item: $memoriesLightboxItem) { item in
+                let scope = memoriesLightboxItems.isEmpty ? memories : memoriesLightboxItems
                 MediaLightboxView(
-                    items: memories,
+                    items: scope,
                     initialItem: item,
                     onDeleted: { handleLightboxDeleted($0, fromMemories: true) }
                 )
@@ -913,6 +915,15 @@ struct LibraryView: View {
         .refreshable { await loadAlbums() }
     }
 
+    private var memoriesByYear: [(year: String, items: [MediaItem])] {
+        var dict: [String: [MediaItem]] = [:]
+        for item in memories {
+            let yr = (item.takenAt ?? "").count >= 4 ? String((item.takenAt ?? "").prefix(4)) : "Memories"
+            dict[yr, default: []].append(item)
+        }
+        return dict.keys.sorted(by: >).map { (year: $0, items: dict[$0] ?? []) }
+    }
+
     private var memoriesOverview: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -955,26 +966,38 @@ struct LibraryView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 20))
                 } else {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 10) {
-                        ForEach(memories) { item in
-                            ZStack(alignment: .bottomLeading) {
-                                Rectangle()
-                                    .fill(Color.lvSurface)
-                                    .aspectRatio(4 / 3, contentMode: .fit)
-                                    .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
-                                    .clipped()
+                        ForEach(memoriesByYear, id: \.year) { group in
+                            if let cover = group.items.first {
+                                ZStack(alignment: .bottomLeading) {
+                                    Rectangle()
+                                        .fill(Color.lvSurface)
+                                        .aspectRatio(4 / 3, contentMode: .fit)
+                                        .overlay(AuthAsyncImage(pathOrURL: cover.thumbUrl))
+                                        .clipped()
 
-                                LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .center, endPoint: .bottom)
+                                    LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .center, endPoint: .bottom)
 
-                                if let taken = item.takenAt, taken.count >= 4 {
-                                    Text("\(String(taken.prefix(4))) • \(item.sourceLabel ?? "")")
-                                        .font(.caption2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                        .padding(8)
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(group.year)
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(.white)
+                                            Text("\(group.items.count) item\(group.items.count == 1 ? "" : "s")")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.white.opacity(0.85))
+                                        }
+                                        Spacer()
+                                        Image(systemName: "photo.stack.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.white)
+                                    }
+                                    .padding(10)
                                 }
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
-                            .onTapGesture {
-                                memoriesLightboxItem = item
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .onTapGesture {
+                                    memoriesLightboxItems = group.items
+                                    memoriesLightboxItem = cover
+                                }
                             }
                         }
                     }
@@ -1055,30 +1078,36 @@ struct LibraryView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
-                    ForEach(memories) { item in
-                        ZStack(alignment: .bottomLeading) {
-                            Rectangle()
-                                .fill(Color.lvSurface)
-                                .frame(width: 112, height: 140)
-                                .overlay(AuthAsyncImage(pathOrURL: item.thumbUrl))
-                                .clipped()
+                    ForEach(memoriesByYear, id: \.year) { group in
+                        if let cover = group.items.first {
+                            ZStack(alignment: .bottomLeading) {
+                                Rectangle()
+                                    .fill(Color.lvSurface)
+                                    .frame(width: 122, height: 144)
+                                    .overlay(AuthAsyncImage(pathOrURL: cover.thumbUrl))
+                                    .clipped()
 
-                            LinearGradient(
-                                colors: [.clear, .black.opacity(0.7)],
-                                startPoint: .center,
-                                endPoint: .bottom
-                            )
+                                LinearGradient(
+                                    colors: [.clear, .black.opacity(0.75)],
+                                    startPoint: .center,
+                                    endPoint: .bottom
+                                )
 
-                            if let taken = item.takenAt, taken.count >= 4 {
-                                Text(String(taken.prefix(4)))
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(.white)
-                                    .padding(8)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(group.year)
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(.white)
+                                    Text("\(group.items.count) photo\(group.items.count == 1 ? "" : "s")")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(.white.opacity(0.85))
+                                }
+                                .padding(8)
                             }
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 14))
-                        .onTapGesture {
-                            memoriesLightboxItem = item
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                            .onTapGesture {
+                                memoriesLightboxItems = group.items
+                                memoriesLightboxItem = cover
+                            }
                         }
                     }
                 }
@@ -1360,7 +1389,7 @@ struct LibraryView: View {
     }
 
     private func loadMemories() async {
-        if let res = try? await APIClient.shared.listMemories(limit: 25) {
+        if let res = try? await APIClient.shared.listMemories(limit: 100) {
             memories = res.items
             memoriesDateLabel = res.dateLabel ?? "Today"
         }

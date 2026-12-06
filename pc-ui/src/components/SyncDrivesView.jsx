@@ -179,7 +179,7 @@ const SETTINGS_NAV = [
   { id: "backups", label: "Backups & Import", desc: "Verify, snapshots & Takeout", icon: DatabaseBackup },
 ];
 
-export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySettingsChanged }) {
+export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySettingsChanged, onAppLockChanged }) {
   const [drives, setDrives] = useState([]);
   const [folders, setFolders] = useState([]);
   const [excludedFolders, setExcludedFolders] = useState([]);
@@ -220,6 +220,10 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
   const [shareForm, setShareForm] = useState({ title: "", password: "", is_photo_request: false, target_folder: "" });
   const [profiles, setProfiles] = useState([]);
   const [newProfileName, setNewProfileName] = useState("");
+  const [appLockEnabled, setAppLockEnabled] = useState(false);
+  const [appLockPin, setAppLockPin] = useState("");
+  const [appLockCurrentPin, setAppLockCurrentPin] = useState("");
+  const [savingAppLock, setSavingAppLock] = useState(false);
 
   const [dupGroups, setDupGroups] = useState([]);
   const [dupReclaimable, setDupReclaimable] = useState(0);
@@ -276,6 +280,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       }
       setStorageTemplate(setRes.storage_template || "flat");
       setPhoneDisplayName(setRes.phone_display_name || "");
+      api.getAppLockStatus().then((st) => setAppLockEnabled(Boolean(st?.enabled))).catch(() => {});
       setAutostart(Boolean(setRes.autostart));
       setRequireApiKey(Boolean(setRes.require_api_key));
       setShowTimelineGrouping(
@@ -819,6 +824,104 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
                       />
                     }
                   />
+                </div>
+              </div>
+
+              {/* App-Wide PIN Lock */}
+              <div className="glass-card p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-8 h-8 rounded-xl bg-[#3B82F6]/12 text-[#3B82F6] flex items-center justify-center">
+                      <Lock className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold">App-Wide PIN Lock</h3>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        {appLockEnabled
+                          ? "Enabled — PIN required when opening the desktop app"
+                          : "Disabled — anyone on this PC can open LuminaVault"}
+                      </p>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${
+                      appLockEnabled ? "bg-[#10B981]/15 text-[#10B981]" : "bg-slate-200 dark:bg-[#334155] text-[#94A3B8]"
+                    }`}
+                  >
+                    {appLockEnabled ? "Protected" : "Off"}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {appLockEnabled && (
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      value={appLockCurrentPin}
+                      onChange={(e) => setAppLockCurrentPin(e.target.value)}
+                      placeholder="Current PIN (required to change/disable)"
+                      className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+                    />
+                  )}
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    value={appLockPin}
+                    onChange={(e) => setAppLockPin(e.target.value)}
+                    placeholder={appLockEnabled ? "New PIN (4-8 digits)" : "Set 4-8 digit App PIN"}
+                    className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingAppLock || !appLockPin.trim()}
+                    onClick={async () => {
+                      setSavingAppLock(true);
+                      try {
+                        await api.setAppLock(true, appLockPin.trim(), appLockCurrentPin.trim() || null);
+                        setAppLockEnabled(true);
+                        sessionStorage.setItem("lv_app_unlocked", "1");
+                        onAppLockChanged?.(true);
+                        setAppLockPin("");
+                        setAppLockCurrentPin("");
+                        onToast?.("App-Wide PIN enabled!", "success");
+                      } catch (err) {
+                        onToast?.(err.message, "error");
+                      } finally {
+                        setSavingAppLock(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl lv-btn-primary text-xs font-semibold disabled:opacity-40"
+                  >
+                    {appLockEnabled ? "Update PIN" : "Enable App PIN"}
+                  </button>
+
+                  {appLockEnabled && (
+                    <button
+                      type="button"
+                      disabled={savingAppLock || !appLockCurrentPin.trim()}
+                      onClick={async () => {
+                        setSavingAppLock(true);
+                        try {
+                          await api.setAppLock(false, null, appLockCurrentPin.trim());
+                          setAppLockEnabled(false);
+                          onAppLockChanged?.(false);
+                          setAppLockPin("");
+                          setAppLockCurrentPin("");
+                          onToast?.("App-Wide PIN disabled", "info");
+                        } catch (err) {
+                          onToast?.(err.message, "error");
+                        } finally {
+                          setSavingAppLock(false);
+                        }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-[#EF4444]/15 text-[#EF4444] border border-[#EF4444]/30 text-xs font-semibold disabled:opacity-40"
+                    >
+                      Disable App PIN
+                    </button>
+                  )}
                 </div>
               </div>
 

@@ -387,4 +387,17 @@ export const api = {
     }),
   syncStats: () => request("/api/sync/stats"),
   testPush: () => request("/api/push/test", { method: "POST" }),
+
+  // App-Wide PIN Lock
+  getAppLockStatus: () => request("/api/app-lock/status"),
+  setAppLock: (enabled, pin = null, current_pin = null) =>
+    request("/api/app-lock/set", {
+      method: "POST",
+      body: JSON.stringify({ enabled, pin, current_pin }),
+    }),
+  verifyAppLock: (pin) =>
+    request("/api/app-lock/verify", {
+      method: "POST",
+      body: JSON.stringify({ pin }),
+    }),
 };

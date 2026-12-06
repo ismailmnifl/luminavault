@@ -685,6 +685,16 @@ class PinUnlockReq(BaseModel):
     pin: str
 
 
+class AppLockSetReq(BaseModel):
+    enabled: bool
+    pin: Optional[str] = None
+    current_pin: Optional[str] = None
+
+
+class AppLockVerifyReq(BaseModel):
+    pin: str
+
+
 class PrivacyToggleReq(BaseModel):
     make_private: bool
     hide_on_disk: bool = True
@@ -3613,6 +3623,7 @@ def list_movies(q: Optional[str] = Query(None), profile_id: Optional[int] = Quer
     movies = []
     series_rows = []
     anime_rows = []
+    more_items = []
 
     for r in rows:
         d = dict(r)
@@ -3632,6 +3643,8 @@ def list_movies(q: Optional[str] = Query(None), profile_id: Optional[int] = Quer
             anime_rows.append(d)
         elif kind == "series":
             series_rows.append(d)
+        elif kind in ("podcast", "youtube", "documentary", "other"):
+            more_items.append(d)
         else:
             movies.append(d)
 
@@ -3663,6 +3676,7 @@ def list_movies(q: Optional[str] = Query(None), profile_id: Optional[int] = Quer
         "movies": movies,
         "series": _build_grouped_shows(series_rows, "series"),
         "anime": _build_grouped_shows(anime_rows, "anime"),
+        "more": more_items,
         "continue_watching": continue_watching,
     }
 
@@ -3721,8 +3735,9 @@ def refresh_tmdb_api(background_tasks: BackgroundTasks):
 
 @app.post("/api/movies/{movie_id}/kind")
 def set_movie_kind_api(movie_id: int, req: MovieKindReq):
-    if req.media_kind not in ("movie", "series", "anime"):
-        raise HTTPException(status_code=400, detail="media_kind must be 'movie', 'series', or 'anime'.")
+    valid_kinds = ("movie", "series", "anime", "podcast", "youtube", "documentary", "other")
+    if req.media_kind not in valid_kinds:
+        raise HTTPException(status_code=400, detail=f"media_kind must be one of {valid_kinds}.")
     with db_session() as conn:
         row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
         if not row:
@@ -3752,10 +3767,10 @@ def set_movie_kind_api(movie_id: int, req: MovieKindReq):
             conn.execute(
                 """
                 UPDATE movies
-                SET media_kind = 'movie', series_title = NULL, manual_kind_override = 1
+                SET media_kind = ?, series_title = NULL, manual_kind_override = 1
                 WHERE id = ?
                 """,
-                (movie_id,),
+                (req.media_kind, movie_id),
             )
     return {"updated": True, "media_kind": req.media_kind}
 
@@ -3960,6 +3975,51 @@ def lock_vault_api(x_vault_token: Optional[str] = Header(None)):
     vault_manager.lock_vault(x_vault_token)
     _cleanup_vault_decrypted_temps(max_age_seconds=0)
     return {"locked": True}
+
+
+# ---------------- App-Wide PIN Lock ----------------
+@app.get("/api/app-lock/status")
+def app_lock_status_api():
+    enabled = get_setting("app_lock_enabled", "0") == "1"
+    pin_hash = get_setting("app_lock_pin_hash", "")
+    return {"enabled": bool(enabled and pin_hash), "has_pin": bool(pin_hash)}
+
+
+@app.post("/api/app-lock/set")
+def set_app_lock_api(req: AppLockSetReq):
+    currently_enabled = get_setting("app_lock_enabled", "0") == "1"
+    existing_hash = get_setting("app_lock_pin_hash", "")
+
+    if currently_enabled and existing_hash:
+        if not req.current_pin:
+            raise HTTPException(status_code=400, detail="Enter your current App PIN.")
+        try:
+            vault_manager.ph.verify(existing_hash, req.current_pin.strip())
+        except Exception:
+            raise HTTPException(status_code=401, detail="Current App PIN is incorrect.")
+
+    if req.enabled:
+        clean_pin = (req.pin or "").strip()
+        if len(clean_pin) < 4 or len(clean_pin) > 8 or not clean_pin.isdigit():
+            raise HTTPException(status_code=400, detail="App PIN must be 4 to 8 digits.")
+        set_setting("app_lock_pin_hash", vault_manager.ph.hash(clean_pin))
+        set_setting("app_lock_enabled", "1")
+        return {"enabled": True, "has_pin": True}
+    else:
+        set_setting("app_lock_enabled", "0")
+        return {"enabled": False, "has_pin": bool(existing_hash)}
+
+
+@app.post("/api/app-lock/verify")
+def verify_app_lock_api(req: AppLockVerifyReq):
+    existing_hash = get_setting("app_lock_pin_hash", "")
+    if not existing_hash:
+        return {"valid": True}
+    try:
+        vault_manager.ph.verify(existing_hash, req.pin.strip())
+        return {"valid": True}
+    except Exception:
+        raise HTTPException(status_code=401, detail="Incorrect App PIN.")
 
 
 @app.get("/api/vault/items")

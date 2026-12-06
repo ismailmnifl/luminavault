@@ -1065,10 +1065,11 @@ struct MoviesResponse: Codable {
     let movies: [MovieItem]
     let series: [SeriesGroup]
     let anime: [SeriesGroup]
+    let more: [MovieItem]?
     let continueWatching: [ContinueWatchingItem]
 
     enum CodingKeys: String, CodingKey {
-        case movies, series, anime
+        case movies, series, anime, more
         case continueWatching = "continue_watching"
     }
 }

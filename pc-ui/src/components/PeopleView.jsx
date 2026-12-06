@@ -18,6 +18,7 @@ import {
   UserCheck,
   UserPlus,
   UserMinus,
+  ArrowUpDown,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -47,8 +48,10 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
   const [mergeMode, setMergeMode] = useState(false);
   const [mergeSource, setMergeSource] = useState(null);
 
-  // Manual face tagging modal
+  // Manual face tagging & cover photo modals
   const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const [coverPickerOpen, setCoverPickerOpen] = useState(false);
+  const [sortOrder, setSortOrder] = useState("most_photos");
   const [recentLibrary, setRecentLibrary] = useState([]);
 
   // Delete all for a person
@@ -398,6 +401,14 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
             </button>
             {personMedia.length > 0 && (
               <button
+                onClick={() => setCoverPickerOpen(true)}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-[#10B981]" /> Change Cover
+              </button>
+            )}
+            {personMedia.length > 0 && (
+              <button
                 onClick={() => {
                   setSelectMode((m) => !m);
                   setSelectedIds(new Set());
@@ -480,26 +491,59 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         {tagPickerOpen &&
           createPortal(
             <div onClick={() => setTagPickerOpen(false)} className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-              <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-3xl max-h-[80vh] flex flex-col p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold">Tag "{selectedPerson.name}" in a Photo</h3>
-                  <button onClick={() => setTagPickerOpen(false)}><X className="w-5 h-5" /></button>
+              <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-3xl h-[80vh] flex flex-col p-5 gap-3 overflow-hidden">
+                <div className="flex items-center justify-between shrink-0">
+                  <h3 className="text-sm font-bold">Tag &ldquo;{selectedPerson.name}&rdquo; in a Photo</h3>
+                  <button onClick={() => setTagPickerOpen(false)} className="p-1 rounded-lg text-[#94A3B8] hover:text-white"><X className="w-5 h-5" /></button>
                 </div>
-                <div className="flex-1 overflow-y-auto grid grid-cols-3 sm:grid-cols-5 gap-2">
-                  {recentLibrary.map((m) => (
-                    <button
-                      key={m.id}
-                      onClick={async () => {
-                        await api.tagFace(selectedPerson.id, m.id);
-                        setTagPickerOpen(false);
-                        onToast?.(`Tagged ${selectedPerson.name} in ${m.filename}`, "success");
-                        openPersonFolder(selectedPerson);
-                      }}
-                      className="aspect-square rounded-xl overflow-hidden border border-[#374151] hover:border-[#3B82F6]"
-                    >
-                      {m.thumb_url && <img src={m.thumb_url} alt={m.filename} className="w-full h-full object-cover" />}
-                    </button>
-                  ))}
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+                    {recentLibrary.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={async () => {
+                          await api.tagFace(selectedPerson.id, m.id);
+                          setTagPickerOpen(false);
+                          onToast?.(`Tagged ${selectedPerson.name} in ${m.filename}`, "success");
+                          openPersonFolder(selectedPerson);
+                        }}
+                        className="relative block w-full aspect-square rounded-xl overflow-hidden bg-[#0F172A] border border-[#374151] hover:border-[#3B82F6] transition-colors"
+                      >
+                        {m.thumb_url && <img src={m.thumb_url} alt={m.filename} className="w-full h-full object-cover" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )}
+
+        {coverPickerOpen &&
+          createPortal(
+            <div onClick={() => setCoverPickerOpen(false)} className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
+              <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-3xl h-[80vh] flex flex-col p-5 gap-3 overflow-hidden">
+                <div className="flex items-center justify-between shrink-0">
+                  <h3 className="text-sm font-bold">Choose Cover Photo for &ldquo;{selectedPerson.name}&rdquo;</h3>
+                  <button onClick={() => setCoverPickerOpen(false)} className="p-1 rounded-lg text-[#94A3B8] hover:text-white"><X className="w-5 h-5" /></button>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto pr-1">
+                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+                    {personMedia.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={async () => {
+                          await handleSetCover(m.id);
+                          setCoverPickerOpen(false);
+                        }}
+                        className="relative block w-full aspect-square rounded-xl overflow-hidden bg-[#0F172A] border border-[#374151] hover:border-[#10B981] transition-colors"
+                      >
+                        {m.thumb_url && <img src={m.thumb_url} alt={m.filename} className="w-full h-full object-cover" />}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>,
@@ -571,6 +615,20 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium border border-slate-200 dark:border-[#374151] bg-white dark:bg-[#1E293B]">
+            <ArrowUpDown className="w-3.5 h-3.5 text-[#94A3B8]" />
+            <select
+              value={sortOrder}
+              onChange={(e) => setSortOrder(e.target.value)}
+              className="bg-transparent outline-none text-xs font-medium cursor-pointer"
+            >
+              <option value="most_photos" className="bg-[#0F172A] text-white">Most Photos</option>
+              <option value="fewest_photos" className="bg-[#0F172A] text-white">Fewest Photos</option>
+              <option value="name_asc" className="bg-[#0F172A] text-white">Name (A-Z)</option>
+              <option value="name_desc" className="bg-[#0F172A] text-white">Name (Z-A)</option>
+            </select>
+          </div>
+
           <button
             onClick={() => {
               setPeopleSelectMode((m) => {
@@ -664,7 +722,12 @@ export default function PeopleView({ onToast, onSearchSmart, refreshTick }) {
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-          {people.map((person) => {
+          {[...people].sort((a, b) => {
+            if (sortOrder === "fewest_photos") return (a.photo_count || 0) - (b.photo_count || 0);
+            if (sortOrder === "name_asc") return (a.name || "").localeCompare(b.name || "");
+            if (sortOrder === "name_desc") return (b.name || "").localeCompare(a.name || "");
+            return (b.photo_count || 0) - (a.photo_count || 0);
+          }).map((person) => {
             const isMergeFirst = mergeSource?.id === person.id;
             const isPersonSelected = peopleSelectMode && selectedPeopleIds.has(person.id);
             return (

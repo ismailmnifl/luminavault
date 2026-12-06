@@ -24,6 +24,9 @@ struct SettingsView: View {
     @State private var showWorkflowsSheet = false
     @State private var showShareLinksSheet = false
     @State private var showExcludedFoldersSheet = false
+    @State private var showAppPinPrompt = false
+    @State private var newAppPinInput = ""
+    @State private var appPinError: String? = nil
 
     var body: some View {
         NavigationStack {
@@ -297,6 +300,43 @@ struct SettingsView: View {
                 }
                 .listRowBackground(Color.lvCard)
 
+                Section {
+                    Toggle("Require PIN to Open App", isOn: Binding(
+                        get: { config.appLockEnabled },
+                        set: { next in
+                            if next {
+                                if (config.appLockPin ?? "").isEmpty {
+                                    newAppPinInput = ""
+                                    appPinError = nil
+                                    showAppPinPrompt = true
+                                } else {
+                                    config.appLockEnabled = true
+                                }
+                            } else {
+                                config.appLockEnabled = false
+                            }
+                        }
+                    ))
+
+                    if config.appLockEnabled {
+                        Toggle("Unlock with Face ID", isOn: $config.appLockUseFaceID)
+                        Button("Change App PIN") {
+                            newAppPinInput = ""
+                            appPinError = nil
+                            showAppPinPrompt = true
+                        }
+                    }
+                } header: {
+                    Text("App Lock & Security")
+                } footer: {
+                    if let err = appPinError {
+                        Text(err).foregroundStyle(Color.lvRose)
+                    } else {
+                        Text("Protects the entire LuminaVault iOS app with a PIN and Face ID whenever opened or resumed.")
+                    }
+                }
+                .listRowBackground(Color.lvCard)
+
                 if config.vaultPin != nil {
                     Section("Private Vault Security") {
                         Button("Clear Saved Face ID PIN", role: .destructive) {
@@ -319,6 +359,23 @@ struct SettingsView: View {
                     }
                     .fontWeight(.bold)
                 }
+            }
+            .alert("Set App Lock PIN", isPresented: $showAppPinPrompt) {
+                SecureField("4-8 digit PIN", text: $newAppPinInput)
+                    .keyboardType(.numberPad)
+                Button("Save") {
+                    let clean = newAppPinInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if clean.count >= 4 && clean.count <= 8 && clean.allSatisfy(\.isNumber) {
+                        config.appLockPin = clean
+                        config.appLockEnabled = true
+                        appPinError = nil
+                    } else {
+                        appPinError = "PIN must be 4 to 8 digits."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Enter a 4 to 8 digit PIN to protect LuminaVault.")
             }
             .confirmationDialog(
                 "Reset PC sync state and re-verify your entire library?",

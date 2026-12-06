@@ -233,6 +233,11 @@ export default function App() {
 
   const [serverOnline, setServerOnline] = useState(true);
   const [vaultToken, setVaultToken] = useState(null);
+  const [appLockEnabled, setAppLockEnabled] = useState(false);
+  const [appLocked, setAppLocked] = useState(false);
+  const [appPinInput, setAppPinInput] = useState("");
+  const [appPinError, setAppPinError] = useState("");
+  const [appUnlocking, setAppUnlocking] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
   const [docScanTick, setDocScanTick] = useState(0);
   const [toast, setToast] = useState(null);
@@ -244,6 +249,35 @@ export default function App() {
   const prevSessionUploadedRef = useRef(0);
   const wasSyncActiveRef = useRef(false);
   const searchInputRef = useRef(null);
+
+  useEffect(() => {
+    api.getAppLockStatus()
+      .then((res) => {
+        const enabled = Boolean(res?.enabled);
+        setAppLockEnabled(enabled);
+        if (enabled && sessionStorage.getItem("lv_app_unlocked") !== "1") {
+          setAppLocked(true);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleUnlockApp = async (e) => {
+    e?.preventDefault();
+    if (!appPinInput.trim()) return;
+    setAppUnlocking(true);
+    setAppPinError("");
+    try {
+      await api.verifyAppLock(appPinInput.trim());
+      sessionStorage.setItem("lv_app_unlocked", "1");
+      setAppLocked(false);
+      setAppPinInput("");
+    } catch (err) {
+      setAppPinError(err.message || "Incorrect PIN");
+    } finally {
+      setAppUnlocking(false);
+    }
+  };
 
   const showToast = useCallback((message, type = "info") => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -712,6 +746,19 @@ export default function App() {
                 <span className="hidden sm:inline">Pair</span>
               </button>
 
+              {appLockEnabled && (
+                <button
+                  onClick={() => {
+                    sessionStorage.removeItem("lv_app_unlocked");
+                    setAppLocked(true);
+                  }}
+                  className="p-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+                  title="Lock App"
+                >
+                  <Lock className="w-4 h-4 text-[#3B82F6]" />
+                </button>
+              )}
+
               <button
                 onClick={() => setActiveTab("sync")}
                 className="p-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
@@ -845,6 +892,7 @@ export default function App() {
                   localStorage.setItem("lv_timeline_grouping", tl ? "1" : "0");
                   localStorage.setItem("lv_show_memories", mem ? "1" : "0");
                 }}
+                onAppLockChanged={(enabled) => setAppLockEnabled(enabled)}
               />
             )}
           </div>
@@ -926,6 +974,38 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* App-Wide PIN Lock Screen */}
+      {appLocked && (
+        <div className="fixed inset-0 z-[200] bg-slate-950/95 backdrop-blur-2xl flex items-center justify-center p-4">
+          <form onSubmit={handleUnlockApp} className="glass-card w-full max-w-sm p-7 space-y-5 text-center border border-[#3B82F6]/30 shadow-2xl">
+            <div className="w-14 h-14 rounded-2xl lv-btn-primary mx-auto flex items-center justify-center shadow-glow">
+              <Lock className="w-7 h-7 text-white" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-lg font-bold text-white">LuminaVault is Locked</h2>
+              <p className="text-xs text-[#94A3B8]">Enter your App PIN to access your library.</p>
+            </div>
+            <input
+              type="password"
+              inputMode="numeric"
+              autoFocus
+              value={appPinInput}
+              onChange={(e) => setAppPinInput(e.target.value)}
+              placeholder="Enter 4-8 digit PIN"
+              className="w-full px-4 py-3 rounded-xl bg-[#0F172A] border border-[#374151] focus:border-[#3B82F6] outline-none text-center text-lg tracking-[0.35em] text-white"
+            />
+            {appPinError && <p className="text-xs text-[#EF4444] font-medium">{appPinError}</p>}
+            <button
+              type="submit"
+              disabled={appUnlocking || !appPinInput.trim()}
+              className="w-full py-3 rounded-xl lv-btn-primary text-sm font-semibold disabled:opacity-50"
+            >
+              {appUnlocking ? "Verifying..." : "Unlock LuminaVault"}
+            </button>
+          </form>
+        </div>
+      )}
 
       {/* Quick Preview Modal */}
       {previewUpload && (

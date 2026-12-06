@@ -1,4 +1,4 @@
-import SwiftUI
+﻿import SwiftUI
 import AVKit
 import AVFoundation
 
@@ -21,10 +21,12 @@ struct WatchView: View {
 
     @AppStorage("lv_active_profile_id") private var activeProfileId: Int = 1
     @ObservedObject private var offlineManager = OfflineManager.shared
-    @State private var subTab = "movies" // "movies" | "series" | "anime"
+    @State private var subTab = "movies" // "movies" | "series" | "anime" | "more"
+    @State private var moreFilter = "all" // "all" | "podcast" | "youtube" | "documentary" | "other"
     @State private var movies: [MovieItem] = []
     @State private var seriesList: [SeriesGroup] = []
     @State private var animeList: [SeriesGroup] = []
+    @State private var moreList: [MovieItem] = []
     @State private var continueWatching: [ContinueWatchingItem] = []
 
     @State private var query = ""
@@ -317,31 +319,34 @@ struct WatchView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            HStack(spacing: 8) {
-                ForEach([
-                    ("movies", "Movies", movies.count),
-                    ("series", "Series", seriesList.count),
-                    ("anime", "Anime", animeList.count)
-                ], id: \.0) { val, title, count in
-                    Button {
-                        searchFocused = false
-                        subTab = val
-                    } label: {
-                        Text("\(title) (\(count))")
-                            .font(.caption.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 9)
-                            .background(subTab == val ? Color.lvPrimary : Color.lvCard.opacity(0.65))
-                            .foregroundStyle(subTab == val ? .white : Color.lvText)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12)
-                                    .stroke(subTab == val ? Color.lvPrimary : Color.lvBorder, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach([
+                        ("movies", "Movies", movies.count),
+                        ("series", "Series", seriesList.count),
+                        ("anime", "Anime", animeList.count),
+                        ("more", "More", moreList.count)
+                    ], id: \.0) { val, title, count in
+                        Button {
+                            searchFocused = false
+                            subTab = val
+                        } label: {
+                            Text("\(title) (\(count))")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(subTab == val ? Color.lvPrimary : Color.lvCard.opacity(0.65))
+                                .foregroundStyle(subTab == val ? .white : Color.lvText)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(subTab == val ? Color.lvPrimary : Color.lvBorder, lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
                     }
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
         }
         .padding(.bottom, 8)
     }
@@ -380,6 +385,55 @@ struct WatchView: View {
                                     posterUrl: mv.posterUrl,
                                     rating: mv.rating,
                                     badge: offlineManager.isDownloaded(mv.id) ? "Offline" : nil
+                                )
+                                .onTapGesture {
+                                    searchFocused = false
+                                    selectedMovie = mv
+                                }
+                            }
+                        }
+                    }
+                } else if subTab == "more" {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([
+                                ("all", "All"),
+                                ("podcast", "Podcasts"),
+                                ("youtube", "YouTube"),
+                                ("documentary", "Documentaries"),
+                                ("other", "Other")
+                            ], id: \.0) { fid, flabel in
+                                Button {
+                                    moreFilter = fid
+                                } label: {
+                                    Text(flabel)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(moreFilter == fid ? Color.lvPrimary.opacity(0.22) : Color.lvCard)
+                                        .foregroundStyle(moreFilter == fid ? Color.lvPrimary : Color.lvMuted)
+                                        .overlay(Capsule().stroke(moreFilter == fid ? Color.lvPrimary : Color.lvBorder, lineWidth: 1))
+                                        .clipShape(Capsule())
+                                }
+                            }
+                        }
+                    }
+
+                    let filteredMore = moreFilter == "all"
+                        ? moreList
+                        : moreList.filter { ($0.mediaKind ?? "other") == moreFilter }
+
+                    if filteredMore.isEmpty {
+                        emptyState("No Podcasts, YouTube, or Documentaries here yet. Open any video to assign it to a category.")
+                    } else {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                            ForEach(filteredMore) { mv in
+                                posterCard(
+                                    title: mv.title ?? mv.cleanTitle ?? mv.filename,
+                                    subtitle: (mv.mediaKind ?? "other").capitalized,
+                                    posterUrl: mv.posterUrl,
+                                    rating: mv.rating,
+                                    badge: (mv.mediaKind ?? "other").capitalized
                                 )
                                 .onTapGesture {
                                     searchFocused = false
@@ -602,6 +656,7 @@ struct WatchView: View {
             movies = res.movies
             seriesList = res.series
             animeList = res.anime
+            moreList = res.more ?? []
             continueWatching = res.continueWatching
         }
         isLoading = false
@@ -868,29 +923,39 @@ struct MovieDetailSheet: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        ForEach(["movie", "series", "anime"], id: \.self) { kind in
-                            Button(kind.capitalized) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach([
+                                ("movie", "Movie"),
+                                ("series", "Series"),
+                                ("anime", "Anime"),
+                                ("podcast", "Podcast"),
+                                ("youtube", "YouTube"),
+                                ("documentary", "Documentary"),
+                                ("other", "Other")
+                            ], id: \.0) { kind, label in
+                                Button(label) {
+                                    Task {
+                                        try? await APIClient.shared.setMovieKind(movieId: movie.id, kind: kind)
+                                        onChanged()
+                                    }
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(movie.mediaKind == kind ? Color.lvPrimary.opacity(0.25) : Color.lvSurface)
+                                .foregroundStyle(movie.mediaKind == kind ? Color.lvPrimary : Color.lvMuted)
+                                .clipShape(Capsule())
+                            }
+                            Button("Exclude", role: .destructive) {
                                 Task {
-                                    try? await APIClient.shared.setMovieKind(movieId: movie.id, kind: kind)
+                                    try? await APIClient.shared.excludeMovieFolder(movieId: movie.id)
                                     onChanged()
                                 }
                             }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(movie.mediaKind == kind ? Color.lvPrimary.opacity(0.25) : Color.lvSurface)
-                            .foregroundStyle(movie.mediaKind == kind ? Color.lvPrimary : Color.lvMuted)
-                            .clipShape(Capsule())
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 10)
                         }
-                        Spacer()
-                        Button("Exclude", role: .destructive) {
-                            Task {
-                                try? await APIClient.shared.excludeMovieFolder(movieId: movie.id)
-                                onChanged()
-                            }
-                        }
-                        .font(.caption2.weight(.bold))
                     }
                 }
                 .padding(18)

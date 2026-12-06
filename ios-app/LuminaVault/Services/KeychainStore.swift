@@ -161,6 +161,24 @@ final class AppConfig: ObservableObject {
         }
     }
 
+    @Published var appLockEnabled: Bool {
+        didSet { UserDefaults.standard.set(appLockEnabled, forKey: "lv_app_lock_enabled") }
+    }
+
+    @Published var appLockUseFaceID: Bool {
+        didSet { UserDefaults.standard.set(appLockUseFaceID, forKey: "lv_app_lock_faceid") }
+    }
+
+    @Published var appLockPin: String? {
+        didSet {
+            if let pin = appLockPin, !pin.isEmpty {
+                KeychainHelper.save(pin, for: "app_lock_pin")
+            } else {
+                KeychainHelper.delete(for: "app_lock_pin")
+            }
+        }
+    }
+
     @Published var autoSyncOnOpen: Bool {
         didSet { UserDefaults.standard.set(autoSyncOnOpen, forKey: "lv_auto_sync") }
     }
@@ -239,6 +257,9 @@ final class AppConfig: ObservableObject {
         self.pcUrl = KeychainHelper.read(for: "pc_url") ?? ""
         self.apiKey = KeychainHelper.read(for: "api_key") ?? ""
         self.vaultPin = KeychainHelper.read(for: "vault_pin")
+        self.appLockPin = KeychainHelper.read(for: "app_lock_pin")
+        self.appLockEnabled = d.object(forKey: "lv_app_lock_enabled") as? Bool ?? false
+        self.appLockUseFaceID = d.object(forKey: "lv_app_lock_faceid") as? Bool ?? true
 
         let storedName = d.string(forKey: "lv_device_name") ?? UIDevice.current.name
         let cleanDeviceName = lvCleanLabel(storedName)

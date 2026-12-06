@@ -15,6 +15,7 @@ import {
   Clapperboard,
   Users,
   Sun,
+  Sparkles,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -32,6 +33,8 @@ export default function MoviesView({ onToast, refreshTick, activeProfileId = 1 }
   const [movies, setMovies] = useState([]);
   const [seriesList, setSeriesList] = useState([]);
   const [animeList, setAnimeList] = useState([]);
+  const [moreList, setMoreList] = useState([]);
+  const [moreFilter, setMoreFilter] = useState("all");
   const [continueWatching, setContinueWatching] = useState([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
@@ -66,6 +69,7 @@ export default function MoviesView({ onToast, refreshTick, activeProfileId = 1 }
       setMovies(res.movies || []);
       setSeriesList(res.series || []);
       setAnimeList(res.anime || []);
+      setMoreList(res.more || []);
       setContinueWatching(res.continue_watching || []);
     } catch (err) {
       onToast?.(err.message, "error");
@@ -356,6 +360,14 @@ export default function MoviesView({ onToast, refreshTick, activeProfileId = 1 }
             >
               <Clapperboard className="w-3.5 h-3.5" /> Anime ({animeList.length})
             </button>
+            <button
+              onClick={() => setSubTab("more")}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                subTab === "more" ? "lv-btn-primary shadow-sm" : "text-slate-600 dark:text-[#94A3B8]"
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" /> More ({moreList.length})
+            </button>
           </div>
 
           <div className="relative flex-1 min-w-[200px] max-w-sm">
@@ -467,6 +479,69 @@ export default function MoviesView({ onToast, refreshTick, activeProfileId = 1 }
             ))}
           </div>
         )
+      ) : subTab === "more" ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { id: "all", label: "All" },
+              { id: "podcast", label: "Podcasts" },
+              { id: "youtube", label: "YouTube" },
+              { id: "documentary", label: "Documentaries" },
+              { id: "other", label: "Other" },
+            ].map((f) => (
+              <button
+                key={f.id}
+                onClick={() => setMoreFilter(f.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                  moreFilter === f.id
+                    ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
+                    : "border-slate-200 dark:border-[#374151] text-[#94A3B8] hover:text-white"
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const filteredMore = moreFilter === "all" ? moreList : moreList.filter((m) => m.media_kind === moreFilter);
+            if (filteredMore.length === 0) {
+              return (
+                <div className="glass-card p-12 text-center space-y-2">
+                  <Sparkles className="w-10 h-10 text-[#3B82F6] mx-auto" />
+                  <h3 className="text-base font-semibold">No items in this category yet</h3>
+                  <p className="text-xs text-[#94A3B8]">
+                    Open any video and assign it to Podcast, YouTube, Documentary, or Other.
+                  </p>
+                </div>
+              );
+            }
+            return (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-4">
+                {filteredMore.map((mv) => (
+                  <div key={mv.id} onClick={() => setActiveMovie(mv)} className="group glass-card overflow-hidden cursor-pointer hover:-translate-y-1 hover:border-[#3B82F6]/60">
+                    <div className="relative aspect-[2/3] bg-[#0F172A] overflow-hidden">
+                      {mv.poster_url ? (
+                        <img src={mv.poster_url} alt={mv.title || mv.clean_title} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                      ) : (
+                        <div className="w-full h-full flex flex-col items-center justify-center p-4 text-center"><Film className="w-9 h-9 text-[#3B82F6] mb-2" /><span className="text-xs font-medium text-slate-200 line-clamp-3">{mv.title || mv.clean_title}</span></div>
+                      )}
+                      <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/75 text-[#06B6D4] text-[10px] font-semibold capitalize">
+                        {mv.media_kind}
+                      </div>
+                    </div>
+                    <div className="p-3">
+                      <h4 className="text-xs font-semibold truncate">{mv.title || mv.clean_title}</h4>
+                      <div className="flex items-center justify-between text-[11px] text-[#94A3B8] mt-1">
+                        <span className="capitalize">{mv.media_kind}</span>
+                        {mv.runtime > 0 && <span className="flex items-center gap-1"><Clock className="w-3 h-3" /> {mv.runtime}m</span>}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
+        </div>
       ) : activeShowsList.length === 0 ? (
         <div className="glass-card p-12 text-center"><Tv className="w-10 h-10 text-[#3B82F6] mx-auto mb-3" /><h3 className="text-base font-semibold">No {subTab === "anime" ? "Anime" : "TV Series"} grouped yet</h3></div>
       ) : (
@@ -575,6 +650,31 @@ export default function MoviesView({ onToast, refreshTick, activeProfileId = 1 }
               <div className="flex-1 space-y-3 pt-2 sm:pt-12">
                 <h2 className="text-2xl font-bold">{activeMovie.title || activeMovie.clean_title}</h2>
                 <p className="text-xs leading-relaxed text-slate-600 dark:text-[#94A3B8]">{activeMovie.overview || "Stored locally on your Windows PC."}</p>
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <span className="text-[11px] text-[#94A3B8] mr-1">Category:</span>
+                  {[
+                    { id: "movie", label: "Movie" },
+                    { id: "series", label: "Series" },
+                    { id: "anime", label: "Anime" },
+                    { id: "podcast", label: "Podcast" },
+                    { id: "youtube", label: "YouTube" },
+                    { id: "documentary", label: "Documentary" },
+                    { id: "other", label: "Other" },
+                  ].map((k) => (
+                    <button
+                      key={k.id}
+                      onClick={() => handleChangeKind(activeMovie.id, k.id)}
+                      disabled={(activeMovie.media_kind || "movie") === k.id}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                        (activeMovie.media_kind || "movie") === k.id
+                          ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
+                          : "border-[#374151] hover:border-[#3B82F6]"
+                      }`}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
                 <div className="flex flex-wrap items-center gap-3 pt-2">
                   <button
                     onClick={() =>

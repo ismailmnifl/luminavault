@@ -668,6 +668,7 @@ export default function PhotosView({
     setSelectMode(false);
   }, [currentPhoneOnly, libraryView]);
 
+  const selectedItemId = selectedIndex !== null ? displayItems[selectedIndex]?.id : null;
   useEffect(() => {
     setPlayingLive(false);
     setCopiedImage(false);
@@ -691,7 +692,8 @@ export default function PhotosView({
         grayscale: false,
       });
     }
-  }, [selectedIndex, displayItems]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedItemId]);
 
   // Drag-to-Select (Marquee) Handlers
   const handleGridPointerDown = (e) => {
@@ -1978,7 +1980,7 @@ export default function PhotosView({
               onClick={handleSelectAllToolbar}
               className="text-xs font-medium px-3 py-1 rounded-lg bg-slate-200 dark:bg-[#334155]"
             >
-              Done
+              {selectedIds.size === displayItems.length && displayItems.length > 0 ? "Deselect All" : "Select All"}
             </button>
           </div>
 
@@ -2545,6 +2547,7 @@ export default function PhotosView({
                                   key={it.id}
                                   data-cleanup-id={it.id}
                                   onClick={() => {
+                                    if (cleanupJustDraggedRef.current) return;
                                     setCleanupSelected((prev) => {
                                       const n = new Set(prev);
                                       if (n.has(it.id)) n.delete(it.id);

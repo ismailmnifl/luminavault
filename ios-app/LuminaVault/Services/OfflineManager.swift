@@ -154,11 +154,13 @@ final class OfflineManager: ObservableObject {
     }
 
     func syncPendingProgress() async {
-        let pendingIndices = items.indices.filter { items[$0].needsProgressSync }
-        guard !pendingIndices.isEmpty else { return }
+        let pendingIds = items.filter { $0.needsProgressSync }.map(\.id)
+        guard !pendingIds.isEmpty else { return }
 
-        for idx in pendingIndices {
-            let entry = items[idx]
+        for id in pendingIds {
+            guard let entry = items.first(where: { $0.id == id && $0.needsProgressSync }) else {
+                continue
+            }
             do {
                 try await APIClient.shared.saveMovieProgress(
                     movieId: entry.id,
@@ -166,7 +168,7 @@ final class OfflineManager: ObservableObject {
                     duration: entry.duration,
                     completed: entry.watchCompleted
                 )
-                if let currentIdx = items.firstIndex(where: { $0.id == entry.id }) {
+                if let currentIdx = items.firstIndex(where: { $0.id == id }) {
                     items[currentIdx].needsProgressSync = false
                 }
             } catch {

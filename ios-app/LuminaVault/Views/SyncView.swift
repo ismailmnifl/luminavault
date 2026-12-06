@@ -741,8 +741,12 @@ struct SyncView: View {
             self.drives = drvRes.drives
         }
         if let cfg = try? await APIClient.shared.getSyncConfig() {
-            config.targetDrive = cfg.drive
-            config.targetFolder = cfg.folderName
+            if config.targetDrive.isEmpty {
+                config.targetDrive = cfg.drive
+            }
+            if config.targetFolder.isEmpty {
+                config.targetFolder = cfg.folderName
+            }
         }
         if let mediaRes = try? await APIClient.shared.listMedia(sourceLabel: config.targetFolder, limit: 9, offset: 0) {
             self.recentSynced = mediaRes.items

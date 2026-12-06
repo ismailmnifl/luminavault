@@ -1707,7 +1707,7 @@ struct WatchPlayerView: View {
                     if let p = player {
                         isApplyingSyncPlayUpdate = true
                         let livePos = room.livePosition ?? room.position
-                        if !transcode && abs(currentSec - livePos) > 2.5 {
+                        if abs(currentSec - livePos) > 2.5 {
                             await p.seek(to: CMTime(seconds: livePos, preferredTimescale: 1))
                         }
                         if room.playing && p.timeControlStatus == .paused { p.play() }
@@ -1779,6 +1779,10 @@ struct WatchPlayerView: View {
                         audioTrack: selectedAudioTrack,
                         toneMap: toneMap
                     )
+                    if Task.isCancelled {
+                        await APIClient.shared.stopHLS(playlistUrl: res.playlistUrl)
+                        return
+                    }
                     activeHLSPlaylist = res.playlistUrl
                     url = APIClient.shared.authenticatedURL(for: res.playlistUrl)
                 } else {
@@ -1793,6 +1797,10 @@ struct WatchPlayerView: View {
                 asset = AVURLAsset(url: streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
             }
 
+            guard !Task.isCancelled else {
+                await cleanupPlayerAsync()
+                return
+            }
             let playerItem = AVPlayerItem(asset: asset)
             let avPlayer = AVPlayer(playerItem: playerItem)
             avPlayer.allowsExternalPlayback = true

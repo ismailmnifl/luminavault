@@ -1,5 +1,6 @@
 
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -24,6 +25,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException,
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 from pydantic import BaseModel
@@ -456,6 +458,68 @@ def _cleanup_vault_decrypted_temps(max_age_seconds: int = 3600) -> None:
         pass
 
 
+def _unlink_quiet(path: Optional[Path]) -> None:
+    try:
+        if path:
+            Path(path).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+# ---------------- Brute-force guard (vault / app-lock / share passwords) ----------------
+_RATE_LOCK = threading.Lock()
+_RATE_STATE: Dict[str, Dict[str, float]] = {}
+_RATE_WINDOW = 15 * 60
+_RATE_MAX_FAILS = 6
+_RATE_LOCKOUT = 15 * 60
+
+
+def _rate_key(request: Request, scope: str) -> str:
+    host = request.client.host if request.client else "unknown"
+    return f"{scope}:{host}"
+
+
+def _rate_check(key: str) -> None:
+    now = time.time()
+    with _RATE_LOCK:
+        state = _RATE_STATE.get(key)
+        if not state:
+            return
+        locked_until = state.get("locked_until", 0)
+        if locked_until > now:
+            retry_after = max(1, int(locked_until - now) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed attempts. Please wait and try again.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if now - state.get("first", now) > _RATE_WINDOW:
+            _RATE_STATE.pop(key, None)
+
+
+def _rate_fail(key: str) -> None:
+    now = time.time()
+    with _RATE_LOCK:
+        state = _RATE_STATE.get(key)
+        if not state or now - state.get("first", now) > _RATE_WINDOW:
+            state = {"first": now, "count": 0, "locked_until": 0}
+        state["count"] = state.get("count", 0) + 1
+        if state["count"] >= _RATE_MAX_FAILS:
+            state["count"] = 0
+            state["first"] = now
+            state["locked_until"] = now + _RATE_LOCKOUT
+        _RATE_STATE[key] = state
+        # Bound memory growth from unique client keys.
+        if len(_RATE_STATE) > 4096:
+            for stale in [k for k, v in _RATE_STATE.items() if now - v.get("first", now) > _RATE_WINDOW]:
+                _RATE_STATE.pop(stale, None)
+
+
+def _rate_ok(key: str) -> None:
+    with _RATE_LOCK:
+        _RATE_STATE.pop(key, None)
+
+
 def _stop_hls_session(session_id: str) -> bool:
     with _hls_lock:
         info = _hls_sessions.pop(session_id, None)
@@ -546,9 +610,22 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="LuminaVault API", version="2.4.0", lifespan=lifespan)
 
+_cors_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "LUMINAVAULT_CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
+    # The dashboard is normally served same-origin by this app, so cross-origin
+    # access is only needed by the local Vite dev server. Never allow "*" here:
+    # any website the user visits could otherwise read this API's responses.
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$",
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -570,7 +647,7 @@ async def optional_api_key_guard(request: Request, call_next):
         if client_host not in ("127.0.0.1", "::1", "localhost") or is_proxied_remote:
             expected = get_setting("api_pairing_key", "")
             provided = request.headers.get("X-API-Key") or request.query_params.get("key") or ""
-            if expected and provided != expected:
+            if expected and not hmac.compare_digest(provided, expected):
                 if path.startswith("/api/sync/"):
                     _sync_session["last_error"] = "Blocked (401): Missing X-API-Key header"
                     _sync_session["updated_epoch"] = time.time()
@@ -1157,6 +1234,11 @@ def _start_hls_session(
         try:
             if proc.poll() is None:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=2)
         except Exception:
             pass
         fallback_cmd = watch_extras.build_smart_hls_command(
@@ -1189,6 +1271,11 @@ def _start_hls_session(
         try:
             if proc.poll() is None:
                 proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=2)
         except Exception:
             pass
         shutil.rmtree(hls_dir, ignore_errors=True)
@@ -2999,11 +3086,18 @@ def delete_share_api(share_id: int):
 
 
 @app.get("/api/share/{token}")
-def access_share_api(token: str, password: Optional[str] = Query(None)):
+def access_share_api(token: str, request: Request, password: Optional[str] = Query(None)):
+    rkey = _rate_key(request, "share-access")
+    _rate_check(rkey)
     try:
         res = media_extras.verify_share_access(token, password)
     except ValueError as exc:
+        if "password" in str(exc).lower():
+            _rate_fail(rkey)
         raise HTTPException(status_code=403, detail=str(exc))
+
+    if not res.get("locked"):
+        _rate_ok(rkey)
 
     if res.get("locked"):
         return res
@@ -3019,7 +3113,7 @@ def access_share_api(token: str, password: Optional[str] = Query(None)):
         if mids:
             ph_str = ",".join("?" * len(mids))
             with db_session() as conn:
-                rows = conn.execute(f"SELECT * FROM media_items WHERE id IN ({ph_str}) AND is_private = 0", mids).fetchall()
+                rows = conn.execute(f"SELECT * FROM media_items WHERE id IN ({ph_str}) AND is_private = 0 AND deleted_at IS NULL", mids).fetchall()
             items = [_format_media_row(dict(r)) for r in rows]
 
     return {
@@ -3031,19 +3125,31 @@ def access_share_api(token: str, password: Optional[str] = Query(None)):
     }
 
 
+_SHARE_UPLOAD_EXTS = {
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".mp4", ".mov", ".m4v", ".webm",
+}
+
+
 @app.post("/api/share/{token}/upload")
 async def upload_to_photo_request(
     token: str,
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     password: Optional[str] = Form(None),
 ):
+    rkey = _rate_key(request, "share-upload")
+    _rate_check(rkey)
     try:
         res = media_extras.verify_share_access(token, password)
     except ValueError as exc:
+        if "password" in str(exc).lower():
+            _rate_fail(rkey)
         raise HTTPException(status_code=403, detail=str(exc))
     if res.get("locked"):
         raise HTTPException(status_code=401, detail="Password required.")
+    _rate_ok(rkey)
     link = res["link"]
     if not link.get("is_photo_request"):
         raise HTTPException(status_code=400, detail="This link does not accept uploads.")
@@ -3055,11 +3161,38 @@ async def upload_to_photo_request(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     orig_name = Path(file.filename or f"guest_{uuid.uuid4().hex[:6]}.jpg").name
+    if Path(orig_name).suffix.lower() not in _SHARE_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail="Unsupported file type.")
     dest_path = dest_dir / orig_name
     if dest_path.exists():
         dest_path = dest_dir / f"{dest_path.stem}_{uuid.uuid4().hex[:4]}{dest_path.suffix}"
-    raw = await file.read()
-    dest_path.write_bytes(raw)
+
+    try:
+        max_mb = int(get_setting("share_upload_max_mb", "1024") or 1024)
+    except Exception:
+        max_mb = 1024
+    max_bytes = max(1, max_mb) * 1024 * 1024
+
+    # Stream to disk in 1 MB chunks instead of buffering the whole file in RAM.
+    total = 0
+    try:
+        with open(dest_path, "wb") as fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail=f"File exceeds the {max_mb} MB limit.")
+                fh.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Empty upload.")
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="Upload failed while saving the file.")
 
     _finalize_uploaded_file(dest_path, dest_dir, safe_folder, "Guest Share", None, background_tasks)
     with db_session() as conn:
@@ -3955,19 +4088,25 @@ def set_vault_decoy_pin(req: DecoyPinReq):
 
 
 @app.post("/api/vault/encryption")
-def set_vault_encryption_api(req: VaultEncryptionReq):
+def set_vault_encryption_api(req: VaultEncryptionReq, x_vault_token: Optional[str] = Header(None)):
+    if vault_manager.has_pin():
+        _require_vault_token(x_vault_token)
     vault_manager.set_encryption_enabled(req.enabled)
     return {"encrypt_files": vault_manager.is_encryption_enabled()}
 
 
 @app.post("/api/vault/unlock")
-def unlock_vault_api(req: PinUnlockReq):
+def unlock_vault_api(req: PinUnlockReq, request: Request):
     if not vault_manager.has_pin():
         raise HTTPException(status_code=400, detail="Set a PIN first.")
+    rkey = _rate_key(request, "vault-unlock")
+    _rate_check(rkey)
     token = vault_manager.unlock_vault(req.pin)
     if not token:
+        _rate_fail(rkey)
         raise HTTPException(status_code=401, detail="Incorrect PIN.")
-    return {"token": token}
+    _rate_ok(rkey)
+    return {"token": token, "is_decoy": vault_manager.is_decoy_token(token)}
 
 
 @app.post("/api/vault/lock")
@@ -4011,14 +4150,18 @@ def set_app_lock_api(req: AppLockSetReq):
 
 
 @app.post("/api/app-lock/verify")
-def verify_app_lock_api(req: AppLockVerifyReq):
+def verify_app_lock_api(req: AppLockVerifyReq, request: Request):
     existing_hash = get_setting("app_lock_pin_hash", "")
     if not existing_hash:
         return {"valid": True}
+    rkey = _rate_key(request, "app-lock")
+    _rate_check(rkey)
     try:
         vault_manager.ph.verify(existing_hash, req.pin.strip())
+        _rate_ok(rkey)
         return {"valid": True}
     except Exception:
+        _rate_fail(rkey)
         raise HTTPException(status_code=401, detail="Incorrect App PIN.")
 
 
@@ -4104,7 +4247,10 @@ def stream_vault_file(
                 dec_path = vault_manager.decrypt_vault_file_to_temp(path, tok)
                 if transcode:
                     return _transcode_video_stream(dec_path, t=t, cleanup_path=dec_path)
-                return _serve_media_file(dec_path, web_friendly=False, request=request)
+                response = _serve_media_file(dec_path, web_friendly=False, request=request)
+                # Remove the decrypted temp copy once the response has finished streaming.
+                response.background = BackgroundTask(_unlink_quiet, dec_path)
+                return response
 
             raw = vault_manager.read_vault_file_decrypted(path, tok)
             clean_ext = path.with_suffix("").suffix.lower() if path.suffix.lower() == ".lvault" else path.suffix.lower()
@@ -4114,7 +4260,22 @@ def stream_vault_file(
                     buf = io.BytesIO()
                     rgb.save(buf, format="JPEG", quality=92)
                     return Response(content=buf.getvalue(), media_type="image/jpeg")
-            return Response(content=raw, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+            mime_map = {
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".png": "image/png",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+                ".bmp": "image/bmp",
+                ".svg": "image/svg+xml",
+                ".heic": "image/heic",
+                ".heif": "image/heif",
+            }
+            return Response(
+                content=raw,
+                media_type=mime_map.get(clean_ext, "application/octet-stream"),
+                headers={"Cache-Control": "no-store"},
+            )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Decryption error: {exc}")
 
@@ -5108,7 +5269,10 @@ async def upload_chunk_part(
     chunk: UploadFile = File(...),
 ):
     _phone_presence["last_seen_epoch"] = time.time()
-    session_dir = TEMP_CHUNKS_DIR / upload_id
+    safe_id = "".join(c for c in upload_id if c.isalnum() or c in "-_")
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id.")
+    session_dir = TEMP_CHUNKS_DIR / safe_id
     if not session_dir.exists():
         raise HTTPException(status_code=404, detail="Upload session expired.")
     part_path = session_dir / f"part_{chunk_index:06d}"
@@ -5153,7 +5317,10 @@ def complete_chunk_upload(
     device_name: str = Form("My iPhone"),
     taken_at: Optional[str] = Form(None),
 ):
-    session_dir = TEMP_CHUNKS_DIR / upload_id
+    safe_id = "".join(c for c in upload_id if c.isalnum() or c in "-_")
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id.")
+    session_dir = TEMP_CHUNKS_DIR / safe_id
     meta_file = session_dir / "meta.json"
     if not meta_file.exists():
         raise HTTPException(status_code=404, detail="Upload session not found.")
@@ -5252,8 +5419,9 @@ if (STATIC_DIR / "index.html").exists():
 
     @app.get("/{full_path:path}")
     def serve_spa(full_path: str):
-        candidate = STATIC_DIR / full_path
-        if full_path and candidate.exists() and candidate.is_file():
+        static_root = STATIC_DIR.resolve()
+        candidate = (STATIC_DIR / full_path).resolve()
+        if full_path and candidate.is_relative_to(static_root) and candidate.exists() and candidate.is_file():
             return FileResponse(str(candidate))
         return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"))
 

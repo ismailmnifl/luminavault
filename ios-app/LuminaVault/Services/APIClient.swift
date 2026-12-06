@@ -547,10 +547,10 @@ final class APIClient: @unchecked Sendable {
         try await requestVoid("/api/media/trash/empty", method: "POST")
     }
 
-    func deleteMedia(ids: [Int], deleteFromDisk: Bool) async throws {
+    func deleteMedia(ids: [Int], deleteFromDisk: Bool, vaultToken: String? = nil) async throws {
         let dict: [String: Any] = ["ids": ids, "delete_from_disk": deleteFromDisk]
         let data = try JSONSerialization.data(withJSONObject: dict)
-        try await requestVoid("/api/media/delete", method: "POST", body: data)
+        try await requestVoid("/api/media/delete", method: "POST", body: data, vaultToken: vaultToken)
     }
 
     func hideMediaItem(id: Int) async throws {

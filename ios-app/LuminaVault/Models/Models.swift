@@ -1143,6 +1143,12 @@ struct VaultStatus: Codable {
 
 struct VaultUnlockResponse: Codable {
     let token: String
+    let isDecoy: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case token
+        case isDecoy = "is_decoy"
+    }
 }
 
 struct VaultItemsResponse: Codable {

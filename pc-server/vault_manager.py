@@ -243,8 +243,11 @@ def get_session_key(token: Optional[str]) -> Optional[bytes]:
 
 
 def lock_vault(token: Optional[str]) -> None:
+    global _LAST_MASTER_KEY
     if token:
         _ACTIVE_VAULT_SESSIONS.pop(token, None)
+    if not _ACTIVE_VAULT_SESSIONS:
+        _LAST_MASTER_KEY = None
 
 
 def _move_thumb_to_vault(thumb_path: Optional[str]) -> Optional[str]:
@@ -351,7 +354,14 @@ def reveal_media_item_on_disk(media_id: int, keep_in_private_vault: bool = True)
         restored_path = str(current)
         enc_flag = row["is_encrypted"] if "is_encrypted" in row.keys() else 0
 
-        if current.exists() and (enc_flag or current.read_bytes()[:6] == ENC_MAGIC if current.stat().st_size < 260 * 1024 * 1024 else False):
+        def _has_enc_magic(p: Path) -> bool:
+            try:
+                with open(p, "rb") as f:
+                    return f.read(6) == ENC_MAGIC
+            except Exception:
+                return False
+
+        if current.exists() and (enc_flag or _has_enc_magic(current)):
             if _LAST_MASTER_KEY:
                 try:
                     raw = read_vault_file_decrypted(current)

@@ -166,9 +166,23 @@ struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.18), value: shouldShowPrivacyShield)
+        .task(id: vaultToken) {
+            guard let tok = vaultToken else { return }
+            try? await Task.sleep(nanoseconds: 300_000_000_000)
+            if !Task.isCancelled && vaultToken == tok {
+                vaultToken = nil
+                try? await APIClient.shared.lockVault(token: tok)
+            }
+        }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .background && config.appLockEnabled && !(config.appLockPin ?? "").isEmpty {
-                isAppLocked = true
+            if newPhase == .background {
+                if config.appLockEnabled && !(config.appLockPin ?? "").isEmpty {
+                    isAppLocked = true
+                }
+                if let tok = vaultToken {
+                    vaultToken = nil
+                    Task { try? await APIClient.shared.lockVault(token: tok) }
+                }
             }
         }
     }

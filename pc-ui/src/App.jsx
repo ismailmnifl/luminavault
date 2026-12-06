@@ -209,6 +209,10 @@ export default function App() {
   if (shareMatch) {
     return <PublicSharePage token={decodeURIComponent(shareMatch[1])} />;
   }
+  return <MainApp />;
+}
+
+function MainApp() {
 
   const [activeTab, setActiveTab] = useState("photos");
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem("lv_theme") !== "light");

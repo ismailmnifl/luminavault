@@ -264,13 +264,9 @@ final class BackgroundUploader: NSObject, URLSessionDataDelegate, URLSessionTask
             entry.continuation.resume(returning: ack)
         } catch {
             entry.continuation.resume(
-                returning: StreamUploadAck(
-                    received: entry.totalSize,
-                    complete: true,
-                    synced: true,
-                    duplicate: false,
-                    filename: nil,
-                    mediaId: nil
+                throwing: APIError.serverError(
+                    http.statusCode,
+                    "Unexpected upload response from PC (\(error.localizedDescription))"
                 )
             )
         }

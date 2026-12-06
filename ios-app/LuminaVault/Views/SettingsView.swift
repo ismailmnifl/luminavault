@@ -844,7 +844,7 @@ private struct ExcludedFoldersSheet: View {
 
                 Section("Add Excluded PC Folder") {
                     TextField("PC Path (e.g. D:\\Downloads\\Private)", text: $newPath)
-                    TextField("Label (optional)", text: newLabel.isEmpty ? Binding.constant("") : $newLabel)
+                    TextField("Label (optional)", text: $newLabel)
                     Button("Exclude Folder") {
                         let clean = newPath.trimmingCharacters(in: .whitespaces)
                         guard !clean.isEmpty else { return }

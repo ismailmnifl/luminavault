@@ -934,7 +934,9 @@ struct VaultView: View {
     private func unlockWithPin(_ pin: String) async {
         do {
             let res = try await APIClient.shared.unlockVault(pin: pin)
-            config.vaultPin = pin
+            if res.isDecoy != true {
+                config.vaultPin = pin
+            }
             vaultToken = res.token
             pinInput = ""
             pinError = nil
@@ -1011,7 +1013,7 @@ struct VaultView: View {
     private func deleteSelected(fromDisk: Bool) async {
         let ids = Array(selectedIds)
         guard !ids.isEmpty else { return }
-        if (try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: fromDisk)) != nil {
+        if (try? await APIClient.shared.deleteMedia(ids: ids, deleteFromDisk: fromDisk, vaultToken: vaultToken)) != nil {
             items.removeAll { selectedIds.contains($0.id) }
             selectedIds.removeAll()
             selectMode = false

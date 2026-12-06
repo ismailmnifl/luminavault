@@ -352,6 +352,8 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_media_favorite ON media_items(is_favorite, is_private, deleted_at)",
             "CREATE INDEX IF NOT EXISTS idx_media_stack ON media_items(stack_id)",
             "CREATE INDEX IF NOT EXISTS idx_media_phash ON media_items(phash)",
+            "CREATE INDEX IF NOT EXISTS idx_media_active_private ON media_items(is_private, is_live_companion, deleted_at, is_archived)",
+            "CREATE INDEX IF NOT EXISTS idx_movies_private_kind ON movies(is_private, media_kind)",
         ]:
             try:
                 conn.execute(idx_sql)

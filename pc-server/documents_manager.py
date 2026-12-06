@@ -76,7 +76,7 @@ def get_excluded_doc_extensions() -> Set[str]:
     try:
         import json
         with db_session() as conn:
-            row = conn.execute("SELECT value FROM settings WHERE key = 'doc_excluded_extensions'").fetchone()
+            row = conn.execute("SELECT value FROM app_settings WHERE key = 'doc_excluded_extensions'").fetchone()
         if row and row["value"] is not None:
             parsed = json.loads(row["value"])
             if isinstance(parsed, list):
@@ -84,14 +84,15 @@ def get_excluded_doc_extensions() -> Set[str]:
     except Exception:
         pass
     return set(DEFAULT_EXCLUDED_DOC_EXTENSIONS)
+
+
 def get_doc_scan_status() -> Dict[str, Any]:
     return dict(_doc_scan_state)
 
 
 def request_doc_scan_stop() -> Dict[str, Any]:
     _cancel_doc_scan.set()
-def get_doc_scan_status() -> Dict[str, Any]:
-    return dict(_doc_scan_state)
+    return get_doc_scan_status()
 
 
 def _is_cloud_placeholder(file_path: Path) -> bool:

@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import psutil
 
@@ -518,3 +518,300 @@ def scour_pc_for_documents(drives: Optional[List[str]] = None) -> Dict[str, Any]
         finally:
             _doc_scan_state["scanning"] = False
             _doc_scan_state["current_path"] = ""
+
+
+def _col_ref_to_index(cell_ref: str) -> int:
+    letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return max(0, idx - 1)
+
+
+def _parse_docx_preview(path: Path) -> Dict[str, Any]:
+    import xml.etree.ElementTree as ET
+
+    blocks: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            return {"kind": "unsupported", "message": "Empty Word document."}
+        root = ET.fromstring(zf.read("word/document.xml"))
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    body = root.find("w:body", ns)
+    if body is None:
+        return {"kind": "document", "blocks": []}
+
+    for child in body:
+        tag = child.tag.split("}")[-1]
+        if tag == "p":
+            p_style = ""
+            p_pr = child.find("w:pPr", ns)
+            if p_pr is not None:
+                st = p_pr.find("w:pStyle", ns)
+                if st is not None:
+                    p_style = st.attrib.get(f"{{{ns['w']}}}val", "")
+            texts = [t.text for t in child.findall(".//w:t", ns) if t.text]
+            line = "".join(texts).strip()
+            if line:
+                blocks.append({"type": "paragraph", "style": p_style, "text": line})
+        elif tag == "tbl":
+            rows_data: List[List[str]] = []
+            for tr in child.findall("w:tr", ns):
+                row_cells: List[str] = []
+                for tc in tr.findall("w:tc", ns):
+                    cell_texts = [t.text for t in tc.findall(".//w:t", ns) if t.text]
+                    row_cells.append(" ".join("".join(cell_texts).split()))
+                if row_cells:
+                    rows_data.append(row_cells)
+            if rows_data:
+                blocks.append({"type": "table", "rows": rows_data[:200]})
+        if len(blocks) >= 500:
+            break
+
+    return {"kind": "document", "blocks": blocks}
+
+
+def _parse_xlsx_preview(path: Path) -> Dict[str, Any]:
+    import xml.etree.ElementTree as ET
+
+    sheets_out: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root:
+                parts = [t.text or "" for t in si.iter() if t.tag.endswith("}t") or t.tag == "t"]
+                shared_strings.append("".join(parts))
+
+        sheet_entries: List[Tuple[str, str]] = []
+        if "xl/workbook.xml" in names and "xl/_rels/workbook.xml.rels" in names:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            rid_to_target: Dict[str, str] = {}
+            for rel in rels_root:
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target", "")
+                if rid and target:
+                    clean_target = target.lstrip("/")
+                    if not clean_target.startswith("xl/"):
+                        clean_target = f"xl/{clean_target}"
+                    rid_to_target[rid] = clean_target
+            for el in wb_root.iter():
+                if el.tag.endswith("}sheet") or el.tag == "sheet":
+                    sname = el.attrib.get("name", "Sheet")
+                    rid = next((v for k, v in el.attrib.items() if k.endswith("}id") or k == "r:id"), "")
+                    target = rid_to_target.get(rid, "")
+                    if target in names:
+                        sheet_entries.append((sname, target))
+
+        if not sheet_entries:
+            ws_files = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            sheet_entries = [(f"Sheet {i + 1}", n) for i, n in enumerate(ws_files)]
+
+        for sname, spath in sheet_entries[:10]:
+            ws_root = ET.fromstring(zf.read(spath))
+            rows_out: List[List[str]] = []
+            max_cols = 0
+            for row_el in ws_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                row_map: Dict[int, str] = {}
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ref = c_el.attrib.get("r", "")
+                    col_idx = _col_ref_to_index(ref) if ref else len(row_map)
+                    if col_idx >= 50:
+                        continue
+                    ctype = c_el.attrib.get("t", "")
+                    val = ""
+                    v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
+                    is_el = next((ch for ch in c_el if ch.tag.endswith("}is") or ch.tag == "is"), None)
+                    if ctype == "s" and v_el is not None and v_el.text is not None:
+                        try:
+                            val = shared_strings[int(v_el.text)]
+                        except Exception:
+                            val = v_el.text
+                    elif ctype == "inlineStr" and is_el is not None:
+                        val = "".join(t.text or "" for t in is_el.iter() if t.tag.endswith("}t") or t.tag == "t")
+                    elif v_el is not None and v_el.text is not None:
+                        val = v_el.text
+                    row_map[col_idx] = val
+                    max_cols = max(max_cols, col_idx + 1)
+                if row_map:
+                    row_list = [row_map.get(i, "") for i in range(max_cols)]
+                    rows_out.append(row_list)
+                if len(rows_out) >= 350:
+                    break
+            # Normalize row lengths
+            if max_cols > 0:
+                rows_out = [r + [""] * (max_cols - len(r)) for r in rows_out]
+            sheets_out.append({"name": sname, "rows": rows_out})
+
+    return {"kind": "spreadsheet", "sheets": sheets_out}
+
+
+def _parse_odt_preview(path: Path) -> Dict[str, Any]:
+    """Parse OpenDocument Text (.odt) into structured paragraphs and tables."""
+    blocks: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        if "content.xml" not in zf.namelist():
+            return {"kind": "unsupported", "message": "Empty OpenDocument text file."}
+        root = ET.fromstring(zf.read("content.xml"))
+
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag in ("h", "p"):
+            text = " ".join("".join(el.itertext()).split())
+            if text:
+                style = "Heading1" if tag == "h" else ""
+                blocks.append({"type": "paragraph", "style": style, "text": text})
+        elif tag == "table":
+            rows_data: List[List[str]] = []
+            for tr in el:
+                if tr.tag.split("}")[-1] != "table-row":
+                    continue
+                row_cells: List[str] = []
+                for tc in tr:
+                    if tc.tag.split("}")[-1] != "table-cell":
+                        continue
+                    cell_text = " ".join("".join(tc.itertext()).split())
+                    repeat = int(next((v for k, v in tc.attrib.items() if k.endswith("number-columns-repeated")), "1") or "1")
+                    for _ in range(min(repeat, 20)):
+                        row_cells.append(cell_text)
+                        if len(row_cells) >= 50:
+                            break
+                if any(row_cells):
+                    rows_data.append(row_cells)
+                if len(rows_data) >= 200:
+                    break
+            if rows_data:
+                blocks.append({"type": "table", "rows": rows_data})
+        if len(blocks) >= 500:
+            break
+
+    return {"kind": "document", "blocks": blocks}
+
+
+def _parse_ods_preview(path: Path) -> Dict[str, Any]:
+    """Parse OpenDocument Spreadsheet (.ods) into sheets and rows."""
+    sheets_out: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        if "content.xml" not in zf.namelist():
+            return {"kind": "unsupported", "message": "Empty OpenDocument spreadsheet."}
+        root = ET.fromstring(zf.read("content.xml"))
+
+    for table_el in root.iter():
+        if table_el.tag.split("}")[-1] != "table":
+            continue
+        sname = next((v for k, v in table_el.attrib.items() if k.endswith("}name") or k == "name"), f"Sheet {len(sheets_out) + 1}")
+        rows_out: List[List[str]] = []
+        max_cols = 0
+        for tr in table_el:
+            if tr.tag.split("}")[-1] != "table-row":
+                continue
+            row_cells: List[str] = []
+            for tc in tr:
+                if tc.tag.split("}")[-1] != "table-cell":
+                    continue
+                cell_text = " ".join("".join(tc.itertext()).split())
+                if not cell_text:
+                    cell_text = next((v for k, v in tc.attrib.items() if k.endswith("}value") and v), "")
+                repeat = int(next((v for k, v in tc.attrib.items() if k.endswith("number-columns-repeated")), "1") or "1")
+                for _ in range(min(repeat, 50 - len(row_cells))):
+                    row_cells.append(cell_text)
+                    if len(row_cells) >= 50:
+                        break
+            # Trim trailing empty cells
+            while row_cells and not row_cells[-1]:
+                row_cells.pop()
+            if row_cells:
+                max_cols = max(max_cols, len(row_cells))
+                rows_out.append(row_cells)
+            if len(rows_out) >= 350:
+                break
+        if max_cols > 0:
+            rows_out = [r + [""] * (max_cols - len(r)) for r in rows_out]
+        sheets_out.append({"name": sname, "rows": rows_out})
+        if len(sheets_out) >= 10:
+            break
+
+    return {"kind": "spreadsheet", "sheets": sheets_out}
+
+
+def _parse_rtf_preview(path: Path) -> Dict[str, Any]:
+    """Extract readable paragraphs from an RTF document."""
+    raw = path.read_text(encoding="utf-8", errors="ignore")[:250_000]
+    text = re.sub(r"\{\\(?:fonttbl|colortbl|stylesheet|info|pict|object)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", "", raw)
+    text = re.sub(r"\\par\b|\\line\b", "\n", text)
+    text = re.sub(r"\\tab\b", "\t", text)
+    text = re.sub(r"\\'[0-9a-fA-F]{2}", " ", text)
+    text = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", text)
+    text = text.replace("{", "").replace("}", "")
+    blocks = [
+        {"type": "paragraph", "style": "", "text": line.strip()}
+        for line in text.splitlines()
+        if line.strip()
+    ][:500]
+    return {"kind": "document", "blocks": blocks}
+
+
+def _parse_pptx_preview(path: Path) -> Dict[str, Any]:
+    """Extract slide text from PowerPoint (.pptx) into structured document blocks."""
+    blocks: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        slides = sorted(
+            (n for n in zf.namelist() if re.match(r"ppt/slides/slide\d+\.xml$", n)),
+            key=lambda s: int(re.search(r"(\d+)\.xml$", s).group(1)),
+        )
+        for idx, sname in enumerate(slides[:50], start=1):
+            root = ET.fromstring(zf.read(sname))
+            lines: List[str] = []
+            for p_el in root.iter():
+                if p_el.tag.endswith("}p") or p_el.tag == "p":
+                    t = "".join(t_el.text or "" for t_el in p_el.iter() if t_el.tag.endswith("}t") or t_el.tag == "t").strip()
+                    if t:
+                        lines.append(t)
+            if lines:
+                blocks.append({"type": "paragraph", "style": "Heading2", "text": f"Slide {idx}"})
+                for line in lines:
+                    blocks.append({"type": "paragraph", "style": "", "text": line})
+    return {"kind": "document", "blocks": blocks}
+
+
+def build_document_preview(path: Path) -> Dict[str, Any]:
+    import csv
+
+    ext = path.suffix.lower()
+    try:
+        if ext == ".docx":
+            return _parse_docx_preview(path)
+        if ext == ".odt":
+            return _parse_odt_preview(path)
+        if ext == ".rtf":
+            return _parse_rtf_preview(path)
+        if ext == ".pptx":
+            return _parse_pptx_preview(path)
+        if ext == ".xlsx":
+            return _parse_xlsx_preview(path)
+        if ext == ".ods":
+            return _parse_ods_preview(path)
+        if ext in {".csv", ".tsv"}:
+            delim = "\t" if ext == ".tsv" else ","
+            rows: List[List[str]] = []
+            with path.open("r", encoding="utf-8", errors="ignore", newline="") as f:
+                reader = csv.reader(f, delimiter=delim)
+                for i, row in enumerate(reader):
+                    rows.append([str(c) for c in row[:50]])
+                    if i >= 350:
+                        break
+            return {"kind": "spreadsheet", "sheets": [{"name": path.name, "rows": rows}]}
+        if ext in {".txt", ".md", ".markdown", ".log", ".json", ".xml", ".yaml", ".yml", ".ini", ".conf", ".py", ".js", ".ts", ".css", ".html"}:
+            text = path.read_text(encoding="utf-8", errors="ignore")[:120_000]
+            return {"kind": "text", "text": text}
+    except Exception as exc:
+        return {"kind": "error", "message": f"Could not render preview: {exc}"}
+
+    return {"kind": "unsupported", "message": f"In-app preview is not available for {ext.upper()} files."}

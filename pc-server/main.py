@@ -3420,6 +3420,18 @@ def stream_document_file(doc_id: int, download: bool = Query(False)):
     )
 
 
+@app.get("/api/documents/{doc_id}/preview")
+def preview_document_api(doc_id: int):
+    with db_session() as conn:
+        row = conn.execute("SELECT current_path, filename FROM documents WHERE id = ?", (doc_id,)).fetchone()
+    if not row or not row["current_path"]:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    path = Path(row["current_path"])
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="Document file missing on disk.")
+    return documents_manager.build_document_preview(path)
+
+
 @app.post("/api/documents/{doc_id}/reveal")
 def reveal_document_in_explorer(doc_id: int):
     with db_session() as conn:

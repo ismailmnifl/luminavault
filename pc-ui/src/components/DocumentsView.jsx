@@ -31,6 +31,7 @@ import {
   ArrowUp,
   Square,
   Smartphone,
+  SlidersHorizontal,
 } from "lucide-react";
 import { api } from "../api";
 
@@ -126,6 +127,9 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [previewDoc, setPreviewDoc] = useState(null);
+  const [previewData, setPreviewData] = useState(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [activeSheetIdx, setActiveSheetIdx] = useState(0);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
 
   // Duplicate Documents modal state
@@ -205,6 +209,31 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
   useEffect(() => {
     loadData();
   }, [loadData, refreshTick]);
+
+  useEffect(() => {
+    setPreviewData(null);
+    setActiveSheetIdx(0);
+    if (!previewDoc) return;
+    if (previewDoc.doc_category === "pdf" || previewDoc.doc_category === "text" || previewDoc.doc_category === "design") {
+      setPreviewLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPreviewLoading(true);
+    api.previewDocument(previewDoc.id)
+      .then((res) => {
+        if (!cancelled) setPreviewData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setPreviewData({ kind: "error", message: err.message });
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [previewDoc]);
 
   useEffect(() => {
     if (!scanStatus.scanning) return;
@@ -599,6 +628,16 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
             {selectMode ? "Done" : "Select"}
           </button>
 
+          <button
+            type="button"
+            onClick={() => setUploadModalOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
+            title="Include or exclude document file types"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[#3B82F6]" />
+            More
+          </button>
+
           {scanStatus.scanning ? (
             <button
               onClick={handleStopScour}
@@ -980,6 +1019,163 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                     src={previewDoc.file_url}
                     className="w-full h-full border-0 bg-white"
                   />
+                ) : previewDoc.doc_category === "design" ? (
+                  <div className="h-full flex items-center justify-center p-6 bg-white/95">
+                    <img
+                      src={previewDoc.file_url}
+                      alt={previewDoc.filename}
+                      className="max-w-full max-h-full object-contain"
+                    />
+                  </div>
+                ) : previewLoading ? (
+                  <div className="h-full flex flex-col items-center justify-center gap-3 text-[#94A3B8]">
+                    <Loader2 className="w-8 h-8 animate-spin text-[#3B82F6]" />
+                    <p className="text-xs font-medium">Rendering document preview...</p>
+                  </div>
+                ) : previewData?.kind === "spreadsheet" ? (
+                  <div className="h-full flex flex-col bg-[#0F172A]">
+                    {previewData.sheets?.length > 1 && (
+                      <div className="flex items-center gap-1.5 px-4 py-2 border-b border-[#1E293B] bg-[#0B1020] overflow-x-auto shrink-0">
+                        {previewData.sheets.map((sh, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setActiveSheetIdx(idx)}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                              activeSheetIdx === idx
+                                ? "bg-[#10B981] text-white"
+                                : "bg-[#1E293B] text-[#94A3B8] hover:text-white"
+                            }`}
+                          >
+                            {sh.name || `Sheet ${idx + 1}`}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {(() => {
+                      const sheet = previewData.sheets?.[activeSheetIdx];
+                      const rows = sheet?.rows || [];
+                      if (rows.length === 0) {
+                        return (
+                          <div className="flex-1 flex items-center justify-center text-xs text-[#94A3B8]">
+                            This sheet is empty.
+                          </div>
+                        );
+                      }
+                      const colCount = Math.max(...rows.map((r) => r.length), 1);
+                      const colLetter = (i) => {
+                        let s = "";
+                        let n = i;
+                        while (n >= 0) {
+                          s = String.fromCharCode((n % 26) + 65) + s;
+                          n = Math.floor(n / 26) - 1;
+                        }
+                        return s;
+                      };
+                      return (
+                        <div className="flex-1 overflow-auto bg-white text-slate-900">
+                          <table className="border-collapse text-xs min-w-full">
+                            <thead className="sticky top-0 z-10 bg-slate-100 text-slate-500">
+                              <tr>
+                                <th className="w-10 px-2 py-1.5 border border-slate-300 text-center font-mono text-[10px] bg-slate-200/70">
+                                  #
+                                </th>
+                                {Array.from({ length: colCount }).map((_, ci) => (
+                                  <th
+                                    key={ci}
+                                    className="px-3 py-1.5 border border-slate-300 text-center font-semibold text-[11px] min-w-[90px]"
+                                  >
+                                    {colLetter(ci)}
+                                  </th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {rows.map((row, ri) => (
+                                <tr
+                                  key={ri}
+                                  className={ri === 0 ? "bg-emerald-50/70 font-semibold" : ri % 2 === 0 ? "bg-slate-50/60" : "bg-white"}
+                                >
+                                  <td className="px-2 py-1.5 border border-slate-200 text-center font-mono text-[10px] text-slate-400 bg-slate-100/80 select-none">
+                                    {ri + 1}
+                                  </td>
+                                  {Array.from({ length: colCount }).map((_, ci) => (
+                                    <td
+                                      key={ci}
+                                      className="px-3 py-1.5 border border-slate-200 whitespace-pre-wrap break-words max-w-[320px] align-top"
+                                    >
+                                      {row[ci] ?? ""}
+                                    </td>
+                                  ))}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                ) : previewData?.kind === "document" ? (
+                  <div className="h-full overflow-auto p-4 sm:p-8 bg-[#0B1020]">
+                    <div className="max-w-3xl mx-auto bg-white text-slate-900 rounded-xl shadow-2xl p-6 sm:p-10 space-y-3">
+                      {!previewData.blocks?.length ? (
+                        <p className="text-xs text-slate-500 text-center py-8">No readable text found in this document.</p>
+                      ) : (
+                        previewData.blocks.map((blk, idx) => {
+                          if (blk.type === "table") {
+                            return (
+                              <div key={idx} className="overflow-x-auto my-3">
+                                <table className="w-full border-collapse text-xs">
+                                  <tbody>
+                                    {(blk.rows || []).map((r, ri) => (
+                                      <tr key={ri} className={ri === 0 ? "bg-slate-100 font-semibold" : "bg-white"}>
+                                        {r.map((cell, ci) => (
+                                          <td key={ci} className="border border-slate-300 px-2.5 py-1.5 align-top">
+                                            {cell}
+                                          </td>
+                                        ))}
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            );
+                          }
+                          const st = (blk.style || "").toLowerCase();
+                          if (st.includes("heading1") || st.includes("title")) {
+                            return (
+                              <h1 key={idx} className="text-xl font-bold text-slate-900 pt-2">
+                                {blk.text}
+                              </h1>
+                            );
+                          }
+                          if (st.includes("heading2") || st.includes("subtitle")) {
+                            return (
+                              <h2 key={idx} className="text-lg font-bold text-slate-800 pt-1.5">
+                                {blk.text}
+                              </h2>
+                            );
+                          }
+                          if (st.includes("heading")) {
+                            return (
+                              <h3 key={idx} className="text-base font-semibold text-slate-800 pt-1">
+                                {blk.text}
+                              </h3>
+                            );
+                          }
+                          return (
+                            <p key={idx} className="text-sm leading-relaxed text-slate-800 whitespace-pre-wrap">
+                              {blk.text}
+                            </p>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                ) : previewData?.kind === "text" ? (
+                  <pre className="p-6 text-xs font-mono text-[#E2E8F0] whitespace-pre-wrap leading-relaxed">
+                    {previewData.text}
+                  </pre>
                 ) : (
                   <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-4">
                     <FileText className="w-14 h-14 text-[#3B82F6]" />
@@ -988,6 +1184,9 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
                       <p className="text-xs text-[#94A3B8] mt-1">
                         {formatBytes(previewDoc.file_size)} • {previewDoc.extension.toUpperCase()}
                       </p>
+                      {previewData?.message && (
+                        <p className="text-xs text-[#F59E0B] mt-2">{previewData.message}</p>
+                      )}
                     </div>
                     {previewDoc.snippet && (
                       <div className="max-w-2xl p-4 rounded-xl bg-[#1E293B] border border-[#374151] text-xs text-left text-[#CBD5E1] whitespace-pre-wrap">
@@ -1124,14 +1323,14 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
           document.body
         )}
 
-      {/* Upload Destination Modal */}
+      {/* Document Type Filters Modal */}
       {uploadModalOpen &&
         createPortal(
           <div onClick={() => setUploadModalOpen(false)} className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-md flex items-center justify-center p-4">
             <div onClick={(e) => e.stopPropagation()} className="glass-card w-full max-w-md p-6 space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold flex items-center gap-2">
-                  <Upload className="w-4 h-4 text-[#3B82F6]" /> Upload Documents
+                  <SlidersHorizontal className="w-4 h-4 text-[#3B82F6]" /> Document Type Filters
                 </h3>
                 <button onClick={() => setUploadModalOpen(false)} className="p-1 rounded-lg text-[#94A3B8] hover:text-slate-900 dark:hover:text-white">
                   <X className="w-5 h-5" />
@@ -1139,46 +1338,7 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
               </div>
 
               <div className="space-y-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#94A3B8] mb-1.5">
-                    Destination Drive
-                  </label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {drives.map((d) => (
-                      <button
-                        key={d.mountpoint}
-                        type="button"
-                        onClick={() => setUploadDrive(d.mountpoint)}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 ${
-                          uploadDrive.toUpperCase() === d.mountpoint.toUpperCase()
-                            ? "border-[#3B82F6] bg-[#3B82F6]/15 text-[#3B82F6]"
-                            : "border-slate-200 dark:border-[#374151]"
-                        }`}
-                      >
-                        <HardDrive className="w-3 h-3" />
-                        {d.mountpoint} ({d.free_gb} GB free)
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#94A3B8] mb-1.5">
-                    Folder Name (inside LuminaVaultBackups)
-                  </label>
-                  <input
-                    value={uploadFolder}
-                    onChange={(e) => setUploadFolder(e.target.value)}
-                    placeholder="Documents"
-                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
-                  />
-                </div>
-
-                <p className="text-[11px] text-[#94A3B8] font-mono truncate">
-                  Path: {(uploadDrive || "D:\\").replace(/\\$/, "")}\LuminaVaultBackups\{uploadFolder.trim() || "Documents"}
-                </p>
-
-                <div className="pt-2 border-t border-slate-200 dark:border-[#374151] space-y-2">
+                <div className="space-y-2">
                   <label className="block text-[11px] font-semibold text-[#94A3B8]">
                     Excluded System / Dev File Types (checked = hidden)
                   </label>
@@ -1240,38 +1400,37 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  onClick={() => setUploadModalOpen(false)}
+                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
                   disabled={savingDocConfig}
                   onClick={async () => {
                     setSavingDocConfig(true);
                     try {
                       const saved = await api.saveDocConfig(
-                        uploadDrive || "D:\\",
-                        uploadFolder.trim() || "iPhone Documents",
+                        docConfig?.drive || uploadDrive || "D:\\",
+                        docConfig?.folder_name || uploadFolder.trim() || "iPhone Documents",
                         excludedExts,
                         enabledCategories
                       );
                       setDocConfig(saved);
+                      setUploadModalOpen(false);
                       loadData();
-                      onToast?.(`Saved destination & document filters (${saved.destination})`, "success");
+                      onToast?.("Document filters saved", "success");
                     } catch (err) {
                       onToast?.(err.message, "error");
                     } finally {
                       setSavingDocConfig(false);
                     }
                   }}
-                  className="flex-1 py-2.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold flex items-center justify-center gap-1.5"
+                  className="flex-1 py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-1.5"
                 >
-                  {savingDocConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981]" />}
-                  Save Phone Destination
-                </button>
-                <button
-                  type="button"
-                  disabled={uploading}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex-1 py-2.5 rounded-xl lv-btn-primary text-white text-xs font-semibold flex items-center justify-center gap-2"
-                >
-                  {uploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                  {uploading ? "Uploading..." : "Upload Files"}
+                  {savingDocConfig ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+                  Save Filters
                 </button>
               </div>
             </div>

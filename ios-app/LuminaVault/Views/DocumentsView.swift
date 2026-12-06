@@ -40,6 +40,9 @@ struct DocumentsView: View {
     @State private var selectedIds: Set<Int> = []
     @State private var showDeleteConfirm = false
     @State private var showFileImporter = false
+    @State private var showFolderImporter = false
+    @State private var showScanSourcePrompt = false
+    @State private var linkedFolderNames: [String] = []
 
     @State private var quickLookTarget: QuickLookItem? = nil
     @State private var shareTarget: ShareableDocItem? = nil
@@ -107,6 +110,27 @@ struct DocumentsView: View {
                     queuePhoneFiles(urls)
                 }
             }
+            .fileImporter(
+                isPresented: $showFolderImporter,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let folderURL = urls.first {
+                    saveLinkedFolderBookmark(folderURL)
+                    Task { await scanPhoneDocuments() }
+                }
+            }
+            .confirmationDialog("Scan iPhone Documents", isPresented: $showScanSourcePrompt, titleVisibility: .visible) {
+                Button("Link a Folder to Auto-Scan (Downloads, iCloud...)") {
+                    showFolderImporter = true
+                }
+                Button("Pick Documents Manually") {
+                    showFileImporter = true
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("iOS apps cannot scan other apps' private storage automatically. Link a folder once (like Downloads or iCloud Drive) so Scan can check it anytime, or pick files directly.")
+            }
             .sheet(isPresented: $showDocDetailsSheet) {
                 DocDetailsSheet(
                     docConfig: $docConfig,
@@ -120,6 +144,9 @@ struct DocumentsView: View {
                             await loadSources()
                             await loadDocuments()
                         }
+                    },
+                    onFoldersChanged: {
+                        loadLinkedFolderNames()
                     }
                 )
             }
@@ -140,6 +167,8 @@ struct DocumentsView: View {
                 Button("Cancel", role: .cancel) {}
             }
             .task(id: pcOnline) {
+                loadLinkedFolderNames()
+                loadStagedPendingFiles()
                 guard pcOnline else { return }
                 await loadDocConfig()
                 await loadSources()
@@ -371,6 +400,23 @@ struct DocumentsView: View {
                             .foregroundStyle(Color.lvText)
                             .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
                             .clipShape(Capsule())
+                    }
+                } else if !isScanningPhone && !isUploading {
+                    Button {
+                        showFolderImporter = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.caption2)
+                            Text(linkedFolderNames.isEmpty ? "Link Folder" : "\(linkedFolderNames.count) Folder\(linkedFolderNames.count == 1 ? "" : "s")")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.lvCard.opacity(0.9))
+                        .foregroundStyle(Color.lvText)
+                        .overlay(Capsule().stroke(Color.lvBorder, lineWidth: 1))
+                        .clipShape(Capsule())
                     }
                 }
 
@@ -768,38 +814,190 @@ struct DocumentsView: View {
         }
     }
 
+    private static let folderBookmarksKey = "lv_doc_folder_bookmarks_v1"
+    private static let supportedDocExts: Set<String> = [
+        "pdf", "doc", "docx", "odt", "rtf", "pages",
+        "xls", "xlsx", "ods", "csv", "tsv", "numbers",
+        "ppt", "pptx", "odp", "key", "txt"
+    ]
+
+    private func pendingStageDir() -> URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.temporaryDirectory
+        let dir = base.appendingPathComponent("PendingDocUploads", isDirectory: true)
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func loadStagedPendingFiles() {
+        let fm = FileManager.default
+        let dir = pendingStageDir()
+        guard let entries = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let files = entries.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+        phoneQueuedURLs = files
+    }
+
+    private func stageFileIntoSandbox(_ sourceURL: URL) -> URL? {
+        let fm = FileManager.default
+        let destURL = pendingStageDir().appendingPathComponent(sourceURL.lastPathComponent)
+        do {
+            if fm.fileExists(atPath: destURL.path) {
+                try fm.removeItem(at: destURL)
+            }
+            try fm.copyItem(at: sourceURL, to: destURL)
+            return destURL
+        } catch {
+            return nil
+        }
+    }
+
+    private func loadLinkedFolderNames() {
+        let rawList = UserDefaults.standard.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
+        var names: [String] = []
+        for data in rawList {
+            var stale = false
+            if let url = try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale) {
+                names.append(url.lastPathComponent)
+            }
+        }
+        linkedFolderNames = names
+    }
+
+    private func saveLinkedFolderBookmark(_ folderURL: URL) {
+        let scoped = folderURL.startAccessingSecurityScopedResource()
+        defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
+        guard let data = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
+            showToast("Could not save folder access for \(folderURL.lastPathComponent)")
+            return
+        }
+        var existing = UserDefaults.standard.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
+        // Avoid duplicate folder names
+        var filtered: [Data] = []
+        for item in existing {
+            var stale = false
+            if let resolved = try? URL(resolvingBookmarkData: item, bookmarkDataIsStale: &stale),
+               resolved.path == folderURL.path {
+                continue
+            }
+            filtered.append(item)
+        }
+        filtered.append(data)
+        existing = filtered
+        UserDefaults.standard.set(existing, forKey: Self.folderBookmarksKey)
+        loadLinkedFolderNames()
+        showToast("Linked folder \"\(folderURL.lastPathComponent)\" for scanning")
+    }
+
+    private func collectDocumentsRecursively(in folderURL: URL, existingNames: Set<String>) -> [URL] {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else { return [] }
+
+        var staged: [URL] = []
+        let alreadyQueued = Set(phoneQueuedURLs.map { $0.lastPathComponent.lowercased() })
+        for case let fileURL as URL in enumerator {
+            let isRegular = (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) ?? false
+            guard isRegular else { continue }
+            let ext = fileURL.pathExtension.lowercased()
+            let lowerName = fileURL.lastPathComponent.lowercased()
+            guard Self.supportedDocExts.contains(ext) else { continue }
+            guard !existingNames.contains(lowerName), !alreadyQueued.contains(lowerName) else { continue }
+            if let localCopy = stageFileIntoSandbox(fileURL) {
+                staged.append(localCopy)
+            }
+        }
+        return staged
+    }
+
     private func scanPhoneDocuments() async {
         isScanningPhone = true
         defer { isScanningPhone = false }
 
         let fm = FileManager.default
-        if let appDocsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first,
-           let entries = try? fm.contentsOfDirectory(at: appDocsDir, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
-            let excluded = Set(["ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log"])
-            let existingNames = Set(items.map { $0.filename.lowercased() })
-            let found = entries.filter { url in
-                let ext = url.pathExtension.lowercased()
-                return !excluded.contains(ext) && !existingNames.contains(url.lastPathComponent.lowercased())
-            }
-            if !found.isEmpty {
-                phoneQueuedURLs = found
-                showToast("Found \(found.count) document(s) on iPhone ready to sync")
-                return
+        let existingNames = Set(items.map { $0.filename.lowercased() })
+        var newlyStaged: [URL] = []
+
+        // 1. Scan LuminaVault's own App Documents folder recursively
+        if let appDocsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            newlyStaged.append(contentsOf: collectDocumentsRecursively(in: appDocsDir, existingNames: existingNames))
+        }
+
+        // 2. Scan any user-linked iPhone / iCloud Drive folders via security-scoped bookmarks
+        let bookmarks = UserDefaults.standard.array(forKey: Self.folderBookmarksKey) as? [Data] ?? []
+        var updatedBookmarks: [Data] = []
+        for data in bookmarks {
+            var isStale = false
+            if let folderURL = try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &isStale) {
+                let scoped = folderURL.startAccessingSecurityScopedResource()
+                newlyStaged.append(contentsOf: collectDocumentsRecursively(in: folderURL, existingNames: existingNames))
+                if isStale, let refreshed = try? folderURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    updatedBookmarks.append(refreshed)
+                } else {
+                    updatedBookmarks.append(data)
+                }
+                if scoped { folderURL.stopAccessingSecurityScopedResource() }
             }
         }
-        // Prompt user to pick documents from iPhone Files / iCloud Drive
-        showFileImporter = true
+        if !bookmarks.isEmpty {
+            UserDefaults.standard.set(updatedBookmarks, forKey: Self.folderBookmarksKey)
+        }
+
+        if !newlyStaged.isEmpty {
+            loadStagedPendingFiles()
+            showToast("Found \(newlyStaged.count) new document(s) — tap Sync Now to upload")
+            return
+        }
+
+        loadStagedPendingFiles()
+        if !phoneQueuedURLs.isEmpty {
+            showToast("\(phoneQueuedURLs.count) document(s) ready — tap Sync Now")
+            return
+        }
+
+        if bookmarks.isEmpty {
+            showScanSourcePrompt = true
+        } else {
+            showToast("No new documents found in linked folders")
+        }
     }
 
     private func queuePhoneFiles(_ urls: [URL]) {
         let excluded = Set(["ini", "yaml", "yml", "json", "md", "markdown", "xml", "conf", "log"])
-        let filtered = urls.filter { !excluded.contains($0.pathExtension.lowercased()) }
-        let existing = Set(phoneQueuedURLs.map { $0.lastPathComponent })
-        let added = filtered.filter { !existing.contains($0.lastPathComponent) }
-        phoneQueuedURLs.append(contentsOf: added)
-        if !added.isEmpty {
-            showToast("Queued \(added.count) iPhone document(s) — tap Sync Now to upload")
-        } else if urls.count > filtered.count {
+        var addedCount = 0
+        var skippedCount = 0
+        let existing = Set(phoneQueuedURLs.map { $0.lastPathComponent.lowercased() })
+
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+
+            let ext = url.pathExtension.lowercased()
+            if excluded.contains(ext) {
+                skippedCount += 1
+                continue
+            }
+            if existing.contains(url.lastPathComponent.lowercased()) {
+                continue
+            }
+            if stageFileIntoSandbox(url) != nil {
+                addedCount += 1
+            }
+        }
+
+        loadStagedPendingFiles()
+        if addedCount > 0 {
+            showToast("Queued \(addedCount) iPhone document(s) — tap Sync Now to upload")
+        } else if skippedCount > 0 {
             showToast("Skipped system/dev file types (.ini, .yaml, .json, .md)")
         }
     }
@@ -813,28 +1011,45 @@ struct DocumentsView: View {
             uploadCompletedCount = 0
             uploadTotalCount = 0
         }
+        let fm = FileManager.default
         var uploaded = 0
         var remaining: [URL] = []
+        var lastError: String? = nil
+
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            if (try? await APIClient.shared.uploadDocument(
-                fileURL: url,
-                folderName: docConfig?.folderName,
-                drive: docConfig?.drive
-            )) != nil {
+            do {
+                try await APIClient.shared.uploadDocument(
+                    fileURL: url,
+                    folderName: docConfig?.folderName,
+                    drive: docConfig?.drive
+                )
                 uploaded += 1
                 uploadCompletedCount = uploaded
                 phoneUploadedCount += 1
-            } else {
+                // Remove staged file after successful upload
+                if url.path.contains("PendingDocUploads") {
+                    try? fm.removeItem(at: url)
+                }
+            } catch {
+                lastError = error.localizedDescription
                 remaining.append(url)
             }
         }
         phoneQueuedURLs = remaining
-        if uploaded > 0 {
+        if uploaded > 0 && remaining.isEmpty {
             showToast("Uploaded \(uploaded) document(s) to PC!")
             await loadSources()
             await loadDocuments()
+        } else if uploaded > 0 {
+            showToast("Uploaded \(uploaded), \(remaining.count) failed: \(lastError ?? "Unknown error")")
+            await loadSources()
+            await loadDocuments()
+        } else if let err = lastError {
+            showToast("Upload failed: \(err)")
+        } else {
+            showToast("No pending files were uploaded")
         }
     }
 
@@ -1022,16 +1237,19 @@ private struct DocDetailsSheet: View {
     let uploadedCount: Int
     let pendingCount: Int
     let onRefresh: () -> Void
+    let onFoldersChanged: () -> Void
 
     @State private var folderInput = ""
     @State private var selectedDrive = "D:\\"
     @State private var drives: [DriveInfo] = []
     @State private var isSaving = false
+    @State private var folderNames: [String] = []
 
     var body: some View {
         NavigationStack {
             Form {
                 summarySection
+                linkedFoldersSection
                 destinationSection
                 viewModeSection
             }
@@ -1053,6 +1271,7 @@ private struct DocDetailsSheet: View {
                 if let drvRes = try? await APIClient.shared.drives() {
                     drives = drvRes.drives
                 }
+                refreshFolderNames()
             }
         }
     }
@@ -1084,6 +1303,52 @@ private struct DocDetailsSheet: View {
             Text("Document Sync Summary")
         }
         .listRowBackground(Color.lvCard)
+    }
+
+    private var linkedFoldersSection: some View {
+        Section {
+            if folderNames.isEmpty {
+                Text("No iPhone folders linked yet. Tap \"Link Folder\" on the Documents card to grant scan access to Downloads or iCloud Drive.")
+                    .font(.caption)
+                    .foregroundStyle(Color.lvMuted)
+            } else {
+                ForEach(Array(folderNames.enumerated()), id: \.offset) { idx, name in
+                    HStack {
+                        Image(systemName: "folder.fill")
+                            .foregroundStyle(Color.lvPrimary)
+                        Text(name)
+                            .font(.subheadline)
+                        Spacer()
+                        Button(role: .destructive) {
+                            removeFolderBookmark(at: idx)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("Linked iPhone Folders")
+        }
+        .listRowBackground(Color.lvCard)
+    }
+
+    private func refreshFolderNames() {
+        let rawList = UserDefaults.standard.array(forKey: "lv_doc_folder_bookmarks_v1") as? [Data] ?? []
+        folderNames = rawList.compactMap { data in
+            var stale = false
+            return (try? URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale))?.lastPathComponent
+        }
+    }
+
+    private func removeFolderBookmark(at index: Int) {
+        var rawList = UserDefaults.standard.array(forKey: "lv_doc_folder_bookmarks_v1") as? [Data] ?? []
+        guard rawList.indices.contains(index) else { return }
+        rawList.remove(at: index)
+        UserDefaults.standard.set(rawList, forKey: "lv_doc_folder_bookmarks_v1")
+        refreshFolderNames()
+        onFoldersChanged()
     }
 
     private var destinationSection: some View {

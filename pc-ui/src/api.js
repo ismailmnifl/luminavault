@@ -170,6 +170,7 @@ export const api = {
     return request("/api/documents/upload", { method: "POST", body: fd });
   },
   revealDocument: (id) => request(`/api/documents/${id}/reveal`, { method: "POST" }),
+  previewDocument: (id) => request(`/api/documents/${id}/preview`),
   favoriteDocuments: (ids, favorite = true) =>
     request(`/api/documents/favorite?favorite=${favorite}`, {
       method: "POST",

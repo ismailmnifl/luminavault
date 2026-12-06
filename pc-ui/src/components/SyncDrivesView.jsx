@@ -653,65 +653,42 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
         </div>
       </div>
 
-      {/* Modern Two-Column Settings Shell (Sidebar + Content Pane) */}
-      <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 items-stretch">
-        {/* Left Navigation Sidebar */}
-        <aside className="glass-card p-3 lg:min-h-[calc(100vh-11.5rem)] flex lg:flex-col lg:justify-between gap-2 overflow-x-auto">
-          <div className="flex lg:flex-col gap-1.5 w-full">
-            {SETTINGS_NAV.map((item) => {
-              const Icon = item.icon;
-              const active = settingsTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSettingsTab(item.id)}
-                  className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all shrink-0 lg:w-full ${
-                    active
-                      ? "bg-[#3B82F6]/12 text-[#3B82F6] border border-[#3B82F6]/25"
-                      : "text-slate-600 dark:text-[#94A3B8] hover:bg-slate-100 dark:hover:bg-[#0F172A]/60 border border-transparent"
-                  }`}
-                >
-                  <div
-                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                      active ? "bg-[#3B82F6] text-white" : "bg-slate-100 dark:bg-[#0F172A] text-[#94A3B8]"
-                    }`}
-                  >
-                    <Icon className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className={`text-xs font-semibold truncate ${active ? "text-[#3B82F6]" : "text-slate-900 dark:text-white"}`}>
-                      {item.label}
-                    </p>
-                    <p className="text-[10px] text-[#94A3B8] truncate hidden lg:block">{item.desc}</p>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
+      {/* Horizontal Top Settings Navigation Bar */}
+      <div className="glass-card p-1.5 grid grid-cols-2 md:grid-cols-4 gap-1.5">
+        {SETTINGS_NAV.map((item) => {
+          const Icon = item.icon;
+          const active = settingsTab === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setSettingsTab(item.id)}
+              className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-left transition-all ${
+                active
+                  ? "bg-[#3B82F6]/12 text-[#3B82F6] border border-[#3B82F6]/25 shadow-sm"
+                  : "text-slate-600 dark:text-[#94A3B8] hover:bg-slate-100 dark:hover:bg-[#0F172A]/60 border border-transparent"
+              }`}
+            >
+              <div
+                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                  active ? "bg-[#3B82F6] text-white" : "bg-slate-100 dark:bg-[#0F172A] text-[#94A3B8]"
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <p className={`text-xs font-semibold truncate ${active ? "text-[#3B82F6]" : "text-slate-900 dark:text-white"}`}>
+                  {item.label}
+                </p>
+                <p className="text-[10px] text-[#94A3B8] truncate hidden sm:block">{item.desc}</p>
+              </div>
+            </button>
+          );
+        })}
+      </div>
 
-          <div className="hidden lg:block pt-4 mt-4 border-t border-slate-200 dark:border-[#374151] space-y-2.5">
-            <div className="p-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] space-y-1.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#94A3B8]">Sync Target</span>
-                <span className="font-mono font-semibold text-[#3B82F6]">{uploadDrive}</span>
-              </div>
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#94A3B8]">Total Synced</span>
-                <span className="font-semibold">{syncStats.total_synced.toLocaleString()}</span>
-              </div>
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#94A3B8]">AI Engine</span>
-                <span className="font-semibold text-[#10B981]">
-                  {aiStatus.running ? aiStatus.stage : "Ready"}
-                </span>
-              </div>
-            </div>
-          </div>
-        </aside>
-
-        {/* Right Content Pane */}
-        <div className="space-y-5 min-w-0">
+      {/* Settings Content Pane */}
+      <div className="space-y-5 min-w-0">
           {/* ======================== GENERAL & PAIRING ======================== */}
           {settingsTab === "general" && (
             <>
@@ -1786,7 +1763,6 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
             </>
           )}
         </div>
-      </div>
 
       {/* ======================== MODALS ======================== */}
       {resetConfirmOpen &&

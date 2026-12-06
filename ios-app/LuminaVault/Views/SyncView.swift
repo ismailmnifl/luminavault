@@ -986,7 +986,7 @@ private struct BackupDestinationSheet: View {
                     valueColor: syncManager.isOnWiFi ? Color.lvEmerald : Color.lvAmber
                 )
                 Divider().overlay(Color.lvBorder)
-                detailInfoRow(label: "PC Endpoint", value: config.pcBaseURL)
+                detailInfoRow(label: "PC Endpoint", value: config.pcUrl)
             }
         }
         .padding(16)

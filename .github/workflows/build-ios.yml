@@ -3,9 +3,6 @@ name: Build iOS IPA
 on:
   push:
     branches: [main, master]
-    paths:
-      - "ios-app/**"
-      - ".github/workflows/build-ios.yml"
   workflow_dispatch:
 
 permissions:

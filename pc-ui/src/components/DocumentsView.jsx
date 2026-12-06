@@ -569,19 +569,13 @@ export default function DocumentsView({ onToast, refreshTick, scanTriggerTick = 
             className="hidden"
           />
           <button
-            onClick={() => {
-              if (!uploadDrive && drives.length > 0) {
-                const pref = drives.find((d) => d.mountpoint?.toUpperCase().startsWith("D")) || drives[0];
-                setUploadDrive(pref.mountpoint);
-              }
-              setUploadModalOpen(true);
-            }}
+            onClick={() => fileInputRef.current?.click()}
             disabled={uploading}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-medium"
-            title={docConfig?.destination ? `Phone Docs Destination: ${docConfig.destination}` : "Set Phone Docs Folder & Upload"}
+            title="Upload documents to PC"
           >
-            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" /> : <Smartphone className="w-3.5 h-3.5 text-[#3B82F6]" />}
-            {docConfig?.folder_name ? `Phone: ${docConfig.folder_name}` : "Upload / Destination"}
+            {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" /> : <Upload className="w-3.5 h-3.5 text-[#3B82F6]" />}
+            {uploading ? "Uploading..." : "Upload"}
           </button>
 
           <button

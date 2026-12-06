@@ -191,6 +191,8 @@ export default function PhotosView({
   const [sortOrder, setSortOrder] = useState("newest");
   const [sources, setSources] = useState([]);
   const [activeSource, setActiveSource] = useState("All");
+  const [folderMenuOpen, setFolderMenuOpen] = useState(false);
+  const folderMenuRef = useRef(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   const [memories, setMemories] = useState([]);
@@ -814,6 +816,17 @@ export default function PhotosView({
     });
   };
 
+  useEffect(() => {
+    if (!folderMenuOpen) return;
+    const onDown = (e) => {
+      if (folderMenuRef.current && !folderMenuRef.current.contains(e.target)) {
+        setFolderMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [folderMenuOpen]);
+
   const handleSelectAllToolbar = () => {
     if (!selectMode) {
       setSelectMode(true);
@@ -1422,34 +1435,89 @@ export default function PhotosView({
       <div className="glass-card p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
         {!currentPhoneOnly && (
-          <div className="relative flex items-center bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] rounded-xl px-3 py-1.5 text-xs">
-            <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6] mr-2 shrink-0" />
-            <select
-              value={activeSource}
-              onChange={(e) => setActiveSource(e.target.value)}
-              className="bg-transparent outline-none font-medium text-xs cursor-pointer pr-4 appearance-none"
+          <div ref={folderMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setFolderMenuOpen((v) => !v)}
+              className={`flex items-center gap-2 bg-white dark:bg-[#1E293B] border rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+                activeSource !== "All"
+                  ? "border-[#3B82F6] text-[#3B82F6]"
+                  : "border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
+              }`}
             >
-              <option value="All" className="dark:bg-[#1E293B]">All Folders</option>
-              {sources.map((src) => (
-                <option key={src.source_label} value={src.source_label} className="dark:bg-[#1E293B]">
-                  {src.source_label} ({src.count.toLocaleString()})
-                </option>
-              ))}
-            </select>
-            <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] pointer-events-none -ml-3" />
+              <FolderOpen className="w-3.5 h-3.5 text-[#3B82F6]" />
+              <span className="max-w-[140px] truncate">
+                {activeSource === "All" ? "All Folders" : activeSource}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8]" />
+            </button>
+
+            {folderMenuOpen && (
+              <div className="absolute left-0 mt-2 w-72 rounded-2xl bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] shadow-xl p-2 z-50 space-y-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSource("All");
+                    setFolderMenuOpen(false);
+                  }}
+                  className={`w-full px-3 py-2 rounded-xl text-xs text-left flex items-center justify-between ${
+                    activeSource === "All"
+                      ? "bg-[#3B82F6]/15 text-[#3B82F6] font-semibold"
+                      : "hover:bg-slate-100 dark:hover:bg-[#0F172A]"
+                  }`}
+                >
+                  <span>All Folders</span>
+                  {activeSource === "All" && <Check className="w-3.5 h-3.5" />}
+                </button>
+
+                {sources.length > 0 && (
+                  <div className="pt-1 border-t border-slate-200 dark:border-[#374151]/80 max-h-56 overflow-y-auto">
+                    <p className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                      Indexed Folders
+                    </p>
+                    {sources.map((src) => {
+                      const isSel = activeSource === src.source_label;
+                      return (
+                        <button
+                          key={src.source_label}
+                          type="button"
+                          onClick={() => {
+                            setActiveSource(src.source_label);
+                            setFolderMenuOpen(false);
+                          }}
+                          className={`w-full px-3 py-1.5 rounded-xl text-xs text-left flex items-center justify-between ${
+                            isSel
+                              ? "bg-[#3B82F6]/15 text-[#3B82F6] font-semibold"
+                              : "hover:bg-slate-100 dark:hover:bg-[#0F172A]"
+                          }`}
+                        >
+                          <span className="truncate">{src.source_label}</span>
+                          <span className="text-[10px] text-[#94A3B8] shrink-0 ml-2">
+                            ({src.count.toLocaleString()})
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         <button
-          onClick={handleSelectAllToolbar}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+          onClick={() => {
+            setSelectMode((m) => !m);
+            setSelectedIds(new Set());
+          }}
+          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium border transition-colors ${
             selectMode
               ? "border-[#3B82F6] bg-[#3B82F6] text-white"
               : "bg-white dark:bg-[#1E293B] border-slate-200 dark:border-[#374151] hover:border-[#3B82F6]"
           }`}
         >
           <CheckSquare className="w-3.5 h-3.5" />
-          {selectMode && selectedIds.size === displayItems.length ? "Deselect All" : "Select All"}
+          {selectMode ? "Done" : "Select"}
         </button>
 
         <input
@@ -1463,7 +1531,7 @@ export default function PhotosView({
         <button
           onClick={() => uploadInputRef.current?.click()}
           disabled={uploadingBrowser}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
         >
           {uploadingBrowser ? <Loader2 className="w-3.5 h-3.5 animate-spin text-[#3B82F6]" /> : <Upload className="w-3.5 h-3.5 text-[#3B82F6]" />}
           Upload
@@ -1471,7 +1539,7 @@ export default function PhotosView({
 
         <button
           onClick={handleToolbarDownload}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
         >
           <Download className="w-3.5 h-3.5 text-[#94A3B8]" />
           Download
@@ -1482,7 +1550,7 @@ export default function PhotosView({
             setCreatedShareUrl("");
             setShareModalOpen(true);
           }}
-          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+          className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
         >
           <Share2 className="w-3.5 h-3.5 text-[#94A3B8]" />
           Share
@@ -1492,7 +1560,7 @@ export default function PhotosView({
         <div className="relative">
           <button
             onClick={() => setMoreMenuOpen((v) => !v)}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white dark:bg-[#1E293B] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] transition-colors"
           >
             <MoreHorizontal className="w-3.5 h-3.5 text-[#94A3B8]" />
             More

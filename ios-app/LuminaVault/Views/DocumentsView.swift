@@ -1031,82 +1031,9 @@ private struct DocDetailsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    HStack {
-                        Text("On iPhone")
-                        Spacer()
-                        Text("\(phoneCount)")
-                            .foregroundStyle(Color.lvText)
-                            .fontWeight(.bold)
-                    }
-                    HStack {
-                        Text("Uploaded to PC")
-                        Spacer()
-                        Text("\(uploadedCount)")
-                            .foregroundStyle(Color.lvEmerald)
-                            .fontWeight(.bold)
-                    }
-                    HStack {
-                        Text("Pending Queue")
-                        Spacer()
-                        Text("\(pendingCount)")
-                            .foregroundStyle(pendingCount > 0 ? Color.lvAmber : Color.lvMuted)
-                            .fontWeight(.bold)
-                    }
-                } header: {
-                    Text("Document Sync Summary")
-                }
-                .listRowBackground(Color.lvCard)
-
-                Section {
-                    if !drives.isEmpty {
-                        Picker("Target PC Drive", selection: $selectedDrive) {
-                            ForEach(drives) { drv in
-                                Text("\(drv.mountpoint) (\(Int(drv.freeGb)) GB free)").tag(drv.mountpoint)
-                            }
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Folder Name (inside LuminaVaultBackups)")
-                            .font(.caption2)
-                            .foregroundStyle(Color.lvMuted)
-                        TextField("iPhone Documents", text: $folderInput)
-                            .font(.subheadline)
-                    }
-
-                    Button {
-                        Task { await saveDestination() }
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if isSaving { ProgressView().scaleEffect(0.8) }
-                            Text(isSaving ? "Saving..." : "Save Destination")
-                                .fontWeight(.bold)
-                            Spacer()
-                        }
-                    }
-                    .disabled(isSaving)
-                } header: {
-                    Text("PC Upload Destination")
-                }
-                .listRowBackground(Color.lvCard)
-
-                Section {
-                    Button {
-                        withAnimation(.spring(response: 0.3)) {
-                            showSyncCard.toggle()
-                        }
-                        dismiss()
-                    } label: {
-                        Label(
-                            showSyncCard ? "Switch to Classic View" : "Show Sync Card",
-                            systemImage: showSyncCard ? "list.bullet" : "rectangle.stack.fill"
-                        )
-                        .foregroundStyle(Color.lvPrimary)
-                    }
-                }
-                .listRowBackground(Color.lvCard)
+                summarySection
+                destinationSection
+                viewModeSection
             }
             .scrollContentBackground(.hidden)
             .background(Color.lvBg.ignoresSafeArea())
@@ -1128,6 +1055,90 @@ private struct DocDetailsSheet: View {
                 }
             }
         }
+    }
+
+    private var summarySection: some View {
+        Section {
+            HStack {
+                Text("On iPhone")
+                Spacer()
+                Text("\(phoneCount)")
+                    .foregroundStyle(Color.lvText)
+                    .fontWeight(.bold)
+            }
+            HStack {
+                Text("Uploaded to PC")
+                Spacer()
+                Text("\(uploadedCount)")
+                    .foregroundStyle(Color.lvEmerald)
+                    .fontWeight(.bold)
+            }
+            HStack {
+                Text("Pending Queue")
+                Spacer()
+                Text("\(pendingCount)")
+                    .foregroundStyle(pendingCount > 0 ? Color.lvAmber : Color.lvMuted)
+                    .fontWeight(.bold)
+            }
+        } header: {
+            Text("Document Sync Summary")
+        }
+        .listRowBackground(Color.lvCard)
+    }
+
+    private var destinationSection: some View {
+        Section {
+            if !drives.isEmpty {
+                Picker("Target PC Drive", selection: $selectedDrive) {
+                    ForEach(drives) { drv in
+                        let free = Int(drv.freeGb ?? 0)
+                        Text("\(drv.mountpoint) (\(free) GB free)").tag(drv.mountpoint)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Folder Name (inside LuminaVaultBackups)")
+                    .font(.caption2)
+                    .foregroundStyle(Color.lvMuted)
+                TextField("iPhone Documents", text: $folderInput)
+                    .font(.subheadline)
+            }
+
+            Button {
+                Task { await saveDestination() }
+            } label: {
+                HStack {
+                    Spacer()
+                    if isSaving { ProgressView().scaleEffect(0.8) }
+                    Text(isSaving ? "Saving..." : "Save Destination")
+                        .fontWeight(.bold)
+                    Spacer()
+                }
+            }
+            .disabled(isSaving)
+        } header: {
+            Text("PC Upload Destination")
+        }
+        .listRowBackground(Color.lvCard)
+    }
+
+    private var viewModeSection: some View {
+        Section {
+            Button {
+                withAnimation(.spring(response: 0.3)) {
+                    showSyncCard.toggle()
+                }
+                dismiss()
+            } label: {
+                Label(
+                    showSyncCard ? "Switch to Classic View" : "Show Sync Card",
+                    systemImage: showSyncCard ? "list.bullet" : "rectangle.stack.fill"
+                )
+                .foregroundStyle(Color.lvPrimary)
+            }
+        }
+        .listRowBackground(Color.lvCard)
     }
 
     private func saveDestination() async {

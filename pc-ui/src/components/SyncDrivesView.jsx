@@ -192,6 +192,9 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
   const [tmdbKey, setTmdbKey] = useState("");
   const [uploadDrive, setUploadDrive] = useState("D:\\");
   const [uploadFolder, setUploadFolder] = useState("");
+  const [docDrive, setDocDrive] = useState("D:\\");
+  const [docFolder, setDocFolder] = useState("iPhone Documents");
+  const [savingDocTarget, setSavingDocTarget] = useState(false);
   const [storageTemplate, setStorageTemplate] = useState("flat");
   const [phoneDisplayName, setPhoneDisplayName] = useState("");
   const [autostart, setAutostart] = useState(false);
@@ -240,7 +243,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
 
   const loadAll = useCallback(async () => {
     try {
-      const [drv, fld, excl, ai, setRes, stats, libStats, qr, hlth, bkpRes, wfRes, shRes, profRes] = await Promise.all([
+      const [drv, fld, excl, ai, setRes, stats, libStats, qr, hlth, bkpRes, wfRes, shRes, profRes, docCfg] = await Promise.all([
         api.drives(),
         api.listFolders(),
         api.listExcludedFolders(),
@@ -254,6 +257,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
         api.listWorkflows(),
         api.listShares(),
         api.listProfiles(),
+        api.getDocConfig().catch(() => null),
       ]);
       const detectedPhone = hlth?.phone?.name || "iPhone";
       const resolvedFolder = setRes.default_upload_folder || detectedPhone;
@@ -264,6 +268,12 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       setTmdbKey(setRes.tmdb_api_key || "");
       setUploadDrive(setRes.default_upload_drive || drv.drives?.[0]?.mountpoint || "D:\\");
       setUploadFolder(resolvedFolder);
+      if (docCfg) {
+        setDocDrive(docCfg.drive || drv.drives?.[0]?.mountpoint || "D:\\");
+        setDocFolder(docCfg.folder_name || "iPhone Documents");
+      } else {
+        setDocDrive(drv.drives?.[0]?.mountpoint || "D:\\");
+      }
       setStorageTemplate(setRes.storage_template || "flat");
       setPhoneDisplayName(setRes.phone_display_name || "");
       setAutostart(Boolean(setRes.autostart));
@@ -644,39 +654,60 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
       </div>
 
       {/* Modern Two-Column Settings Shell (Sidebar + Content Pane) */}
-      <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 items-stretch">
         {/* Left Navigation Sidebar */}
-        <aside className="glass-card p-2.5 lg:sticky lg:top-4 flex lg:flex-col gap-1 overflow-x-auto">
-          {SETTINGS_NAV.map((item) => {
-            const Icon = item.icon;
-            const active = settingsTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setSettingsTab(item.id)}
-                className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all shrink-0 lg:w-full ${
-                  active
-                    ? "bg-[#3B82F6]/12 text-[#3B82F6] border border-[#3B82F6]/25"
-                    : "text-slate-600 dark:text-[#94A3B8] hover:bg-slate-100 dark:hover:bg-[#0F172A]/60 border border-transparent"
-                }`}
-              >
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    active ? "bg-[#3B82F6] text-white" : "bg-slate-100 dark:bg-[#0F172A] text-[#94A3B8]"
+        <aside className="glass-card p-3 lg:min-h-[calc(100vh-11.5rem)] flex lg:flex-col lg:justify-between gap-2 overflow-x-auto">
+          <div className="flex lg:flex-col gap-1.5 w-full">
+            {SETTINGS_NAV.map((item) => {
+              const Icon = item.icon;
+              const active = settingsTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSettingsTab(item.id)}
+                  className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all shrink-0 lg:w-full ${
+                    active
+                      ? "bg-[#3B82F6]/12 text-[#3B82F6] border border-[#3B82F6]/25"
+                      : "text-slate-600 dark:text-[#94A3B8] hover:bg-slate-100 dark:hover:bg-[#0F172A]/60 border border-transparent"
                   }`}
                 >
-                  <Icon className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <p className={`text-xs font-semibold truncate ${active ? "text-[#3B82F6]" : "text-slate-900 dark:text-white"}`}>
-                    {item.label}
-                  </p>
-                  <p className="text-[10px] text-[#94A3B8] truncate hidden lg:block">{item.desc}</p>
-                </div>
-              </button>
-            );
-          })}
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      active ? "bg-[#3B82F6] text-white" : "bg-slate-100 dark:bg-[#0F172A] text-[#94A3B8]"
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className={`text-xs font-semibold truncate ${active ? "text-[#3B82F6]" : "text-slate-900 dark:text-white"}`}>
+                      {item.label}
+                    </p>
+                    <p className="text-[10px] text-[#94A3B8] truncate hidden lg:block">{item.desc}</p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="hidden lg:block pt-4 mt-4 border-t border-slate-200 dark:border-[#374151] space-y-2.5">
+            <div className="p-3 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#94A3B8]">Sync Target</span>
+                <span className="font-mono font-semibold text-[#3B82F6]">{uploadDrive}</span>
+              </div>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#94A3B8]">Total Synced</span>
+                <span className="font-semibold">{syncStats.total_synced.toLocaleString()}</span>
+              </div>
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#94A3B8]">AI Engine</span>
+                <span className="font-semibold text-[#10B981]">
+                  {aiStatus.running ? aiStatus.stage : "Ready"}
+                </span>
+              </div>
+            </div>
+          </div>
         </aside>
 
         {/* Right Content Pane */}
@@ -1003,7 +1034,15 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
               )}
 
               {/* PC Drives Grid */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div
+                className={`grid gap-4 ${
+                  drives.length <= 1
+                    ? "grid-cols-1"
+                    : drives.length === 2
+                    ? "grid-cols-1 md:grid-cols-2"
+                    : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3"
+                }`}
+              >
                 {drives.map((d) => {
                   const isTarget = d.mountpoint === uploadDrive;
                   return (
@@ -1011,16 +1050,16 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
                       key={d.mountpoint}
                       className={`glass-card p-4 space-y-2.5 ${isTarget ? "border-[#3B82F6]/45" : ""}`}
                     >
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-9 h-9 rounded-xl bg-[#3B82F6]/12 text-[#3B82F6] flex items-center justify-center">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-xl bg-[#3B82F6]/12 text-[#3B82F6] flex items-center justify-center shrink-0">
                             <HardDrive className="w-4 h-4" />
                           </div>
-                          <div>
+                          <div className="min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <h4 className="text-sm font-bold">Drive {d.mountpoint}</h4>
+                              <h4 className="text-sm font-bold whitespace-nowrap">Drive {d.mountpoint}</h4>
                               {isTarget && (
-                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#3B82F6]/15 text-[#3B82F6]">
+                                <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#3B82F6]/15 text-[#3B82F6] whitespace-nowrap shrink-0">
                                   SYNC TARGET
                                 </span>
                               )}
@@ -1028,7 +1067,7 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
                             <p className="text-[11px] text-[#94A3B8]">{d.fstype}</p>
                           </div>
                         </div>
-                        <span className="text-xs font-semibold text-[#3B82F6]">{d.free_gb} GB free</span>
+                        <span className="text-xs font-semibold text-[#3B82F6] whitespace-nowrap shrink-0">{d.free_gb} GB free</span>
                       </div>
                       <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-[#0F172A] overflow-hidden">
                         <div
@@ -1112,6 +1151,73 @@ export default function SyncDrivesView({ onToast, onRefreshAll, onDisplaySetting
                     </span>
                   </div>
                 )}
+
+                {/* Phone Documents Destination */}
+                <div className="pt-4 mt-2 border-t border-slate-200 dark:border-[#374151] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-bold">Phone Documents Destination</h4>
+                      <p className="text-[11px] text-[#94A3B8]">
+                        Choose where synced iPhone documents are saved on your PC.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={savingDocTarget}
+                      onClick={async () => {
+                        setSavingDocTarget(true);
+                        try {
+                          const saved = await api.saveDocConfig(
+                            docDrive || "D:\\",
+                            docFolder.trim() || "iPhone Documents"
+                          );
+                          setDocDrive(saved.drive || docDrive);
+                          setDocFolder(saved.folder_name || docFolder);
+                          onToast?.(`Documents destination saved (${saved.destination})`, "success");
+                        } catch (err) {
+                          onToast?.(err.message, "error");
+                        } finally {
+                          setSavingDocTarget(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] hover:border-[#3B82F6] text-xs font-semibold disabled:opacity-50"
+                    >
+                      {savingDocTarget ? "Saving..." : "Apply Docs Target"}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-[#94A3B8]">Documents PC Drive</label>
+                      <select
+                        value={docDrive}
+                        onChange={(e) => setDocDrive(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+                      >
+                        {drives.map((d) => (
+                          <option key={d.mountpoint} value={d.mountpoint}>
+                            {d.mountpoint} ({d.free_gb} GB free)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-semibold text-[#94A3B8]">Documents Folder Name</label>
+                      <input
+                        value={docFolder}
+                        onChange={(e) => setDocFolder(e.target.value)}
+                        maxLength={64}
+                        placeholder="iPhone Documents"
+                        className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-xs outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                  </div>
+                  <div className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#0F172A] border border-slate-200 dark:border-[#374151] text-[11px] font-mono truncate">
+                    Docs Path:{" "}
+                    <span className="text-[#06B6D4]">
+                      {docDrive}LuminaVaultBackups\{docFolder.trim() || "iPhone Documents"}
+                    </span>
+                  </div>
+                </div>
               </form>
 
               {/* Watched Folders */}
